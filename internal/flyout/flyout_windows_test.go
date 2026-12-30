@@ -351,11 +351,30 @@ func TestAuditFixesH1ToH5M1M3M4(t *testing.T) {
 	if w.state.Pressed != ControlNone {
 		t.Fatal("[H3] expected Pressed cleared on WM_CAPTURECHANGED")
 	}
-	// DPI change re-anchors window within work area.
-	w.handleMessage(wmDpiChanged, 144, 0)
-	work := queryWorkArea(1600, 1000)
-	if float32(w.baseX+int32(w.winW)) > work.X+work.W+1 || float32(w.baseY+int32(w.winH)) > work.Y+work.H+1 {
-		t.Fatalf("[M3] window clipped off workArea after DPI change: base=(%d,%d) size=(%d,%d) work=%+v", w.baseX, w.baseY, w.winW, w.winH, work)
+	// DPI change re-anchors window within work area (or pins to origin if oversized on small monitors).
+	assertDPIReanchor(t, w, 120, 1600, 1000)
+	assertDPIReanchor(t, w, 144, 1600, 1000)
+}
+
+func assertDPIReanchor(t *testing.T, w *Window, dpi uintptr, anchorX, anchorY int32) {
+	t.Helper()
+	w.handleMessage(wmDpiChanged, dpi, 0)
+	work := queryWorkArea(anchorX, anchorY)
+	wx, wy := float32(w.baseX), float32(w.baseY)
+	ww, wh := float32(w.winW), float32(w.winH)
+	if ww <= work.W {
+		if wx < work.X-1 || wx+ww > work.X+work.W+1 {
+			t.Fatalf("[M3] dpi=%d horizontal overflow: base=(%d,%d) size=(%d,%d) work=%+v", dpi, w.baseX, w.baseY, w.winW, w.winH, work)
+		}
+	} else if wx != work.X {
+		t.Fatalf("[M3] dpi=%d expected baseX pinned to work.X=%v, got %d (size=%d workW=%v)", dpi, work.X, w.baseX, w.winW, work.W)
+	}
+	if wh <= work.H {
+		if wy < work.Y-1 || wy+wh > work.Y+work.H+1 {
+			t.Fatalf("[M3] dpi=%d vertical overflow: base=(%d,%d) size=(%d,%d) work=%+v", dpi, w.baseX, w.baseY, w.winW, w.winH, work)
+		}
+	} else if wy != work.Y {
+		t.Fatalf("[M3] dpi=%d expected baseY pinned to work.Y=%v, got %d (size=%d workH=%v)", dpi, work.Y, w.baseY, w.winH, work.H)
 	}
 }
 
