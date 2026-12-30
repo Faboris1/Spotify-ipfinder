@@ -3,6 +3,7 @@
 package elevate
 
 import (
+	"context"
 	"errors"
 	"os"
 	"time"
@@ -25,5 +26,10 @@ func RelaunchElevatedWithArgs(_ []string) error {
 
 // RunElevatedWait is only supported on Windows.
 func RunElevatedWait(_ []string, _ time.Duration) (int, error) {
+	return -1, errors.New("UAC elevation is only supported on Windows")
+}
+
+// RunElevatedWaitCtx is only supported on Windows.
+func RunElevatedWaitCtx(_ context.Context, _ []string, _ time.Duration) (int, error) {
 	return -1, errors.New("UAC elevation is only supported on Windows")
 }

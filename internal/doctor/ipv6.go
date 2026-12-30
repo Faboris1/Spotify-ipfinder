@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"time"
@@ -17,6 +18,8 @@ type IPv6Status struct {
 	HasGlobal      bool
 	SpotifyRecords []string
 	LeakWarning    bool
+	AddrErr        string
+	LookupErrs     []string
 }
 
 func isGlobalPublicIPv6(ip net.IP) bool {
@@ -71,7 +74,10 @@ func CheckIPv6Leak(
 	}
 
 	addrs, err := listAddrs()
-	if err != nil || !hasGlobalIPv6(addrs) {
+	if err != nil {
+		return IPv6Status{AddrErr: err.Error()}
+	}
+	if !hasGlobalIPv6(addrs) {
 		return IPv6Status{}
 	}
 
@@ -79,9 +85,14 @@ func CheckIPv6Leak(
 	seen := make(map[string]struct{})
 	for _, host := range ipv6CheckHosts {
 		if ctx.Err() != nil {
+			status.LookupErrs = append(status.LookupErrs, fmt.Sprintf("%s: %v", host, ctx.Err()))
 			break
 		}
-		records := lookupHostIPv6(ctx, host, lookupIP6)
+		records, lookupErr := lookupHostIPv6(ctx, host, lookupIP6)
+		if lookupErr != nil {
+			status.LookupErrs = append(status.LookupErrs, fmt.Sprintf("%s: %v", host, lookupErr))
+			continue
+		}
 		for _, rec := range records {
 			if _, dup := seen[rec]; dup {
 				continue
@@ -98,13 +109,13 @@ func lookupHostIPv6(
 	ctx context.Context,
 	host string,
 	lookupIP6 func(ctx context.Context, host string) ([]netip.Addr, error),
-) []string {
+) ([]string, error) {
 	lookupCtx, cancel := context.WithTimeout(ctx, ipv6LookupTimeout)
 	defer cancel()
 
 	ips, err := lookupIP6(lookupCtx, host)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var out []string
 	for _, addr := range ips {
@@ -112,5 +123,5 @@ func lookupHostIPv6(
 			out = append(out, addr.String())
 		}
 	}
-	return out
+	return out, nil
 }

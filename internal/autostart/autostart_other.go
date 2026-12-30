@@ -12,6 +12,11 @@ func schtasksPath() string {
 	return ""
 }
 
+// ProtectedExePath returns an empty string on non-Windows platforms.
+func ProtectedExePath() string {
+	return ""
+}
+
 func defaultRunner(_ context.Context, _ string, _ ...string) ([]byte, error) {
 	return nil, ErrUnsupported
 }

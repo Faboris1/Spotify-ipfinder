@@ -86,7 +86,7 @@ func (m menuModel) View() string {
 	b.WriteString(formatMenuLines(m.theme, m.items, focused))
 	if !m.done {
 		b.WriteByte('\n')
-		b.WriteString(m.theme.Muted(textIndent + "↑/↓ выбор · Enter подтвердить · 1–4 быстрый выбор · q выход"))
+		b.WriteString(m.theme.Muted(textIndent + "↑/↓ выбор · Enter подтвердить · 1–5 быстрый выбор · q выход"))
 		b.WriteByte('\n')
 	}
 	return b.String()

@@ -3,6 +3,7 @@ package watchdog
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -39,6 +40,7 @@ var errNeedsAdmin = errors.New("требуются права администр
 type Service struct {
 	d      Deps
 	scanMu sync.Mutex
+	saveMu sync.Mutex
 
 	mu             sync.Mutex
 	cfg            config.Config
@@ -91,7 +93,8 @@ func applyDefaultIO(d Deps) Deps {
 	if d.UpdateHosts == nil {
 		d.UpdateHosts = hosts.UpdateWithOptions
 	}
-	if d.RemoveManaged == nil {
+	if d.RemoveManaged == nil && d.RemoveManagedResult == nil {
+		d.RemoveManagedResult = hosts.RemoveManagedWithResult
 		d.RemoveManaged = hosts.RemoveManaged
 	}
 	if d.RestoreHosts == nil {
@@ -139,8 +142,15 @@ func NewService(d Deps) *Service {
 		},
 	}
 	if d.DataDir != "" {
-		if cached, err := d.LoadResultsJSON(s.resultsJSONPath()); err == nil && len(cached.Results) > 0 {
+		cached, err := d.LoadResultsJSON(s.resultsJSONPath())
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				s.recordEvent(eventWarn, "Не удалось загрузить results.json: "+err.Error())
+			}
+		} else if len(cached.Results) > 0 {
+			s.mu.Lock()
 			s.snap.LastResults = cloneResults(cached.Results)
+			s.mu.Unlock()
 		}
 	}
 	s.refreshHostsStatus()
@@ -194,12 +204,26 @@ func cloneResults(in []storage.ResultEntry) []storage.ResultEntry {
 	return out
 }
 
-func (s *Service) addEventLocked(level, msg string) {
+func (s *Service) appendEventLocked(level, msg string) Event {
 	ev := Event{At: s.d.Now(), Level: level, Message: msg}
 	s.snap.Events = append(s.snap.Events, ev)
 	if len(s.snap.Events) > maxEvents {
 		s.snap.Events = slices.Clone(s.snap.Events[len(s.snap.Events)-maxEvents:])
 	}
+	return ev
+}
+
+func (s *Service) dispatchEvent(ev Event) {
+	if s.d.OnEvent != nil {
+		s.d.OnEvent(ev)
+	}
+}
+
+func (s *Service) recordEvent(level, msg string) {
+	s.mu.Lock()
+	ev := s.appendEventLocked(level, msg)
+	s.mu.Unlock()
+	s.dispatchEvent(ev)
 }
 
 func (s *Service) emitUpdate() {
@@ -233,6 +257,7 @@ func (s *Service) wake() {
 func (s *Service) refreshHostsStatus() {
 	st, err := s.d.ReadStatus(s.d.HostsPath, s.d.DataDir)
 	if err != nil {
+		s.recordEvent(eventWarn, "Не удалось прочитать hosts: "+err.Error())
 		return
 	}
 	s.mu.Lock()
@@ -265,19 +290,41 @@ func (s *Service) RunLightCheck(ctx context.Context) (bool, string, time.Duratio
 	return ok, ip, latency
 }
 
+func (s *Service) removeManagedEntries(managed []string) (bool, error) {
+	if s.d.RemoveManagedResult != nil {
+		return s.d.RemoveManagedResult(s.d.HostsPath, s.d.DataDir, managed)
+	}
+	if s.d.RemoveManaged == nil {
+		return false, errors.New("удаление записей hosts недоступно")
+	}
+	return true, s.d.RemoveManaged(s.d.HostsPath, s.d.DataDir, managed)
+}
+
+func (s *Service) flushDNSIfEnabled(ctx context.Context, cfg config.Config) {
+	if !cfg.FlushDNSOnChange || s.d.FlushDNS == nil {
+		return
+	}
+	if err := s.d.FlushDNS(ctx); err != nil {
+		s.recordEvent(eventWarn, "Не удалось сбросить DNS: "+err.Error())
+	}
+}
+
 // RemoveHosts removes managed Spotify entries from hosts and pauses the watchdog
 // so it does not immediately overwrite the user's choice.
 func (s *Service) RemoveHosts(ctx context.Context, allowUAC bool) error {
 	s.mu.Lock()
 	cfg := s.cfg
 	s.mu.Unlock()
-	managed := domains.AllManagedHosts(cfg.ExtraCDN)
+	managed := domains.AllManagedHosts(true)
 
-	var err error
+	var (
+		changed = true
+		err     error
+	)
 	if s.d.IsAdmin() {
-		err = s.d.RemoveManaged(s.d.HostsPath, s.d.DataDir, managed)
-		if err == nil && cfg.FlushDNSOnChange && s.d.FlushDNS != nil {
-			_ = s.d.FlushDNS(ctx)
+		changed, err = s.removeManagedEntries(managed)
+		if err == nil && changed {
+			s.flushDNSIfEnabled(ctx, cfg)
 		}
 	} else if allowUAC && s.d.ElevatedRemove != nil {
 		err = s.d.ElevatedRemove(ctx, managed)
@@ -285,23 +332,32 @@ func (s *Service) RemoveHosts(ctx context.Context, allowUAC bool) error {
 		err = errNeedsAdmin
 	}
 	if err != nil {
+		s.recordEvent(eventErr, "Не удалось удалить записи из hosts: "+err.Error())
+		s.emitUpdate()
 		return err
 	}
-	s.pauseAfterHostsAction("Записи удалены из hosts — мониторинг на паузе")
+	msg := "Записи удалены из hosts — мониторинг на паузе"
+	if !changed {
+		msg = "Записи Spotify в hosts не найдены — мониторинг на паузе"
+	}
+	s.pauseAfterHostsAction(msg)
 	return nil
 }
 
-// RestoreHosts restores the original hosts backup and pauses the watchdog.
+// RestoreHosts restores the original hosts backup (or removes managed entries
+// when the original backup does not exist) and pauses the watchdog.
 func (s *Service) RestoreHosts(ctx context.Context, allowUAC bool) error {
 	s.mu.Lock()
 	cfg := s.cfg
 	s.mu.Unlock()
 
+	msg := "Файл hosts восстановлен — мониторинг на паузе"
 	var err error
 	if s.d.IsAdmin() {
-		err = s.d.RestoreHosts(s.d.HostsPath, s.origBackupPath())
-		if err == nil && cfg.FlushDNSOnChange && s.d.FlushDNS != nil {
-			_ = s.d.FlushDNS(ctx)
+		var changed bool
+		changed, msg, err = s.restoreHostsAdmin()
+		if err == nil && changed {
+			s.flushDNSIfEnabled(ctx, cfg)
 		}
 	} else if allowUAC && s.d.ElevatedRestore != nil {
 		err = s.d.ElevatedRestore(ctx)
@@ -309,10 +365,37 @@ func (s *Service) RestoreHosts(ctx context.Context, allowUAC bool) error {
 		err = errNeedsAdmin
 	}
 	if err != nil {
+		s.recordEvent(eventErr, "Не удалось восстановить hosts: "+err.Error())
+		s.emitUpdate()
 		return err
 	}
-	s.pauseAfterHostsAction("Файл hosts восстановлен — мониторинг на паузе")
+	s.pauseAfterHostsAction(msg)
 	return nil
+}
+
+func (s *Service) restoreHostsAdmin() (bool, string, error) {
+	origPath := s.origBackupPath()
+	info, statErr := os.Lstat(origPath)
+	if statErr == nil {
+		if !info.Mode().IsRegular() {
+			return false, "", errors.New("резервная копия hosts не является обычным файлом")
+		}
+		if err := s.d.RestoreHosts(s.d.HostsPath, origPath); err != nil {
+			return false, "", err
+		}
+		return true, "Файл hosts восстановлен — мониторинг на паузе", nil
+	}
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return false, "", statErr
+	}
+	changed, err := s.removeManagedEntries(domains.AllManagedHosts(true))
+	if err != nil {
+		return false, "", err
+	}
+	if !changed {
+		return false, "Исходная копия hosts отсутствует, записи не найдены — мониторинг на паузе", nil
+	}
+	return true, "Исходная копия hosts отсутствует, записи удалены — мониторинг на паузе", nil
 }
 
 func (s *Service) pauseAfterHostsAction(msg string) {
@@ -324,8 +407,9 @@ func (s *Service) pauseAfterHostsAction(msg string) {
 	s.snap.NextCheckAt = time.Time{}
 	s.snap.State = StatePaused
 	s.snap.StatusText = msg
-	s.addEventLocked(eventInfo, msg)
+	ev := s.appendEventLocked(eventInfo, msg)
 	s.mu.Unlock()
+	s.dispatchEvent(ev)
 	s.emitUpdate()
 	s.wake()
 }
@@ -336,13 +420,11 @@ func (s *Service) RestartSpotify(ctx context.Context) error {
 		return errors.New("перезапуск Spotify недоступен")
 	}
 	err := s.d.RestartSpotify(ctx)
-	s.mu.Lock()
 	if err != nil {
-		s.addEventLocked(eventErr, "Не удалось перезапустить Spotify: "+err.Error())
+		s.recordEvent(eventErr, "Не удалось перезапустить Spotify: "+err.Error())
 	} else {
-		s.addEventLocked(eventInfo, "Spotify перезапущен")
+		s.recordEvent(eventInfo, "Spotify перезапущен")
 	}
-	s.mu.Unlock()
 	s.emitUpdate()
 	return err
 }
@@ -359,14 +441,19 @@ func (s *Service) CheckForUpdate(ctx context.Context) (UpdateInfo, error) {
 	if !info.Available || info.LatestTag == "" {
 		return info, nil
 	}
+	var ev *Event
 	s.mu.Lock()
 	isNew := info.LatestTag != s.snap.LatestReleaseTag
 	s.snap.LatestReleaseTag = info.LatestTag
 	s.snap.LatestReleaseURL = info.ReleaseURL
 	if isNew {
-		s.addEventLocked(eventInfo, "Доступно обновление: "+info.LatestTag)
+		e := s.appendEventLocked(eventInfo, "Доступно обновление: "+info.LatestTag)
+		ev = &e
 	}
 	s.mu.Unlock()
+	if ev != nil {
+		s.dispatchEvent(*ev)
+	}
 	if isNew {
 		s.emitUpdate()
 		s.notify("Spotify-ipfinder", "Доступно обновление "+info.LatestTag)
@@ -374,14 +461,22 @@ func (s *Service) CheckForUpdate(ctx context.Context) (UpdateInfo, error) {
 	return info, nil
 }
 
-func (s *Service) persistConfig(cfg config.Config) {
+func (s *Service) persistConfig() {
 	if s.d.DataDir == "" || s.d.SaveConfig == nil {
 		return
 	}
-	if err := s.d.SaveConfig(s.configPath(), cfg); err != nil {
-		s.mu.Lock()
-		s.addEventLocked(eventWarn, "Не удалось сохранить настройки: "+err.Error())
-		s.mu.Unlock()
+	if s.d.ConfigCorrupt {
+		s.recordEvent(eventWarn, "config.json повреждён — сохранение настроек отключено")
+		return
+	}
+	s.saveMu.Lock()
+	s.mu.Lock()
+	cfg := s.cfg
+	s.mu.Unlock()
+	err := s.d.SaveConfig(s.configPath(), cfg)
+	s.saveMu.Unlock()
+	if err != nil {
+		s.recordEvent(eventWarn, "Не удалось сохранить настройки: "+err.Error())
 	}
 }
 
@@ -402,9 +497,8 @@ func (s *Service) SetWatchdogEnabled(enabled bool) {
 		s.snap.StatusText = "Мониторинг включён"
 		s.snap.NextCheckAt = time.Time{}
 	}
-	cfg := s.cfg
 	s.mu.Unlock()
-	s.persistConfig(cfg)
+	s.persistConfig()
 	s.emitUpdate()
 	s.wake()
 }
@@ -435,9 +529,8 @@ func (s *Service) SetAutoRestartSpotify(enabled bool) {
 	s.mu.Lock()
 	s.cfg.Watchdog.AutoRestartSpotify = enabled
 	s.snap.AutoRestartSpotify = enabled
-	cfg := s.cfg
 	s.mu.Unlock()
-	s.persistConfig(cfg)
+	s.persistConfig()
 	s.emitUpdate()
 }
 
@@ -446,8 +539,7 @@ func (s *Service) SetNotificationsEnabled(enabled bool) {
 	s.mu.Lock()
 	s.cfg.NotificationsEnabled = enabled
 	s.snap.NotificationsEnabled = enabled
-	cfg := s.cfg
 	s.mu.Unlock()
-	s.persistConfig(cfg)
+	s.persistConfig()
 	s.emitUpdate()
 }

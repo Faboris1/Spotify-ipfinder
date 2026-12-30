@@ -1,0 +1,470 @@
+package watchdog
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/config"
+	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
+	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
+	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
+)
+
+func hasEvent(events []Event, level, substr string) bool {
+	for _, ev := range events {
+		if ev.Level == level && strings.Contains(ev.Message, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestLocalLoadFailureSkipsSaveIPsAndEmitsWarnings(t *testing.T) {
+	h := newHarness(t, nil)
+	var gotEvents []Event
+	h.svc.d.OnEvent = func(ev Event) {
+		gotEvents = append(gotEvents, ev)
+	}
+	h.svc.d.LoadIPs = func(string) ([]string, error) {
+		return nil, errors.New("ips unreadable")
+	}
+	h.svc.d.ReadStatus = func(string, string) (hosts.Status, error) {
+		return hosts.Status{}, errors.New("hosts unreadable")
+	}
+	h.svc.d.FetchOnlineIPs = func(context.Context, []string, *http.Client, int) ([]string, []string) {
+		return []string{"9.9.9.9"}, []string{"source timeout warning"}
+	}
+	h.prober.stage1Alive = []string{"9.9.9.9"}
+	h.prober.fullResults = []probe.IPResult{goodResult("9.9.9.9")}
+
+	sum := h.svc.FullScanAndApply(context.Background(), "manual", false, false)
+	if !sum.Applied {
+		t.Fatalf("expected scan to apply online IP, got %+v", sum)
+	}
+	if h.savedIPsCalls != 0 {
+		t.Fatalf("SaveIPs must be skipped when LoadIPs fails, got %d", h.savedIPsCalls)
+	}
+	if !hasEvent(gotEvents, eventWarn, "ips unreadable") {
+		t.Fatalf("missing LoadIPs warning event: %+v", gotEvents)
+	}
+	if !hasEvent(gotEvents, eventWarn, "hosts unreadable") {
+		t.Fatalf("missing ReadStatus warning event: %+v", gotEvents)
+	}
+	if !hasEvent(gotEvents, eventWarn, "source timeout warning") {
+		t.Fatalf("missing FetchOnlineIPs warning event: %+v", gotEvents)
+	}
+	if !hasEvent(gotEvents, eventWarn, "ips.txt не обновлён") {
+		t.Fatalf("missing skipped SaveIPs warning event: %+v", gotEvents)
+	}
+}
+
+func TestPersistOutputsAndLoadResultsErrorsEmitWarnings(t *testing.T) {
+	var initEvents []Event
+	cfg := config.Default()
+	cfg.MinPassedDomains = 2
+	svc := NewService(Deps{
+		Config:  cfg,
+		DataDir: t.TempDir(),
+		Prober:  &fakeProber{stage1Alive: []string{"1.1.1.1"}, fullResults: []probe.IPResult{goodResult("1.1.1.1")}},
+		IsAdmin: func() bool { return true },
+		FetchOnlineIPs: func(context.Context, []string, *http.Client, int) ([]string, []string) {
+			return nil, nil
+		},
+		LoadResultsJSON: func(string) (storage.ResultsSnapshot, error) {
+			return storage.ResultsSnapshot{}, errors.New("bad results json")
+		},
+		ReadStatus: func(string, string) (hosts.Status, error) {
+			return hosts.Status{}, errors.New("status denied")
+		},
+		LoadIPs: func(string) ([]string, error) { return []string{"1.1.1.1"}, nil },
+		WriteResults: func(string, time.Time, []storage.ResultEntry, int, int) error {
+			return errors.New("write res fail")
+		},
+		SaveResultsJSON: func(string, storage.ResultsSnapshot) error {
+			return errors.New("save json fail")
+		},
+		SaveIPs: func(string, []string, []string, bool) error {
+			return errors.New("save ips fail")
+		},
+		UpdateHosts: func(string, string, string, []string, []string, int, bool) (bool, error) {
+			return true, nil
+		},
+		FlushDNS: func(context.Context) error { return nil },
+		OnEvent: func(ev Event) {
+			initEvents = append(initEvents, ev)
+		},
+	})
+	if !hasEvent(initEvents, eventWarn, "bad results json") {
+		t.Fatalf("expected LoadResultsJSON warning, got %+v", initEvents)
+	}
+	if !hasEvent(initEvents, eventWarn, "status denied") {
+		t.Fatalf("expected ReadStatus warning in NewService, got %+v", initEvents)
+	}
+	svc.FullScanAndApply(context.Background(), "manual", false, false)
+	for _, want := range []string{"write res fail", "save json fail", "save ips fail"} {
+		if !hasEvent(initEvents, eventWarn, want) {
+			t.Fatalf("expected warning %q, got %+v", want, initEvents)
+		}
+	}
+}
+
+type hookProber struct {
+	fakeProber
+	onLight    func()
+	onInternet func()
+}
+
+func (p *hookProber) LightCheck(ctx context.Context, ip string, checks []domains.DomainCheck) (bool, time.Duration) {
+	ok, lat := p.fakeProber.LightCheck(ctx, ip, checks)
+	if p.onLight != nil {
+		p.onLight()
+	}
+	return ok, lat
+}
+
+func (p *hookProber) InternetAvailable(ctx context.Context, urls []string) bool {
+	online := p.fakeProber.InternetAvailable(ctx, urls)
+	if p.onInternet != nil {
+		p.onInternet()
+	}
+	return online
+}
+
+func TestTickTOCTOUPauseMidCheckDoesNotOverwritePaused(t *testing.T) {
+	cases := []struct {
+		name     string
+		lightOK  bool
+		online   bool
+		pauseAt  string
+		failures int
+	}{
+		{name: "pause_during_pass", lightOK: true, online: true, pauseAt: "light"},
+		{name: "pause_during_offline", lightOK: false, online: false, pauseAt: "internet"},
+		{name: "pause_during_failure", lightOK: false, online: true, pauseAt: "internet", failures: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			hp := &hookProber{fakeProber: fakeProber{lightOK: tc.lightOK, lightLatency: 10 * time.Millisecond, online: tc.online}}
+			if tc.pauseAt == "light" {
+				hp.onLight = func() { h.svc.SetManualPaused(true) }
+			} else {
+				hp.onInternet = func() { h.svc.SetManualPaused(true) }
+			}
+			h.svc.d.Prober = hp
+			h.svc.mu.Lock()
+			h.svc.snap.Failures = tc.failures
+			h.svc.mu.Unlock()
+
+			h.wd.Tick(context.Background())
+			sn := h.svc.Snapshot()
+			if sn.State != StatePaused || !sn.ManualPaused {
+				t.Fatalf("expected StatePaused preserved, got state=%s paused=%v", sn.State, sn.ManualPaused)
+			}
+			if hp.stage1Calls != 0 {
+				t.Fatalf("must not trigger scan after pause mid-check, stage1Calls=%d", hp.stage1Calls)
+			}
+		})
+	}
+}
+
+func TestBusyScanUsesRetryOnFailSecAndCtxCancelGuardsNextCheck(t *testing.T) {
+	h := newHarness(t, func(cfg *config.Config) {
+		cfg.Watchdog.FailThreshold = 1
+		cfg.Watchdog.RetryOnFailSec = 15
+		cfg.Watchdog.FailedScanCooldownSec = 600
+	})
+	h.prober.lightOK = false
+	h.prober.online = true
+
+	// Hold scanMu to simulate contention.
+	h.svc.scanMu.Lock()
+	sum := h.svc.FullScanAndApply(context.Background(), "manual", false, false)
+	if !sum.Busy {
+		h.svc.scanMu.Unlock()
+		t.Fatalf("expected Busy=true on FullScanAndApply contention, got %+v", sum)
+	}
+	if s2 := h.svc.ApplySpecificIP(context.Background(), "1.1.1.1", false); !s2.Busy {
+		h.svc.scanMu.Unlock()
+		t.Fatalf("expected Busy=true on ApplySpecificIP contention, got %+v", s2)
+	}
+
+	now := h.clock.Now()
+	h.wd.Tick(context.Background())
+	h.svc.scanMu.Unlock()
+
+	wantNext := now.Add(15 * time.Second)
+	if got := h.svc.Snapshot().NextCheckAt; !got.Equal(wantNext) {
+		t.Fatalf("expected RetryOnFailSec (%v) when busy, got %v", wantNext, got)
+	}
+
+	// Cancelled context during FullScanAndApply must not update NextCheckAt.
+	ctx, cancel := context.WithCancel(context.Background())
+	h.svc.mu.Lock()
+	h.svc.snap.NextCheckAt = time.Time{}
+	h.svc.mu.Unlock()
+	h.prober.stage1Hook = func([]string) { cancel() }
+	h.loadedIPs = []string{"2.2.2.2"}
+	h.wd.handleFailure(ctx, now)
+	if got := h.svc.Snapshot().NextCheckAt; !got.IsZero() {
+		t.Fatalf("expected NextCheckAt untouched on cancelled ctx, got %v", got)
+	}
+}
+
+func TestEndScanRestoresStateAndNoOpApplySkipsSwitchCooldown(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+
+	// No-op apply (changed=false) must NOT set lastSwitchOK.
+	h.hostsChanged = false
+	h.prober.singleResult = goodResult("1.1.1.1")
+	sum := h.svc.ApplySpecificIP(ctx, "1.1.1.1", false)
+	if !sum.Applied || sum.HostsChanged {
+		t.Fatalf("expected no-op applied, got %+v", sum)
+	}
+	h.svc.mu.Lock()
+	lastSwitch := h.svc.lastSwitchOK
+	h.svc.mu.Unlock()
+	if !lastSwitch.IsZero() {
+		t.Fatalf("lastSwitchOK must stay zero when changed=false, got %v", lastSwitch)
+	}
+
+	// endScan restores non-StateScanning states cleanly.
+	for _, tc := range []struct {
+		name    string
+		setup   func(*Service)
+		want    State
+		enabled bool
+	}{
+		{"disabled", func(s *Service) { s.cfg.Watchdog.Enabled = false }, StatePaused, false},
+		{"paused", func(s *Service) { s.snap.ManualPaused = true }, StatePaused, true},
+		{"pending", func(s *Service) { s.snap.PendingApply = &PendingApply{IP: "8.8.8.8"} }, StateNeedsApply, true},
+		{"error", func(*Service) {}, StateError, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hh := newHarness(t, func(cfg *config.Config) { cfg.Watchdog.Enabled = tc.enabled })
+			hh.svc.mu.Lock()
+			hh.svc.scanning = true
+			hh.svc.snap.State = StateScanning
+			hh.svc.snap.StatusText = "Поиск рабочего IP..."
+			tc.setup(hh.svc)
+			hh.svc.mu.Unlock()
+			hh.svc.endScan()
+			sn := hh.svc.Snapshot()
+			if sn.State != tc.want {
+				t.Fatalf("want state %s, got %s", tc.want, sn.State)
+			}
+			hh.svc.mu.Lock()
+			scanning := hh.svc.scanning
+			hh.svc.mu.Unlock()
+			if scanning {
+				t.Fatal("expected scanning cleared by endScan")
+			}
+		})
+	}
+}
+
+func TestApplyPendingSetsScanningFlag(t *testing.T) {
+	h := newHarness(t, nil)
+	var sawScanning bool
+	h.svc.mu.Lock()
+	h.svc.snap.PendingApply = &PendingApply{
+		IP: "8.8.8.8", PassedDomains: []string{"open.spotify.com", "misc.scdn.co"}, PassedCount: 2, TotalDomains: 2,
+	}
+	h.svc.mu.Unlock()
+	h.svc.d.UpdateHosts = func(string, string, string, []string, []string, int, bool) (bool, error) {
+		h.svc.mu.Lock()
+		sawScanning = h.svc.scanning
+		h.svc.mu.Unlock()
+		return true, nil
+	}
+	ok, _ := h.svc.ApplyPending(context.Background())
+	if !ok || !sawScanning {
+		t.Fatalf("expected ApplyPending ok=%v sawScanning=%v", ok, sawScanning)
+	}
+	h.svc.mu.Lock()
+	stillScanning := h.svc.scanning
+	h.svc.mu.Unlock()
+	if stillScanning {
+		t.Fatal("expected scanning cleared after ApplyPending")
+	}
+}
+
+func TestRestoreHostsFallbackRemoveHostsAllManagedAndFlushWarn(t *testing.T) {
+	h := newHarness(t, func(cfg *config.Config) {
+		cfg.ExtraCDN = false
+	})
+	var gotEvents []Event
+	var gotManaged []string
+	var removeResult bool
+	h.svc.d.OnEvent = func(ev Event) { gotEvents = append(gotEvents, ev) }
+	h.svc.d.RemoveManagedResult = func(_, _ string, managed []string) (bool, error) {
+		gotManaged = slices.Clone(managed)
+		h.mu.Lock()
+		h.removeCalls++
+		h.mu.Unlock()
+		return removeResult, h.removeErr
+	}
+	h.flushErr = errors.New("dns flush failed")
+
+	// RestoreHosts without orig backup falls back to RemoveManagedResult with AllManagedHosts(true).
+	removeResult = true
+	if err := h.svc.RestoreHosts(context.Background(), false); err != nil {
+		t.Fatalf("RestoreHosts fallback failed: %v", err)
+	}
+	wantAll := domains.AllManagedHosts(true)
+	if h.restoreCalls != 0 || h.removeCalls != 1 || !slices.Equal(gotManaged, wantAll) {
+		t.Fatalf("unexpected fallback: restore=%d remove=%d managed=%v want=%v", h.restoreCalls, h.removeCalls, gotManaged, wantAll)
+	}
+	if !hasEvent(gotEvents, eventWarn, "dns flush failed") {
+		t.Fatalf("expected FlushDNS warning event on RestoreHosts, got %+v", gotEvents)
+	}
+
+	// RemoveHosts uses AllManagedHosts(true) and skips FlushDNS on no-op.
+	gotEvents = nil
+	gotManaged = nil
+	h.flushCalls = 0
+	removeResult = false
+	h.svc.SetManualPaused(false)
+	if err := h.svc.RemoveHosts(context.Background(), false); err != nil {
+		t.Fatalf("RemoveHosts no-op failed: %v", err)
+	}
+	if !slices.Equal(gotManaged, wantAll) || h.flushCalls != 0 {
+		t.Fatalf("unexpected RemoveHosts no-op: managed=%v flush=%d", gotManaged, h.flushCalls)
+	}
+
+	// RemoveHosts error records eventErr and does not pause.
+	gotEvents = nil
+	h.svc.SetManualPaused(false)
+	h.removeErr = errors.New("remove blocked")
+	if err := h.svc.RemoveHosts(context.Background(), false); err == nil {
+		t.Fatal("expected RemoveHosts error")
+	}
+	if h.svc.Snapshot().ManualPaused || !hasEvent(gotEvents, eventErr, "remove blocked") {
+		t.Fatalf("expected not paused and eventErr, paused=%v events=%+v", h.svc.Snapshot().ManualPaused, gotEvents)
+	}
+
+	// Non-regular backup path (directory) returns error instead of falling back.
+	if err := os.Mkdir(h.svc.origBackupPath(), 0o700); err != nil {
+		t.Fatalf("mkdir orig backup: %v", err)
+	}
+	h.removeErr = nil
+	beforeRemove := h.removeCalls
+	if err := h.svc.RestoreHosts(context.Background(), false); err == nil {
+		t.Fatal("expected error when orig backup is not a regular file")
+	}
+	if h.removeCalls != beforeRemove {
+		t.Fatal("must not fall back to RemoveManaged on non-regular orig backup")
+	}
+}
+
+func TestHandleApplyErrorAtomicAndApplyFlushWarn(t *testing.T) {
+	h := newHarness(t, nil)
+	var seenStates []State
+	var gotEvents []Event
+	h.svc.d.OnEvent = func(ev Event) {
+		seenStates = append(seenStates, h.svc.Snapshot().State)
+		gotEvents = append(gotEvents, ev)
+	}
+	h.updateErr = errors.New("access denied")
+	h.prober.singleResult = goodResult("5.5.5.5")
+	sum := h.svc.ApplySpecificIP(context.Background(), "5.5.5.5", false)
+	if !sum.Pending || h.svc.Snapshot().State != StateError {
+		t.Fatalf("expected pending + StateError, got %+v state=%s", sum, h.svc.Snapshot().State)
+	}
+	if slices.Contains(seenStates, StateNeedsApply) {
+		t.Fatalf("handleApplyError flickered through StateNeedsApply: %v", seenStates)
+	}
+	if !hasEvent(gotEvents, eventErr, "access denied") || len(h.notifications) == 0 {
+		t.Fatalf("expected eventErr + notification, events=%+v notifs=%v", gotEvents, h.notifications)
+	}
+
+	// CheckSingleIP error notifies too.
+	h.notifications = nil
+	h.prober.singleErr = errors.New("probe boom")
+	h.svc.ApplySpecificIP(context.Background(), "6.6.6.6", false)
+	if len(h.notifications) == 0 {
+		t.Fatal("expected notification on CheckSingleIP error")
+	}
+
+	// FlushDNS error on applyIP surfaces as eventWarn.
+	h.prober.singleErr = nil
+	h.updateErr = nil
+	h.hostsChanged = true
+	h.flushErr = errors.New("flush denied")
+	h.svc.ApplySpecificIP(context.Background(), "5.5.5.5", false)
+	if !hasEvent(gotEvents, eventWarn, "flush denied") {
+		t.Fatalf("expected FlushDNS warning on applyIP, got %+v", gotEvents)
+	}
+}
+
+func TestConfigCorruptAndPersistConfigSerialization(t *testing.T) {
+	// ConfigCorrupt refuses to overwrite config.json.
+	h := newHarness(t, nil)
+	var gotEvents []Event
+	h.svc.d.ConfigCorrupt = true
+	h.svc.d.OnEvent = func(ev Event) { gotEvents = append(gotEvents, ev) }
+	h.svc.SetAutoRestartSpotify(true)
+	if h.saveCfgCalls != 0 {
+		t.Fatalf("SaveConfig must not run when ConfigCorrupt=true, got %d", h.saveCfgCalls)
+	}
+	if !hasEvent(gotEvents, eventWarn, "config.json повреждён") {
+		t.Fatalf("expected corrupt config warning event, got %+v", gotEvents)
+	}
+
+	// Concurrent toggles serialize and last saved config matches latest state.
+	h2 := newHarness(t, nil)
+	var savedSeq []config.Config
+	var smu sync.Mutex
+	h2.svc.d.SaveConfig = func(_ string, cfg config.Config) error {
+		time.Sleep(5 * time.Millisecond)
+		smu.Lock()
+		savedSeq = append(savedSeq, cfg)
+		smu.Unlock()
+		return nil
+	}
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(1)
+		go func(v bool) {
+			defer wg.Done()
+			h2.svc.SetAutoRestartSpotify(v)
+		}(i%2 == 0)
+	}
+	wg.Wait()
+	finalSnap := h2.svc.Snapshot()
+	smu.Lock()
+	last := savedSeq[len(savedSeq)-1]
+	smu.Unlock()
+	if last.Watchdog.AutoRestartSpotify != finalSnap.AutoRestartSpotify {
+		t.Fatalf("stale config persisted: saved=%v snap=%v", last.Watchdog.AutoRestartSpotify, finalSnap.AutoRestartSpotify)
+	}
+}
+
+func TestOnEventFiresWhenNotificationsDisabledOutsideLock(t *testing.T) {
+	h := newHarness(t, func(cfg *config.Config) {
+		cfg.NotificationsEnabled = false
+	})
+	var count atomic.Int32
+	h.svc.d.OnEvent = func(Event) {
+		// Calling Snapshot() must not deadlock (proves s.mu is not held).
+		_ = h.svc.Snapshot()
+		count.Add(1)
+	}
+	h.loadedIPs = []string{"4.4.4.4"}
+	h.prober.stage1Alive = []string{"4.4.4.4"}
+	h.prober.fullResults = []probe.IPResult{goodResult("4.4.4.4")}
+	h.svc.FullScanAndApply(context.Background(), "watchdog", false, true)
+	if count.Load() == 0 {
+		t.Fatal("expected OnEvent called even when NotificationsEnabled=false")
+	}
+}

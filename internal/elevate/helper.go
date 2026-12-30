@@ -2,6 +2,7 @@ package elevate
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -45,6 +47,70 @@ type ElevatedResult struct {
 	OK      bool   `json:"ok"`
 	Message string `json:"message,omitempty"`
 	Changed bool   `json:"changed,omitempty"`
+}
+
+// ValidateHelperResultPath verifies that resPath is a safe helper result file
+// path inside the exact same directory as reqPath.
+func ValidateHelperResultPath(reqPath, resPath, prefix string) error {
+	if strings.TrimSpace(reqPath) == "" || strings.TrimSpace(resPath) == "" {
+		return errors.New("helper request and result paths must not be empty")
+	}
+	if prefix == "" {
+		prefix = "helper"
+	}
+	if isUNCPath(resPath) || !filepath.IsAbs(resPath) {
+		return fmt.Errorf("invalid helper result path %q", resPath)
+	}
+	if isUNCPath(reqPath) || !filepath.IsAbs(reqPath) {
+		return fmt.Errorf("invalid helper request path %q", reqPath)
+	}
+	reqDir := filepath.Clean(filepath.Dir(reqPath))
+	resDir := filepath.Clean(filepath.Dir(resPath))
+	if !dirsEqual(reqDir, resDir) {
+		return fmt.Errorf("helper result path %q must be in request directory %q", resPath, reqDir)
+	}
+	wantBase := prefix + "-result.json"
+	if filepath.Base(resPath) != wantBase {
+		return fmt.Errorf("helper result filename %q must be %q", filepath.Base(resPath), wantBase)
+	}
+	if err := checkNotSymlinkOrReparse(resDir, true); err != nil {
+		return err
+	}
+	if err := checkNotSymlinkOrReparse(resPath, false); err != nil {
+		return err
+	}
+	return nil
+}
+
+func isUNCPath(p string) bool {
+	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`)
+}
+
+func dirsEqual(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func checkNotSymlinkOrReparse(path string, mustExistDir bool) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if !mustExistDir && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("lstat %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || isReparsePoint(info) {
+		return fmt.Errorf("refusing symlink or reparse point %s", path)
+	}
+	if mustExistDir && !info.IsDir() {
+		return fmt.Errorf("expected directory %s", path)
+	}
+	if !mustExistDir && !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular file %s", path)
+	}
+	return nil
 }
 
 // WriteJSONAtomic marshals v as JSON and writes it to path using a temp file
@@ -160,7 +226,8 @@ func ReadJSONBounded(path string, maxBytes int64, dst any) error {
 // RunHelperWithResult creates a private temp directory (under runtimeDir, with
 // fallback to os.TempDir()), writes req as JSON with result_path set to the
 // result file path, invokes runner(argsFn(reqPath, resPath), timeout), reads
-// ElevatedResult from resPath if present, and removes both temp files on return.
+// ElevatedResult from resPath if present, and removes temp files on return
+// (except when waiting times out, to avoid racing a late-approved helper).
 func RunHelperWithResult(
 	runtimeDir string,
 	prefix string,
@@ -179,20 +246,25 @@ func RunHelperWithResult(
 	if err != nil {
 		return ElevatedResult{}, err
 	}
+	var runErr error
 	defer func() {
+		if errors.Is(runErr, ErrWaitTimeout) || errors.Is(runErr, context.DeadlineExceeded) {
+			return
+		}
 		_ = os.Remove(reqPath)
 		_ = os.Remove(resPath)
 		_ = os.RemoveAll(jobDir)
 	}()
 
-	exitCode, runErr := runner(argsFn(reqPath, resPath), timeout)
+	exitCode, err := runner(argsFn(reqPath, resPath), timeout)
+	runErr = err
 	if errors.Is(runErr, ErrUACCancelled) {
 		return ElevatedResult{}, runErr
 	}
 	res, hasResult, readErr := readOptionalResult(resPath)
 	if readErr != nil {
 		if runErr != nil {
-			return ElevatedResult{}, runErr
+			return ElevatedResult{}, errors.Join(runErr, readErr)
 		}
 		return ElevatedResult{}, readErr
 	}
@@ -225,6 +297,10 @@ func createHelperTempDir(runtimeDir, prefix string) (string, error) {
 	if runtimeDir != "" {
 		if err := os.MkdirAll(runtimeDir, 0700); err == nil {
 			if dir, err := os.MkdirTemp(runtimeDir, prefix+"-*"); err == nil {
+				if err := restrictHelperDir(dir); err != nil {
+					_ = os.RemoveAll(dir)
+					return "", err
+				}
 				return dir, nil
 			}
 		}
@@ -232,6 +308,10 @@ func createHelperTempDir(runtimeDir, prefix string) (string, error) {
 	dir, err := os.MkdirTemp(os.TempDir(), prefix+"-*")
 	if err != nil {
 		return "", fmt.Errorf("create helper temp dir: %w", err)
+	}
+	if err := restrictHelperDir(dir); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
 	}
 	return dir, nil
 }
@@ -245,7 +325,7 @@ func injectResultPath(req any, resPath string) (any, error) {
 	dec.UseNumber()
 	var obj map[string]any
 	if err := dec.Decode(&obj); err != nil {
-		return req, nil
+		return nil, fmt.Errorf("helper request must be a JSON object: %w", err)
 	}
 	if obj == nil {
 		obj = make(map[string]any)
@@ -278,6 +358,15 @@ func finalizeHelperOutcome(res ElevatedResult, hasResult bool, exitCode int, run
 			return res, fmt.Errorf("%s (exit code %d)", res.Message, exitCode)
 		}
 		return res, fmt.Errorf("elevated helper exited with code %d", exitCode)
+	}
+	if !hasResult {
+		return res, errors.New("elevated helper returned no result")
+	}
+	if !res.OK {
+		if res.Message != "" {
+			return res, errors.New(res.Message)
+		}
+		return res, errors.New("elevated helper reported failure")
 	}
 	return res, nil
 }

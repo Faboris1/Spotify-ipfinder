@@ -38,7 +38,7 @@ var DefaultHostsPath = defaultHostsPath()
 
 func defaultHostsPath() string {
 	if runtime.GOOS == "windows" {
-		return windowsHostsPath(os.Getenv("SystemRoot"))
+		return windowsHostsPathFromDir(systemDir())
 	}
 	return "/etc/hosts"
 }
@@ -47,14 +47,14 @@ func windowsHostsPath(systemRoot string) string {
 	if systemRoot == "" {
 		systemRoot = `C:\Windows`
 	}
-	return filepath.Join(systemRoot, "System32", "drivers", "etc", "hosts")
+	return windowsHostsPathFromDir(filepath.Join(systemRoot, "System32"))
 }
 
 func ipconfigPath(systemRoot string) string {
 	if systemRoot == "" {
 		systemRoot = `C:\Windows`
 	}
-	return filepath.Join(systemRoot, "System32", "ipconfig.exe")
+	return ipconfigPathFromDir(filepath.Join(systemRoot, "System32"))
 }
 
 // Update validates ip and passedDomains, backs up hostsPath, removes previous
@@ -69,12 +69,20 @@ func Update(hostsPath, backupDir, ip string, passedDomains []string, managedHost
 // non-adblock entries for managedHosts, verifies preserved lines, and writes
 // the result atomically.
 func RemoveManaged(hostsPath, backupDir string, managedHosts []string) error {
+	_, err := RemoveManagedWithResult(hostsPath, backupDir, managedHosts)
+	return err
+}
+
+// RemoveManagedWithResult behaves like RemoveManaged, but skips backups and
+// disk writes and returns (false, nil) when stripping managed content leaves
+// hostsPath unchanged.
+func RemoveManagedWithResult(hostsPath, backupDir string, managedHosts []string) (bool, error) {
+	if backupDir == "" {
+		return false, errors.New("backupDir must not be empty")
+	}
 	raw, perm, err := readHostsFile(hostsPath)
 	if err != nil {
-		return err
-	}
-	if err := ensureBackups(backupDir, raw); err != nil {
-		return err
+		return false, err
 	}
 
 	body, hasBOM := stripBOM(string(raw))
@@ -83,7 +91,7 @@ func RemoveManaged(hostsPath, backupDir string, managedHosts []string) error {
 	kept = trimTrailingBlankLines(kept)
 
 	if err := verifyPreserved(expected, kept); err != nil {
-		return err
+		return false, err
 	}
 
 	var out string
@@ -93,7 +101,17 @@ func RemoveManaged(hostsPath, backupDir string, managedHosts []string) error {
 	if hasBOM {
 		out = utf8BOM + out
 	}
-	return atomicWriteFile(hostsPath, []byte(out), perm)
+	outBytes := []byte(out)
+	if bytes.Equal(outBytes, raw) {
+		return false, nil
+	}
+	if err := ensureBackups(backupDir, raw); err != nil {
+		return false, err
+	}
+	if err := atomicWriteFile(hostsPath, outBytes, perm); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Restore validates that backupPath is a regular non-symlink, bounded,
@@ -114,11 +132,13 @@ func Restore(hostsPath, backupPath string) error {
 		return err
 	}
 	if targetExists {
-		if current, _, readErr := readHostsFile(hostsPath); readErr == nil {
-			latestPath := filepath.Join(filepath.Dir(backupPath), latestBackupName)
-			if err := atomicWriteFile(latestPath, current, 0600); err != nil {
-				return fmt.Errorf("save current hosts backup %s: %w", latestPath, err)
-			}
+		current, _, readErr := readHostsFile(hostsPath)
+		if readErr != nil {
+			return fmt.Errorf("backup current hosts before restore %s: %w", hostsPath, readErr)
+		}
+		latestPath := filepath.Join(filepath.Dir(backupPath), latestBackupName)
+		if err := atomicWriteFile(latestPath, current, 0600); err != nil {
+			return fmt.Errorf("save current hosts backup %s: %w", latestPath, err)
 		}
 	}
 	return atomicWriteFile(hostsPath, data, perm)
@@ -168,7 +188,7 @@ func FlushDNS(ctx context.Context) error {
 	if runtime.GOOS != "windows" {
 		return nil
 	}
-	return flushDNSWith(ctx, ipconfigPath(os.Getenv("SystemRoot")), defaultRunIPConfig)
+	return flushDNSWith(ctx, ipconfigPathFromDir(systemDir()), defaultRunIPConfig)
 }
 
 func flushDNSWith(ctx context.Context, exePath string, runner cmdRunner) error {
@@ -352,6 +372,9 @@ func detectEOL(content string) string {
 	if strings.Contains(content, "\r\n") {
 		return "\r\n"
 	}
+	if strings.Contains(content, "\n") {
+		return "\n"
+	}
 	if runtime.GOOS == "windows" {
 		return "\r\n"
 	}
@@ -491,13 +514,23 @@ func filterManagedLine(line string, managed map[string]struct{}) (string, bool) 
 	return rebuilt, true
 }
 
+var (
+	sinkholeV4Zero = netip.MustParseAddr("0.0.0.0")
+	sinkholeV4Loop = netip.MustParseAddr("127.0.0.1")
+	sinkholeV6Zero = netip.MustParseAddr("::")
+)
+
+func isSinkholeAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr == sinkholeV4Zero || addr == sinkholeV4Loop || addr == sinkholeV6Zero
+}
+
 func isSinkholeIP(token string) bool {
 	addr, err := netip.ParseAddr(token)
 	if err != nil {
 		return false
 	}
-	addr = addr.Unmap()
-	return addr.IsUnspecified() || addr.IsLoopback()
+	return isSinkholeAddr(addr)
 }
 
 func verifyPreserved(expected, output []string) error {

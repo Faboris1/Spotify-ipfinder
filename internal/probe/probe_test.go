@@ -173,10 +173,11 @@ func TestCheckStage1(t *testing.T) {
 			})
 			openIP, openPort := serverHostPort(t, srvOpen)
 			p := New(Options{
-				Port:        openPort,
-				Timeout:     2 * time.Second,
-				Concurrency: 4,
-				RootCAs:     testCertPool(t, srvOpen),
+				Port:           openPort,
+				Timeout:        2 * time.Second,
+				Concurrency:    4,
+				RootCAs:        testCertPool(t, srvOpen),
+				AllowNonPublic: true,
 			})
 
 			alive, err := p.CheckStage1(context.Background(), []string{openIP})
@@ -197,8 +198,9 @@ func TestCheckStage1(t *testing.T) {
 		})
 		ip, port := serverHostPort(t, srv)
 		pUntrusted := New(Options{
-			Port:    port,
-			Timeout: 2 * time.Second,
+			Port:           port,
+			Timeout:        2 * time.Second,
+			AllowNonPublic: true,
 		})
 		aliveUntrusted, err := pUntrusted.CheckStage1(context.Background(), []string{ip})
 		if err != nil {
@@ -217,9 +219,10 @@ func TestCheckStage1(t *testing.T) {
 		})
 		openIP, openPort := serverHostPort(t, srvOpen)
 		p := New(Options{
-			Port:    openPort,
-			Timeout: 2 * time.Second,
-			RootCAs: testCertPool(t, srvOpen),
+			Port:           openPort,
+			Timeout:        2 * time.Second,
+			RootCAs:        testCertPool(t, srvOpen),
+			AllowNonPublic: true,
 		})
 		alive, err := p.CheckStage1(context.Background(), []string{openIP})
 		if err != nil {
@@ -243,9 +246,10 @@ func TestCheckStage1(t *testing.T) {
 				})
 				openIP, openPort := serverHostPort(t, srvOpen)
 				p := New(Options{
-					Port:    openPort,
-					Timeout: 2 * time.Second,
-					RootCAs: testCertPool(t, srvOpen),
+					Port:           openPort,
+					Timeout:        2 * time.Second,
+					RootCAs:        testCertPool(t, srvOpen),
+					AllowNonPublic: true,
 				})
 				alive, err := p.CheckStage1(context.Background(), []string{openIP})
 				if err != nil {
@@ -275,7 +279,7 @@ func TestCheckStage1(t *testing.T) {
 				_, _ = w.Write(payload)
 			})
 			openIP, openPort := serverHostPort(t, srvOpen)
-			p := New(Options{Port: openPort, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srvOpen)})
+			p := New(Options{Port: openPort, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srvOpen), AllowNonPublic: true})
 			alive, err := p.CheckStage1(context.Background(), []string{openIP})
 			if err != nil || !slices.Equal(alive, []string{openIP}) {
 				t.Errorf("alive=%v err=%v; want [%s]", alive, err, openIP)
@@ -290,7 +294,7 @@ func TestCheckStage1(t *testing.T) {
 				_, _ = w.Write(payload)
 			})
 			openIP, openPort := serverHostPort(t, srvOpen)
-			p := New(Options{Port: openPort, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srvOpen)})
+			p := New(Options{Port: openPort, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srvOpen), AllowNonPublic: true})
 			alive, err := p.CheckStage1(context.Background(), []string{openIP})
 			if err != nil || len(alive) != 0 {
 				t.Errorf("alive=%v err=%v; want empty (geoblocked gzip)", alive, err)
@@ -315,9 +319,10 @@ func TestCheckStage1(t *testing.T) {
 		})
 		openIP, openPort := serverHostPort(t, srvOpen)
 		p := New(Options{
-			Port:    openPort,
-			Timeout: 2 * time.Second,
-			RootCAs: testCertPool(t, srvOpen),
+			Port:           openPort,
+			Timeout:        2 * time.Second,
+			RootCAs:        testCertPool(t, srvOpen),
+			AllowNonPublic: true,
 		})
 		alive, err := p.CheckStage1(context.Background(), []string{openIP})
 		if err != nil {
@@ -342,9 +347,10 @@ func TestProxyBypass(t *testing.T) {
 	ip, port := serverHostPort(t, srv)
 
 	p := New(Options{
-		Port:    port,
-		Timeout: 2 * time.Second,
-		RootCAs: testCertPool(t, srv),
+		Port:           port,
+		Timeout:        2 * time.Second,
+		RootCAs:        testCertPool(t, srv),
+		AllowNonPublic: true,
 	})
 	alive, err := p.CheckStage1(context.Background(), []string{ip})
 	if err != nil {
@@ -406,11 +412,12 @@ func TestFullCheck(t *testing.T) {
 	}
 
 	p := New(Options{
-		Port:          port,
-		Timeout:       2 * time.Second,
-		Concurrency:   8,
-		LatencyProbes: 3,
-		RootCAs:       testCertPool(t, srv),
+		Port:           port,
+		Timeout:        2 * time.Second,
+		Concurrency:    8,
+		LatencyProbes:  3,
+		RootCAs:        testCertPool(t, srv),
+		AllowNonPublic: true,
 	})
 
 	results, err := p.FullCheck(context.Background(), []string{ip}, checks)
@@ -460,7 +467,7 @@ func TestLatencyEvenSamplesAndPartialFailure(t *testing.T) {
 				_, _ = w.Write([]byte("ok"))
 			})
 			ip, port := serverHostPort(t, srv)
-			p := New(Options{Port: port, Timeout: 2 * time.Second, LatencyProbes: probes, RootCAs: testCertPool(t, srv)})
+			p := New(Options{Port: port, Timeout: 2 * time.Second, LatencyProbes: probes, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
 			results, err := p.FullCheck(context.Background(), []string{ip}, nil)
 			if err != nil {
 				t.Fatalf("FullCheck error: %v", err)
@@ -485,7 +492,7 @@ func TestLatencyEvenSamplesAndPartialFailure(t *testing.T) {
 			_, _ = w.Write([]byte("ok"))
 		})
 		ip, port := serverHostPort(t, srv)
-		p := New(Options{Port: port, Timeout: 2 * time.Second, LatencyProbes: 3, RootCAs: testCertPool(t, srv)})
+		p := New(Options{Port: port, Timeout: 2 * time.Second, LatencyProbes: 3, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
 		results, err := p.FullCheck(context.Background(), []string{ip}, nil)
 		if err != nil {
 			t.Fatalf("FullCheck error: %v", err)
@@ -517,7 +524,7 @@ func TestMidRunCancellation(t *testing.T) {
 			<-r.Context().Done()
 		})
 		ip, port := serverHostPort(t, srv)
-		p := New(Options{Port: port, Timeout: 5 * time.Second, Concurrency: 1, RootCAs: testCertPool(t, srv)})
+		p := New(Options{Port: port, Timeout: 5 * time.Second, Concurrency: 1, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
 
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
@@ -551,7 +558,7 @@ func TestMidRunCancellation(t *testing.T) {
 			<-r.Context().Done()
 		})
 		ip, port := serverHostPort(t, srv)
-		p := New(Options{Port: port, Timeout: 5 * time.Second, Concurrency: 1, LatencyProbes: 2, RootCAs: testCertPool(t, srv)})
+		p := New(Options{Port: port, Timeout: 5 * time.Second, Concurrency: 1, LatencyProbes: 2, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
 
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
@@ -593,10 +600,11 @@ func TestFullCheckAllLatencyProbesFail(t *testing.T) {
 	}
 
 	p := New(Options{
-		Port:          port,
-		Timeout:       2 * time.Second,
-		LatencyProbes: 3,
-		RootCAs:       testCertPool(t, srv),
+		Port:           port,
+		Timeout:        2 * time.Second,
+		LatencyProbes:  3,
+		RootCAs:        testCertPool(t, srv),
+		AllowNonPublic: true,
 	})
 
 	results, err := p.FullCheck(context.Background(), []string{ip}, checks)
@@ -699,11 +707,12 @@ func TestProgressCallbacks(t *testing.T) {
 	var s2Calls, s2LastDone, s2LastTotal atomic.Int64
 
 	p := New(Options{
-		Port:          port,
-		Timeout:       2 * time.Second,
-		Concurrency:   1,
-		LatencyProbes: 1,
-		RootCAs:       testCertPool(t, srv),
+		Port:           port,
+		Timeout:        2 * time.Second,
+		Concurrency:    1,
+		LatencyProbes:  1,
+		RootCAs:        testCertPool(t, srv),
+		AllowNonPublic: true,
 		OnStage1Progress: func(done, total, alive int) {
 			s1Calls.Add(1)
 			s1LastDone.Store(int64(done))
@@ -758,9 +767,10 @@ func TestProbeDomainMeasuresTCPConnectRTT(t *testing.T) {
 
 	ip, port := serverHostPort(t, srv)
 	p := New(Options{
-		Port:    port,
-		Timeout: 2 * time.Second,
-		RootCAs: testCertPool(t, srv),
+		Port:           port,
+		Timeout:        2 * time.Second,
+		RootCAs:        testCertPool(t, srv),
+		AllowNonPublic: true,
 	})
 	check := domains.DomainCheck{
 		Host:          "example.com",
@@ -775,5 +785,56 @@ func TestProbeDomainMeasuresTCPConnectRTT(t *testing.T) {
 	}
 	if elapsed <= 0 || elapsed >= 80*time.Millisecond {
 		t.Errorf("probeDomain elapsed = %v; want (0, 80ms) measuring TCP connect RTT, not 120ms HTTP sleep", elapsed)
+	}
+}
+
+func TestRejectsNonPublicAndMalformedIPs(t *testing.T) {
+	var hits atomic.Int64
+	srv := newLocalTLSServerWithCert(t, []string{"open.spotify.com"}, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	ip, port := serverHostPort(t, srv)
+	p := New(Options{
+		Port:        port,
+		Timeout:     time.Second,
+		Concurrency: 2,
+		RootCAs:     testCertPool(t, srv),
+	})
+
+	bad := []string{ip, "10.0.0.1", "169.254.169.254", "::1", "not-an-ip"}
+	var s1Done, s2Done atomic.Int64
+	p.opts.OnStage1Progress = func(_, _, _ int) { s1Done.Add(1) }
+	p.opts.OnStage2Progress = func(_, _ int) { s2Done.Add(1) }
+
+	alive, err := p.CheckStage1(context.Background(), bad)
+	if err != nil {
+		t.Fatalf("CheckStage1 error: %v", err)
+	}
+	if len(alive) != 0 {
+		t.Errorf("CheckStage1 allowed non-public/invalid IPs: %v", alive)
+	}
+	if s1Done.Load() != int64(len(bad)) {
+		t.Errorf("stage1 progress = %d; want %d", s1Done.Load(), len(bad))
+	}
+
+	checks := []domains.DomainCheck{{Host: "open.spotify.com", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200}}}
+	res, err := p.FullCheck(context.Background(), bad, checks)
+	if err != nil {
+		t.Fatalf("FullCheck error: %v", err)
+	}
+	if len(res) != len(bad) {
+		t.Fatalf("FullCheck len = %d; want %d", len(res), len(bad))
+	}
+	for _, r := range res {
+		if r.PassedCount != 0 || !r.LatencyFailed || len(r.FailedDomains) != 1 {
+			t.Errorf("expected failed result for %q, got %+v", r.IP, r)
+		}
+	}
+	if s2Done.Load() != int64(len(bad)*len(checks)) {
+		t.Errorf("stage2 progress = %d; want %d", s2Done.Load(), len(bad)*len(checks))
+	}
+	if hits.Load() != 0 {
+		t.Errorf("server received %d hits; want 0 when AllowNonPublic is false", hits.Load())
 	}
 }

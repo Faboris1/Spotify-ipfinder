@@ -3,6 +3,7 @@ package hosts
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,6 +20,7 @@ const (
 	defaultKeepBackups   = 20
 	rotatingTimeLayout   = "2006-01-02_150405"
 	maxRotatingCollision = 10000
+	maxBackupSeq         = math.MaxInt - 1
 )
 
 var rotatingBackupRe = regexp.MustCompile(`^hosts_(\d{4}-\d{2}-\d{2}_\d{6})(?:_(\d+))?\.bak$`)
@@ -38,12 +40,15 @@ func writeRotatingBackup(backupDir string, raw []byte, now time.Time, keep int) 
 	if err := createUniqueBackup(dir, stamp, raw); err != nil {
 		return err
 	}
-	pruneRotatingBackups(dir, keep)
-	return nil
+	return pruneRotatingBackups(dir, keep)
 }
 
 func createUniqueBackup(dir, stamp string, raw []byte) error {
-	for n := nextBackupSeq(dir, stamp); n < maxRotatingCollision; n++ {
+	start, err := nextBackupSeq(dir, stamp)
+	if err != nil {
+		return fmt.Errorf("scan rotating backups in %s: %w", dir, err)
+	}
+	for n := start; n < maxRotatingCollision; n++ {
 		name := "hosts_" + stamp + ".bak"
 		if n > 0 {
 			name = "hosts_" + stamp + "_" + strconv.Itoa(n) + ".bak"
@@ -63,12 +68,23 @@ func createUniqueBackup(dir, stamp string, raw []byte) error {
 	return fmt.Errorf("write rotating backup in %s: too many collisions", dir)
 }
 
+func parseBackupSeq(raw string) (int, bool) {
+	if raw == "" {
+		return 0, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n >= maxBackupSeq {
+		return 0, false
+	}
+	return n, true
+}
+
 // nextBackupSeq returns the first unused sequence for stamp, always greater than
 // any existing one so a pruned base name never makes a newer backup look older.
-func nextBackupSeq(dir, stamp string) int {
+func nextBackupSeq(dir, stamp string) (int, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	next := 0
 	for _, entry := range entries {
@@ -76,15 +92,15 @@ func nextBackupSeq(dir, stamp string) int {
 		if m == nil || m[1] != stamp {
 			continue
 		}
-		seq := 0
-		if m[2] != "" {
-			seq, _ = strconv.Atoi(m[2])
+		seq, ok := parseBackupSeq(m[2])
+		if !ok {
+			continue
 		}
 		if seq+1 > next {
 			next = seq + 1
 		}
 	}
-	return next
+	return next, nil
 }
 
 // createOnceFileStrict creates path exclusively and reports os.ErrExist when
@@ -95,6 +111,11 @@ func createOnceFileStrict(path string, data []byte) error {
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		_ = os.Remove(path)
 		return err
@@ -112,11 +133,37 @@ type rotatingBackup struct {
 	seq   int
 }
 
-func pruneRotatingBackups(dir string, keep int) {
+func pruneRotatingBackups(dir string, keep int) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read rotating backup directory %s: %w", dir, err)
 	}
+	found := collectRotatingBackups(entries)
+	if len(found) <= keep {
+		return nil
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].stamp != found[j].stamp {
+			return found[i].stamp < found[j].stamp
+		}
+		return found[i].seq < found[j].seq
+	})
+	var removeErrs []error
+	for _, old := range found[:len(found)-keep] {
+		if err := os.Remove(filepath.Join(dir, old.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			removeErrs = append(removeErrs, err)
+		}
+	}
+	if len(removeErrs) > 0 {
+		return fmt.Errorf("prune rotating backups in %s: %w", dir, errors.Join(removeErrs...))
+	}
+	return nil
+}
+
+func collectRotatingBackups(entries []os.DirEntry) []rotatingBackup {
 	found := make([]rotatingBackup, 0, len(entries))
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
@@ -126,22 +173,11 @@ func pruneRotatingBackups(dir string, keep int) {
 		if m == nil {
 			continue
 		}
-		seq := 0
-		if m[2] != "" {
-			seq, _ = strconv.Atoi(m[2])
+		seq, ok := parseBackupSeq(m[2])
+		if !ok {
+			continue
 		}
 		found = append(found, rotatingBackup{name: entry.Name(), stamp: m[1], seq: seq})
 	}
-	if len(found) <= keep {
-		return
-	}
-	sort.Slice(found, func(i, j int) bool {
-		if found[i].stamp != found[j].stamp {
-			return found[i].stamp < found[j].stamp
-		}
-		return found[i].seq < found[j].seq
-	})
-	for _, old := range found[:len(found)-keep] {
-		_ = os.Remove(filepath.Join(dir, old.name))
-	}
+	return found
 }

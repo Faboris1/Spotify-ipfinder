@@ -355,7 +355,8 @@ func formatWatchCountdown(s watchdog.Snapshot, now time.Time) string {
 }
 
 func formatWatchPendingRow(t Theme, p *watchdog.PendingApply) string {
-	txt := fmt.Sprintf("Ожидает применения: %s (%d/%d)", p.IP, p.PassedCount, p.TotalDomains)
+	ip := SanitizeText(p.IP)
+	txt := fmt.Sprintf("Ожидает применения: %s (%d/%d)", ip, p.PassedCount, p.TotalDomains)
 	return t.Amber("▲ " + fitVisible(txt, watchCardInner-2))
 }
 
@@ -363,8 +364,14 @@ func formatWatchEventRow(t Theme, ev watchdog.Event) string {
 	ts := ev.At.Format("15:04:05")
 	icon, msgColor := watchEventStyle(t, ev.Level)
 	prefixWidth := VisibleWidth(ts) + 1 + VisibleWidth(icon) + 1
-	msg := fitVisible(strings.Join(strings.Fields(ev.Message), " "), watchCardInner-prefixWidth)
+	clean := normalizeSingleLine(ev.Message)
+	msg := fitVisible(clean, watchCardInner-prefixWidth)
 	return t.Muted(ts) + " " + icon + " " + msgColor(msg)
+}
+
+func normalizeSingleLine(s string) string {
+	s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(s)
+	return strings.Join(strings.Fields(SanitizeText(s)), " ")
 }
 
 func watchEventStyle(t Theme, level string) (string, func(string) string) {

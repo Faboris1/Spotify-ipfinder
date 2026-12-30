@@ -44,6 +44,12 @@ func TestNewFlagsAndConflicts(t *testing.T) {
 		{"conflict pick and auto", []string{"--pick", "1.1.1.1", "--auto"}, true},
 		{"conflict remove and prune", []string{"--remove", "--prune"}, true},
 		{"conflict status and doctor", []string{"--status", "--doctor"}, true},
+		{"conflict version and check", []string{"--version", "--check"}, true},
+		{"conflict doctor and extra-cdn", []string{"--doctor", "--extra-cdn"}, true},
+		{"conflict doctor and restart-spotify", []string{"--doctor", "--restart-spotify"}, true},
+		{"conflict remove and extra-cdn", []string{"--remove", "--extra-cdn"}, true},
+		{"conflict multiple elevated flags", []string{"--elevated-apply", "a.json", "--elevated-remove", "b.json"}, true},
+		{"concurrency above cap rejected", []string{"--concurrency", "129"}, true},
 		{"elevated apply hidden flag", []string{"--elevated-apply", "req.json", "--elevated-result", "res.json"}, false},
 	}
 	for _, tc := range tests {
@@ -173,7 +179,7 @@ func TestPickRemoveAndAutostart(t *testing.T) {
 		}
 		d.isAdmin = func() bool { return false }
 		d.runElevatedWait = func([]string, time.Duration) (int, error) { return 0, elevate.ErrUACCancelled }
-		if code := run(context.Background(), []string{"--autostart", "install", "--no-color"}, d); code != 0 || !strings.Contains(stdout.String(), "UAC") {
+		if code := run(context.Background(), []string{"--autostart", "install", "--no-color"}, d); code != 1 || !strings.Contains(stdout.String(), "UAC") {
 			t.Fatalf("uac cancel code=%d stdout=%q", code, stdout.String())
 		}
 		d.runElevatedWait = func([]string, time.Duration) (int, error) { return 1, errors.New("uac err") }
@@ -216,7 +222,7 @@ func TestTrayAdapterRotatingLogAndWatchdogService(t *testing.T) {
 	d.hostsPath = filepath.Join(dir, "hosts")
 	var helperArgs []string
 	d.runElevatedWait = func(args []string, _ time.Duration) (int, error) { helperArgs = args; return 0, nil }
-	svc := newWatchdogService(config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, appcfg.Default().Normalize(), d, nil, nil)
+	svc := newWatchdogService(config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, appcfg.Default().Normalize(), d, nil, nil, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	adapter := &trayAdapter{ctx: ctx, cancel: cancel, dataDir: dir, logPath: logPath, log: lg, svc: svc, d: d}
 	adapter.ToggleWatchdog()
@@ -239,6 +245,10 @@ func TestTrayAdapterRotatingLogAndWatchdogService(t *testing.T) {
 	// Exercise ToggleAutostart, Elevate, CheckUpdate branches, and notify
 	d.autostartInstall = func(context.Context, string) error { return nil }
 	d.autostartUninstall = func(context.Context) error { return nil }
+	autostartState := false
+	d.autostartInstall = func(context.Context, string) error { autostartState = true; return nil }
+	d.autostartUninstall = func(context.Context) error { autostartState = false; return nil }
+	d.autostartQuery = func(context.Context) (bool, error) { return autostartState, nil }
 	d.relaunchWithArgs = func(args []string) error {
 		if !slices.Contains(args, "--from-elevation-restart") {
 			t.Fatalf("missing --from-elevation-restart in %v", args)
@@ -248,7 +258,7 @@ func TestTrayAdapterRotatingLogAndWatchdogService(t *testing.T) {
 	d.checkUpdate = func(context.Context) (watchdog.UpdateInfo, error) {
 		return watchdog.UpdateInfo{LatestTag: "v9.9.9", Available: true}, nil
 	}
-	svc2 := newWatchdogService(config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, appcfg.Default().Normalize(), d, nil, nil)
+	svc2 := newWatchdogService(config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, appcfg.Default().Normalize(), d, nil, nil, nil)
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	a2 := &trayAdapter{ctx: ctx2, cancel: cancel2, cfg: config{DataDir: dir, HostsPath: d.hostsPath, ExtraCDN: true}, dataDir: dir, logPath: logPath, log: lg, svc: svc2, d: d}
 	a2.notify("test", "hello")
@@ -281,7 +291,7 @@ func TestTrayAdapterRotatingLogAndWatchdogService(t *testing.T) {
 		t.Fatalf("pick 0 passed code=%d, want 1", code)
 	}
 	dp.checkSingleIP = func(_ context.Context, ip string, checks []domains.DomainCheck) (probe.IPResult, error) {
-		return probe.IPResult{IP: ip, PassedDomains: []string{"open.spotify.com"}, PassedCount: 1, TotalDomains: len(checks)}, nil
+		return probe.IPResult{IP: ip, PassedDomains: []string{"open.spotify.com"}, PassedCount: 12, TotalDomains: len(checks)}, nil
 	}
 	dp.updateHostsOpts = func(string, string, string, []string, []string, int, bool) (bool, error) { return false, nil }
 	if code := run(context.Background(), []string{"--pick", "1.1.1.1", "--no-color"}, dp); code != 0 {

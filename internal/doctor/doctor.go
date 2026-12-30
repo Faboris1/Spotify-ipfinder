@@ -25,7 +25,9 @@ const (
 // Report collects the results of a read-only system and connectivity diagnosis.
 type Report struct {
 	HostsStatus        hosts.Status
+	HostsErr           string
 	Conflicts          []hosts.Conflict
+	ConflictsErr       string
 	LiveChecked        bool
 	LiveOK             bool
 	LivePing           time.Duration
@@ -33,11 +35,13 @@ type Report struct {
 	IPv6               IPv6Status
 	IsAdmin            bool
 	AutostartInstalled bool
+	AutostartErr       string
 	SpotifyRunning     bool
 	SpotifyPath        string
 	DataDir            string
 	DataDirWritable    bool
 	SavedIPCount       int
+	LoadIPsErr         string
 	CurrentVersion     string
 	LatestVersion      string
 	UpdateAvailable    bool
@@ -57,6 +61,7 @@ type Deps struct {
 	CheckIPv6          func(ctx context.Context, hostsActive bool) IPv6Status
 	IsAdmin            func() bool
 	AutostartInstalled func(ctx context.Context) bool
+	AutostartQuery     func(ctx context.Context) (bool, error)
 	SpotifyRunning     func() bool
 	FindSpotify        func() (string, bool)
 	IsDirWritable      func(dir string) bool
@@ -195,12 +200,23 @@ func collectLocalChecks(ctx context.Context, d Deps, rep *Report) {
 		rep.HostsStatus = st
 	} else {
 		rep.HostsStatus.HostsPath = d.HostsPath
+		rep.HostsErr = err.Error()
 	}
 	if conflicts, err := d.FindConflicts(d.HostsPath, managed); err == nil {
 		rep.Conflicts = conflicts
+	} else {
+		rep.ConflictsErr = err.Error()
 	}
 	rep.IsAdmin = d.IsAdmin()
-	rep.AutostartInstalled = d.AutostartInstalled(ctx)
+	if d.AutostartQuery != nil {
+		installed, err := d.AutostartQuery(ctx)
+		rep.AutostartInstalled = installed
+		if err != nil {
+			rep.AutostartErr = err.Error()
+		}
+	} else {
+		rep.AutostartInstalled = d.AutostartInstalled(ctx)
+	}
 	rep.SpotifyRunning = d.SpotifyRunning()
 	if path, ok := d.FindSpotify(); ok {
 		rep.SpotifyPath = path
@@ -209,6 +225,8 @@ func collectLocalChecks(ctx context.Context, d Deps, rep *Report) {
 	if d.DataDir != "" {
 		if ips, err := d.LoadIPs(filepath.Join(d.DataDir, ipsFileName)); err == nil {
 			rep.SavedIPCount = len(ips)
+		} else {
+			rep.LoadIPsErr = err.Error()
 		}
 	}
 }

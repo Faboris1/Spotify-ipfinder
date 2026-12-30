@@ -5,6 +5,8 @@ package tray
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -99,27 +101,121 @@ func TestCreateAndDestroyStatusIcons(t *testing.T) {
 
 func TestAcquireSingleInstance(t *testing.T) {
 	name := fmt.Sprintf("Local\\Spotify-ipfinderTrayTest-%d", time.Now().UnixNano())
-	rel1, ok := AcquireSingleInstance(name, 0)
-	if !ok {
-		t.Fatal("first AcquireSingleInstance should succeed")
+	rel1, ok, err := AcquireSingleInstance(name, 0)
+	if err != nil || !ok {
+		t.Fatalf("first AcquireSingleInstance should succeed, ok=%v err=%v", ok, err)
 	}
 	defer rel1()
 
-	if _, ok2 := AcquireSingleInstance(name, 0); ok2 {
-		t.Fatal("second AcquireSingleInstance should report collision")
+	if _, ok2, err2 := AcquireSingleInstance(name, 0); err2 != nil || ok2 {
+		t.Fatalf("second AcquireSingleInstance should report collision (false, nil), got ok=%v err=%v", ok2, err2)
 	}
-	if _, ok3 := AcquireSingleInstance(name, 80*time.Millisecond); ok3 {
-		t.Fatal("retry AcquireSingleInstance should still report collision while held")
+	if _, ok3, err3 := AcquireSingleInstance(name, 80*time.Millisecond); err3 != nil || ok3 {
+		t.Fatalf("retry AcquireSingleInstance should still report collision (false, nil), got ok=%v err=%v", ok3, err3)
 	}
 
 	rel1()
 	rel1() // idempotent
 
-	rel4, ok4 := AcquireSingleInstance(name, 0)
-	if !ok4 {
-		t.Fatal("AcquireSingleInstance after release should succeed")
+	rel4, ok4, err4 := AcquireSingleInstance(name, 0)
+	if err4 != nil || !ok4 {
+		t.Fatalf("AcquireSingleInstance after release should succeed, ok=%v err=%v", ok4, err4)
 	}
 	rel4()
+
+	if _, okBad, errBad := AcquireSingleInstance("bad\x00name", 0); okBad || errBad == nil {
+		t.Fatalf("invalid mutex name should return (false, err), got ok=%v err=%v", okBad, errBad)
+	}
+}
+
+func TestValidateOpenTargetAndConfirmGuard(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "app.log")
+	txtFile := filepath.Join(dir, "notes.txt")
+	exeFile := filepath.Join(dir, "run.exe")
+	for _, f := range []string{logFile, txtFile, exeFile} {
+		if err := os.WriteFile(f, []byte("test"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	allowed := []string{
+		"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.1.0",
+		dir,
+		logFile,
+		txtFile,
+	}
+	for _, target := range allowed {
+		if _, err := validateOpenTarget(target); err != nil {
+			t.Errorf("expected allowed target %q, got error: %v", target, err)
+		}
+	}
+
+	rejected := []string{
+		"",
+		"https://github.com/Faboris1/Spotify-ipfinder/releases\n",
+		"http://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.1.0",
+		"https://evil.example/Faboris1/Spotify-ipfinder/releases/tag/v2.1.0",
+		"https://user:pass@github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.1.0",
+		"https://github.com/other/repo/releases",
+		"file:///C:/Windows/System32/cmd.exe",
+		"javascript:alert(1)",
+		`\\server\share\file.txt`,
+		`//server/share/file.txt`,
+		"relative.txt",
+		exeFile,
+		filepath.Join(dir, "script.bat"),
+		filepath.Join(dir, "missing.txt"),
+	}
+	for _, target := range rejected {
+		if got, err := validateOpenTarget(target); err == nil {
+			t.Errorf("expected rejected target %q, got %q", target, got)
+		}
+	}
+
+	// Re-entrancy guard on MessageBoxConfirm.
+	confirming.Store(true)
+	defer confirming.Store(false)
+	if MessageBoxConfirm("t", "m") {
+		t.Error("MessageBoxConfirm must return false when already confirming")
+	}
+}
+
+func TestNotifyQueueCapAndClosedGuard(t *testing.T) {
+	c := &Controller{}
+	c.closed.Store(true)
+	c.Notify("ignored", "closed")
+	if len(c.notifyQueue) != 0 {
+		t.Fatalf("closed controller queued %d notifications", len(c.notifyQueue))
+	}
+
+	c2 := &Controller{hwnd: 1}
+	c2.closed.Store(true)
+	c2.Notify("ignored", "closed")
+	c2.Refresh()
+	if len(c2.notifyQueue) != 0 {
+		t.Fatalf("closed controller with hwnd queued %d notifications", len(c2.notifyQueue))
+	}
+
+	// Verify dropQueuedNotify removes matching seq cleanly.
+	c2.notifyQueue = []notifyPayload{
+		{seq: 1, title: "a"},
+		{seq: 2, title: "b"},
+		{seq: 3, title: "c"},
+	}
+	c2.dropQueuedNotify(2)
+	if len(c2.notifyQueue) != 2 || c2.notifyQueue[0].seq != 1 || c2.notifyQueue[1].seq != 3 {
+		t.Fatalf("unexpected queue after drop: %+v", c2.notifyQueue)
+	}
+
+	// Verify pendingStop path in handleMessage when menuOpen is true.
+	c2.menuOpen = true
+	if !c2.handleMessage(wmAppStop, 0) {
+		t.Fatal("wmAppStop should be handled")
+	}
+	if !c2.pendingStop || !c2.closed.Load() {
+		t.Fatalf("expected pendingStop=true and closed=true, got pendingStop=%v closed=%v", c2.pendingStop, c2.closed.Load())
+	}
 }
 
 func TestConsoleAndOpenTargetHelpers(t *testing.T) {

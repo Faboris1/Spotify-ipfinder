@@ -96,7 +96,7 @@ func newTestDeps(t *testing.T) (deps, *bytes.Buffer, *bytes.Buffer) {
 			FindSpotify:        func() (string, bool) { return "", false },
 			IsDirWritable:      func(string) bool { return true },
 			CheckUpdate: func(context.Context, string) (doctor.ReleaseInfo, bool, error) {
-				return doctor.ReleaseInfo{TagName: "v2.0.0"}, false, nil
+				return doctor.ReleaseInfo{TagName: "v2.0.1"}, false, nil
 			},
 		},
 		launchTrayDetached: func(string, []string) error { return nil },
@@ -190,7 +190,7 @@ func TestParseFlags(t *testing.T) {
 
 func TestBuildForwardArgs(t *testing.T) {
 	defaults := config{Concurrency: defaultConcurrency, Timeout: defaultTimeout, MinPass: defaultMinPass}
-	if got := buildForwardArgs(defaults, "--apply"); !slices.Equal(got, []string{"--apply"}) {
+	if got := buildForwardArgs(defaults, nil, "--apply"); !slices.Equal(got, []string{"--apply"}) {
 		t.Fatalf("got %v, want [--apply]", got)
 	}
 	full := config{
@@ -203,7 +203,7 @@ func TestBuildForwardArgs(t *testing.T) {
 		MinPass:        12,
 	}
 	want := []string{"--apply", "--extra-cdn", "--prune", "--no-color", "--restart-spotify", "--concurrency", "16", "--timeout", "2s", "--min-pass", "12"}
-	if got := buildForwardArgs(full, "--apply"); !slices.Equal(got, want) {
+	if got := buildForwardArgs(full, nil, "--apply"); !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
@@ -238,11 +238,14 @@ func TestStatusModeAndHeaderFormatting(t *testing.T) {
 		}
 	})
 
-	t.Run("inactive and readStatus error handled calmly", func(t *testing.T) {
-		d, stdout, _ := newTestDeps(t)
+	t.Run("inactive and readStatus error returns exit 1 with warning", func(t *testing.T) {
+		d, stdout, stderr := newTestDeps(t)
 		d.readStatus = func(string, string) (hosts.Status, error) { return hosts.Status{}, errors.New("denied") }
-		if code := run(context.Background(), []string{"--status", "--no-color"}, d); code != 0 {
-			t.Fatalf("exit code = %d, want 0", code)
+		if code := run(context.Background(), []string{"--status", "--no-color"}, d); code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "denied") {
+			t.Fatalf("expected readStatus error in stderr: %q", stderr.String())
 		}
 		out := stdout.String()
 		if !strings.Contains(out, "hosts: стандартный · Обложки не настроены") || !strings.Contains(out, "Стандартный") {
@@ -570,10 +573,10 @@ func TestRunVersionHelpAndElevation(t *testing.T) {
 		t.Fatalf("version exit code = %d, want 0", code)
 	}
 	assertNoANSI(t, "version", stdout.String())
-	if appVersion != "2.0.0" {
-		t.Fatalf("appVersion = %q, want 2.0.0", appVersion)
+	if appVersion != "2.0.1" {
+		t.Fatalf("appVersion = %q, want 2.0.1", appVersion)
 	}
-	if !strings.Contains(stdout.String(), appName) || !strings.Contains(stdout.String(), "v2.0.0") {
+	if !strings.Contains(stdout.String(), appName) || !strings.Contains(stdout.String(), "v2.0.1") {
 		t.Fatalf("unexpected version output: %q", stdout.String())
 	}
 
@@ -735,8 +738,8 @@ func TestEmptyStatesAndErrors(t *testing.T) {
 
 	t.Run("zero working shows empty state for check and apply", func(t *testing.T) {
 		d, stdout, _ := newTestDeps(t)
-		if code := run(context.Background(), []string{"--check", "--min-pass", "18"}, d); code != 0 {
-			t.Fatalf("check exit code = %d, want 0", code)
+		if code := run(context.Background(), []string{"--check", "--min-pass", "18"}, d); code != 1 {
+			t.Fatalf("check exit code = %d, want 1", code)
 		}
 		for _, want := range []string{"не найдены", "--min-pass", "--extra-cdn", "--doctor", "--restore"} {
 			if !strings.Contains(stdout.String(), want) {

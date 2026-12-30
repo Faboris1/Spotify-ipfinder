@@ -19,11 +19,15 @@ type Status struct {
 	HasLikedCover   bool
 	HasOrigBackup   bool
 	HasLatestBackup bool
+	Shadowed        bool
+	MixedIPs        bool
 	HostsPath       string
 }
 
 type blockEntry struct {
+	line    int
 	ip      string
+	addr    netip.Addr
 	domains []string
 }
 
@@ -52,12 +56,13 @@ func ReadStatus(hostsPath, backupDir string) (Status, error) {
 		entries, _ = extractBlockEntries(lines, legacyBeginMarker, legacyEndMarker)
 	}
 	applyBlockEntries(&st, entries)
+	st.Shadowed = hasShadowedEntry(entries, firstOccurrenceMap(lines))
 	return st, nil
 }
 
 func regularFileExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
 }
 
 func extractBlockEntries(lines []string, beginMarker, endMarker string) ([]blockEntry, bool) {
@@ -67,7 +72,7 @@ func extractBlockEntries(lines []string, beginMarker, endMarker string) ([]block
 		inBlock bool
 		found   bool
 	)
-	for _, line := range lines {
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		switch trimmed {
 		case beginMarker:
@@ -84,7 +89,7 @@ func extractBlockEntries(lines []string, beginMarker, endMarker string) ([]block
 			if !inBlock {
 				continue
 			}
-			if entry, ok := parseBlockEntry(line); ok {
+			if entry, ok := parseBlockEntry(i+1, line); ok {
 				pending = append(pending, entry)
 			}
 		}
@@ -92,7 +97,7 @@ func extractBlockEntries(lines []string, beginMarker, endMarker string) ([]block
 	return entries, found
 }
 
-func parseBlockEntry(line string) (blockEntry, bool) {
+func parseBlockEntry(lineNo int, line string) (blockEntry, bool) {
 	active, _, _ := strings.Cut(line, "#")
 	fields := strings.Fields(active)
 	if len(fields) < 2 {
@@ -106,17 +111,23 @@ func parseBlockEntry(line string) (blockEntry, bool) {
 	for _, d := range fields[1:] {
 		domains = append(domains, strings.ToLower(d))
 	}
-	return blockEntry{ip: addr.String(), domains: domains}, true
+	return blockEntry{line: lineNo, ip: addr.String(), addr: addr.Unmap(), domains: domains}, true
 }
 
 func applyBlockEntries(st *Status, entries []blockEntry) {
 	if len(entries) == 0 {
 		return
 	}
+	var firstAddr netip.Addr
+	hasFirstAddr := false
 	seen := make(map[string]struct{})
 	for _, entry := range entries {
-		if st.IP == "" {
+		if !hasFirstAddr {
+			firstAddr = entry.addr
+			hasFirstAddr = true
 			st.IP = entry.ip
+		} else if entry.addr != firstAddr {
+			st.MixedIPs = true
 		}
 		for _, domain := range entry.domains {
 			if _, ok := seen[domain]; ok {
@@ -132,4 +143,15 @@ func applyBlockEntries(st *Status, entries []blockEntry) {
 	if len(st.Domains) > 0 {
 		st.Active = true
 	}
+}
+
+func hasShadowedEntry(entries []blockEntry, first map[string]netip.Addr) bool {
+	for _, entry := range entries {
+		for _, domain := range entry.domains {
+			if got, ok := first[domain]; ok && got != entry.addr {
+				return true
+			}
+		}
+	}
+	return false
 }

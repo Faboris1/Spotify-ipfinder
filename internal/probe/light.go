@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -25,6 +26,13 @@ const internetProbeTimeout = 3 * time.Second
 func (p *Prober) LightCheck(ctx context.Context, ip string, checks []domains.DomainCheck) (bool, time.Duration) {
 	if len(checks) == 0 || ctx.Err() != nil {
 		return false, 0
+	}
+	if ip != "" {
+		canonical, ok := p.isAllowedIP(ip)
+		if !ok {
+			return false, 0
+		}
+		ip = canonical
 	}
 
 	oks := make([]bool, len(checks))
@@ -70,10 +78,14 @@ func (p *Prober) CheckSingleIP(ctx context.Context, ip string, checks []domains.
 	if ip == "" {
 		return IPResult{}, errors.New("probe: empty ip")
 	}
+	canonical, ok := p.isAllowedIP(ip)
+	if !ok {
+		return IPResult{}, fmt.Errorf("probe: disallowed or invalid ip %q", ip)
+	}
 
 	sem := make(chan struct{}, p.opts.Concurrency)
 	var done atomic.Int64
-	res := p.checkOneIP(ctx, sem, ip, checks, &done, len(checks))
+	res := p.checkOneIP(ctx, sem, canonical, checks, &done, len(checks))
 	if err := ctx.Err(); err != nil {
 		return IPResult{}, err
 	}

@@ -6,6 +6,8 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -16,14 +18,46 @@ var (
 	kernel32                = syscall.NewLazyDLL("kernel32.dll")
 	procGetOEMCP            = kernel32.NewProc("GetOEMCP")
 	procMultiByteToWideChar = kernel32.NewProc("MultiByteToWideChar")
+	procGetSystemDirectoryW = kernel32.NewProc("GetSystemDirectoryW")
 )
 
 func platformSupported() bool {
 	return true
 }
 
+func systemDir() string {
+	return resolveSystemDir(callGetSystemDirectoryW, os.Getenv("SystemRoot"))
+}
+
+func callGetSystemDirectoryW() (string, bool) {
+	buf := make([]uint16, 260)
+	n, _, _ := procGetSystemDirectoryW.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n == 0 {
+		return "", false
+	}
+	if int(n) >= len(buf) {
+		larger := make([]uint16, n+1)
+		n2, _, _ := procGetSystemDirectoryW.Call(uintptr(unsafe.Pointer(&larger[0])), uintptr(len(larger)))
+		if n2 == 0 || int(n2) >= len(larger) {
+			return "", false
+		}
+		return syscall.UTF16ToString(larger[:n2]), true
+	}
+	return syscall.UTF16ToString(buf[:n]), true
+}
+
 func schtasksPath() string {
-	return defaultWindowsSchtasks(os.Getenv("SystemRoot"))
+	return filepath.Join(systemDir(), "schtasks.exe")
+}
+
+// ProtectedExePath returns %ProgramFiles%\Spotify-ipfinder\Spotify-ipfinder.exe
+// on Windows (falling back to C:\Program Files\Spotify-ipfinder\Spotify-ipfinder.exe).
+func ProtectedExePath() string {
+	pf := strings.TrimSpace(os.Getenv("ProgramFiles"))
+	if pf == "" {
+		pf = `C:\Program Files`
+	}
+	return filepath.Join(pf, "Spotify-ipfinder", "Spotify-ipfinder.exe")
 }
 
 func defaultRunner(ctx context.Context, name string, args ...string) ([]byte, error) {

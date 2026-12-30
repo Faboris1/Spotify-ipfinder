@@ -4,7 +4,11 @@ package tray
 
 import (
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -20,14 +24,26 @@ const (
 	tpmBottomAlign = 0x0020
 	tpmRightButton = 0x0002
 	tpmReturnCmd   = 0x0100
+	mbOK           = 0x00000000
 	mbYesNo        = 0x00000004
+	mbIconError    = 0x00000010
 	mbIconQuestion = 0x00000020
 	mbTopMost      = 0x00040000
 	idYes          = 6
 )
 
+const allowedRepoPathPrefix = "/Faboris1/Spotify-ipfinder/"
+
+var confirming atomic.Bool
+
 // MessageBoxConfirm shows a topmost Yes/No Windows confirmation dialog.
+// If another confirmation dialog is already open, it returns false immediately.
 func MessageBoxConfirm(title, message string) bool {
+	if !confirming.CompareAndSwap(false, true) {
+		return false
+	}
+	defer confirming.Store(false)
+
 	tPtr, err1 := syscall.UTF16PtrFromString(title)
 	mPtr, err2 := syscall.UTF16PtrFromString(message)
 	if err1 != nil || err2 != nil {
@@ -42,16 +58,33 @@ func MessageBoxConfirm(title, message string) bool {
 	return res == idYes
 }
 
-// OpenTarget opens a file, directory, or URL using the default Windows handler.
+// MessageBoxError shows a topmost error dialog with an OK button.
+func MessageBoxError(title, message string) {
+	tPtr, err1 := syscall.UTF16PtrFromString(title)
+	mPtr, err2 := syscall.UTF16PtrFromString(message)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	procMessageBoxW.Call(
+		0,
+		uintptr(unsafe.Pointer(mPtr)),
+		uintptr(unsafe.Pointer(tPtr)),
+		mbOK|mbIconError|mbTopMost,
+	)
+}
+
+// OpenTarget opens an allowlisted GitHub release URL, a local directory, or a
+// local regular .log/.txt file using the default Windows handler.
 func OpenTarget(target string) error {
-	if target == "" {
-		return fmt.Errorf("tray: empty target")
+	safeTarget, err := validateOpenTarget(target)
+	if err != nil {
+		return err
 	}
 	verb, err := syscall.UTF16PtrFromString("open")
 	if err != nil {
 		return err
 	}
-	tPtr, err := syscall.UTF16PtrFromString(target)
+	tPtr, err := syscall.UTF16PtrFromString(safeTarget)
 	if err != nil {
 		return err
 	}
@@ -69,19 +102,99 @@ func OpenTarget(target string) error {
 	return nil
 }
 
+func validateOpenTarget(target string) (string, error) {
+	if target == "" {
+		return "", fmt.Errorf("tray: empty target")
+	}
+	if hasControlChar(target) {
+		return "", fmt.Errorf("tray: target contains control characters")
+	}
+	if u, err := url.Parse(target); err == nil && len(u.Scheme) > 1 {
+		return validateAllowedURL(u, target)
+	}
+	return validateLocalTarget(target)
+}
+
+func validateAllowedURL(u *url.URL, raw string) (string, error) {
+	if !strings.EqualFold(u.Scheme, "https") {
+		return "", fmt.Errorf("tray: disallowed URL scheme %q", u.Scheme)
+	}
+	if !strings.EqualFold(u.Host, "github.com") || u.User != nil || u.Opaque != "" {
+		return "", fmt.Errorf("tray: disallowed URL host")
+	}
+	if !strings.HasPrefix(u.Path, allowedRepoPathPrefix) {
+		return "", fmt.Errorf("tray: disallowed URL path")
+	}
+	return raw, nil
+}
+
+func validateLocalTarget(target string) (string, error) {
+	if strings.HasPrefix(target, `\\`) || strings.HasPrefix(target, "//") {
+		return "", fmt.Errorf("tray: UNC paths are not allowed")
+	}
+	clean := filepath.Clean(target)
+	if strings.HasPrefix(clean, `\\`) || !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("tray: target must be a local absolute path")
+	}
+	info, err := os.Lstat(clean)
+	if err != nil {
+		return "", fmt.Errorf("tray: stat target: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("tray: symlink targets are not allowed")
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", fmt.Errorf("tray: resolve target: %w", err)
+	}
+	if strings.HasPrefix(resolved, `\\`) || !filepath.IsAbs(resolved) {
+		return "", fmt.Errorf("tray: resolved path must be local and absolute")
+	}
+	return checkResolvedTarget(resolved)
+}
+
+func checkResolvedTarget(resolved string) (string, error) {
+	info, err := os.Lstat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("tray: stat resolved target: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("tray: resolved target is a symlink")
+	}
+	if info.IsDir() {
+		return resolved, nil
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("tray: target is not a regular file or directory")
+	}
+	ext := strings.ToLower(filepath.Ext(resolved))
+	if ext != ".log" && ext != ".txt" {
+		return "", fmt.Errorf("tray: disallowed file extension %q", ext)
+	}
+	return resolved, nil
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r <= 0x1f || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Controller) showPopupMenu() {
-	if c.menuOpen {
+	if c.menuOpen || c.closed.Load() {
 		return
 	}
 	c.menuOpen = true
-	defer func() { c.menuOpen = false }()
 
 	snap := c.backend.Snapshot()
 	menu, err := buildWin32Menu(BuildMenuSpec(snap))
 	if err != nil {
+		c.menuOpen = false
 		return
 	}
-	defer procDestroyMenu.Call(menu)
 
 	var pt winPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -90,8 +203,21 @@ func (c *Controller) showPopupMenu() {
 	flags := uintptr(tpmLeftAlign | tpmBottomAlign | tpmRightButton | tpmReturnCmd)
 	cmdID, _, _ := procTrackPopupMenuEx.Call(menu, flags, uintptr(pt.x), uintptr(pt.y), c.hwnd, 0)
 	procPostMessageW.Call(c.hwnd, wmNull, 0, 0)
-	if cmdID != 0 {
-		go DispatchCommand(uint32(cmdID), snap, c.backend)
+	procDestroyMenu.Call(menu)
+	c.menuOpen = false
+
+	if c.pendingStop {
+		c.pendingStop = false
+		c.deleteIcon()
+		procDestroyWindow.Call(c.hwnd)
+		return
+	}
+	if cmdID != 0 && !c.closed.Load() {
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			DispatchCommand(uint32(cmdID), snap, c.backend)
+		}()
 	}
 }
 
@@ -134,7 +260,11 @@ func appendMenuEntry(menu uintptr, spec MenuItemSpec) error {
 		if !spec.Enabled {
 			flags |= mfGrayed
 		}
-		procAppendMenuW.Call(menu, flags, sub, uintptr(unsafe.Pointer(labelPtr)))
+		ret, _, callErr := procAppendMenuW.Call(menu, flags, sub, uintptr(unsafe.Pointer(labelPtr)))
+		if ret == 0 {
+			procDestroyMenu.Call(sub)
+			return fmt.Errorf("tray: AppendMenuW submenu failed: %w", callErr)
+		}
 		return nil
 	}
 	flags := uintptr(mfString)
@@ -144,7 +274,9 @@ func appendMenuEntry(menu uintptr, spec MenuItemSpec) error {
 	if spec.Checked && !spec.Radio {
 		flags |= mfChecked
 	}
-	procAppendMenuW.Call(menu, flags, uintptr(spec.ID), uintptr(unsafe.Pointer(labelPtr)))
+	if ret, _, callErr := procAppendMenuW.Call(menu, flags, uintptr(spec.ID), uintptr(unsafe.Pointer(labelPtr))); ret == 0 {
+		return fmt.Errorf("tray: AppendMenuW failed: %w", callErr)
+	}
 	if spec.Radio && spec.Checked {
 		procCheckMenuRadioItem.Call(menu, uintptr(spec.ID), uintptr(spec.ID), uintptr(spec.ID), mfByCommand)
 	}

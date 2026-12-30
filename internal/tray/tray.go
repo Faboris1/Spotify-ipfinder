@@ -324,11 +324,11 @@ func dispatchPickIP(idx uint32, choices []IPChoice, b Backend) bool {
 	if uint64(idx) >= uint64(len(choices)) {
 		return false
 	}
-	ip := choices[idx].IP
-	if ip == "" {
+	choice := choices[idx]
+	if !choice.Working || choice.IP == "" {
 		return false
 	}
-	b.PickIP(ip)
+	b.PickIP(choice.IP)
 	return true
 }
 

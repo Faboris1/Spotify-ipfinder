@@ -3,9 +3,11 @@
 package elevate
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"syscall"
 	"time"
 	"unsafe"
@@ -18,6 +20,7 @@ const (
 	waitObject0           = 0x00000000
 	waitTimeout           = 0x00000102
 	infiniteWait          = 0xFFFFFFFF
+	waitPollSlice         = 200 * time.Millisecond
 )
 
 var (
@@ -25,7 +28,6 @@ var (
 	procWaitForSingleObject    = kernel32.NewProc("WaitForSingleObject")
 	procGetExitCodeProcess     = kernel32.NewProc("GetExitCodeProcess")
 	procCloseHandleKernel      = kernel32.NewProc("CloseHandle")
-	errElevatedWaitTimeout     = errors.New("elevated helper timed out")
 	errElevatedNoProcessHandle = errors.New("ShellExecuteExW returned no process handle")
 )
 
@@ -47,7 +49,7 @@ type shellExecuteInfo struct {
 	hProcess     uintptr
 }
 
-// waitOps abstracts the Win32 calls used by RunElevatedWait so the control
+// waitOps abstracts the Win32 calls used by RunElevatedWaitCtx so the control
 // flow can be tested without a UAC prompt.
 type waitOps struct {
 	shellExecute func(verb, exe, params, cwd string) (uintptr, error)
@@ -136,10 +138,30 @@ func timeoutMillis(timeout time.Duration) uint32 {
 // args, hidden, waits up to timeout (<= 0 waits forever) for it to exit, and
 // returns its exit code. A declined UAC prompt yields ErrUACCancelled.
 func RunElevatedWait(args []string, timeout time.Duration) (int, error) {
-	return runElevatedWaitWith(defaultWaitOps, "runas", os.Executable, os.Getwd, args, timeout)
+	return RunElevatedWaitCtx(context.Background(), args, timeout)
 }
 
-func runElevatedWaitWith(ops waitOps, verb string, exeFn func() (string, error), getwdFn func() (string, error), args []string, timeout time.Duration) (int, error) {
+// RunElevatedWaitCtx behaves like RunElevatedWait, polling in 200ms slices so
+// ctx cancellation returns promptly after closing the process handle (without
+// killing the elevated child).
+func RunElevatedWaitCtx(ctx context.Context, args []string, timeout time.Duration) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return runElevatedWaitWith(ctx, defaultWaitOps, "runas", os.Executable, args, timeout)
+}
+
+func runElevatedWaitWith(
+	ctx context.Context,
+	ops waitOps,
+	verb string,
+	exeFn func() (string, error),
+	args []string,
+	timeout time.Duration,
+) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
 	if err := checkNoNUL(args); err != nil {
 		return -1, err
 	}
@@ -147,32 +169,58 @@ func runElevatedWaitWith(ops waitOps, verb string, exeFn func() (string, error),
 	if err != nil {
 		return -1, fmt.Errorf("resolve executable path: %w", err)
 	}
-	cwd, err := getwdFn()
-	if err != nil {
-		return -1, fmt.Errorf("resolve working directory: %w", err)
-	}
+	cwd := filepath.Dir(exe)
 	h, err := ops.shellExecute(verb, exe, FormatArgs(args), cwd)
 	if err != nil {
 		return -1, fmt.Errorf("ShellExecuteExW %s: %w", verb, err)
 	}
-	if h == 0 {
+	if h == 0 || h == ^uintptr(0) {
 		return -1, errElevatedNoProcessHandle
 	}
 	defer ops.closeHandle(h)
 
-	status, err := ops.wait(h, timeoutMillis(timeout))
-	if err != nil {
+	if err := pollWait(ctx, ops.wait, h, timeout, waitPollSlice); err != nil {
 		return -1, err
-	}
-	if status == waitTimeout {
-		return -1, errElevatedWaitTimeout
-	}
-	if status != waitObject0 {
-		return -1, fmt.Errorf("unexpected wait status 0x%x", status)
 	}
 	code, err := ops.exitCode(h)
 	if err != nil {
 		return -1, err
 	}
 	return int(code), nil
+}
+
+func pollWait(ctx context.Context, waitFn func(uintptr, uint32) (uint32, error), h uintptr, timeout, slice time.Duration) error {
+	var deadline time.Time
+	hasDeadline := timeout > 0
+	if hasDeadline {
+		deadline = time.Now().Add(timeout)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		waitDur := slice
+		if hasDeadline {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return ErrWaitTimeout
+			}
+			if rem < waitDur {
+				waitDur = rem
+			}
+		}
+		status, err := waitFn(h, timeoutMillis(waitDur))
+		if err != nil {
+			return err
+		}
+		if status == waitObject0 {
+			return nil
+		}
+		if status != waitTimeout {
+			return fmt.Errorf("unexpected wait status 0x%x", status)
+		}
+		if hasDeadline && !time.Now().Before(deadline) {
+			return ErrWaitTimeout
+		}
+	}
 }

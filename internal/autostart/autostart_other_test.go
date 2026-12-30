@@ -25,6 +25,12 @@ func TestUnsupportedOnNonWindows(t *testing.T) {
 	if IsInstalled(context.Background()) {
 		t.Error("IsInstalled must be false on non-Windows")
 	}
+	if ok, err := QueryInstalled(context.Background()); ok || err != nil {
+		t.Errorf("QueryInstalled = (%v, %v); want (false, nil)", ok, err)
+	}
+	if ProtectedExePath() != "" {
+		t.Error("ProtectedExePath must be empty on non-Windows")
+	}
 	if err := InstallElevated(context.Background(), "/bin/app"); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("InstallElevated = %v; want ErrUnsupported", err)
 	}

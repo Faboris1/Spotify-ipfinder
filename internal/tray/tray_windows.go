@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -32,6 +33,7 @@ var (
 	procCheckMenuRadioItem  = modUser32.NewProc("CheckMenuRadioItem")
 	procSetMenuDefaultItem  = modUser32.NewProc("SetMenuDefaultItem")
 	procTrackPopupMenuEx    = modUser32.NewProc("TrackPopupMenuEx")
+	procEndMenu             = modUser32.NewProc("EndMenu")
 	procDestroyMenu         = modUser32.NewProc("DestroyMenu")
 	procGetCursorPos        = modUser32.NewProc("GetCursorPos")
 	procSetForegroundWindow = modUser32.NewProc("SetForegroundWindow")
@@ -45,7 +47,6 @@ var (
 	procShellExecuteW       = modShell32.NewProc("ShellExecuteW")
 	procGetModuleHandleW    = modKernel32.NewProc("GetModuleHandleW")
 	procCreateMutexW        = modKernel32.NewProc("CreateMutexW")
-	procReleaseMutex        = modKernel32.NewProc("ReleaseMutex")
 	procCloseHandle         = modKernel32.NewProc("CloseHandle")
 	procGetConsoleWindow    = modKernel32.NewProc("GetConsoleWindow")
 	procCreateDIBSection    = modGdi32.NewProc("CreateDIBSection")
@@ -57,26 +58,28 @@ var (
 )
 
 const (
-	trayIconID     = 1
-	wsPopup        = 0x80000000
-	wsExToolWindow = 0x00000080
-	wmNull         = 0x0000
-	wmDestroy      = 0x0002
-	wmLButtonUp    = 0x0202
-	wmRButtonUp    = 0x0205
-	wmApp          = 0x8000
-	wmTrayCallback = wmApp + 1
-	wmAppRefresh   = wmApp + 2
-	wmAppNotify    = wmApp + 3
-	wmAppStop      = wmApp + 4
-	nimAdd         = 0x00000000
-	nimModify      = 0x00000001
-	nimDelete      = 0x00000002
-	nifMessage     = 0x00000001
-	nifIcon        = 0x00000002
-	nifTip         = 0x00000004
-	nifInfo        = 0x00000010
-	niifInfo       = 0x00000001
+	trayIconID              = 1
+	wsPopup                 = 0x80000000
+	wsExToolWindow          = 0x00000080
+	wmNull                  = 0x0000
+	wmDestroy               = 0x0002
+	wmLButtonUp             = 0x0202
+	wmRButtonUp             = 0x0205
+	wmApp                   = 0x8000
+	wmTrayCallback          = wmApp + 1
+	wmAppRefresh            = wmApp + 2
+	wmAppNotify             = wmApp + 3
+	wmAppStop               = wmApp + 4
+	nimAdd                  = 0x00000000
+	nimModify               = 0x00000001
+	nimDelete               = 0x00000002
+	nifMessage              = 0x00000001
+	nifIcon                 = 0x00000002
+	nifTip                  = 0x00000004
+	nifInfo                 = 0x00000010
+	niifInfo                = 0x00000001
+	errorClassAlreadyExists = 1410
+	maxNotifyQueue          = 32
 )
 
 type winGUID struct {
@@ -136,6 +139,7 @@ type winPoint struct {
 }
 
 type notifyPayload struct {
+	seq   uint64
 	title string
 	msg   string
 }
@@ -148,27 +152,50 @@ type Controller struct {
 	icons             map[IconKind]uintptr
 	currentIcon       IconKind
 	hasIcon           bool
+	closed            atomic.Bool
+	pendingStop       bool
 	stopOnce          sync.Once
+	wg                sync.WaitGroup
 	mu                sync.Mutex
+	nextNotifySeq     uint64
 	notifyQueue       []notifyPayload
 	menuOpen          bool
 }
 
 // Notify queues a Windows balloon notification on the tray icon.
 func (c *Controller) Notify(title, msg string) {
-	if c == nil || c.hwnd == 0 {
+	if c == nil || c.hwnd == 0 || c.closed.Load() {
 		return
 	}
 	t, m := ClipNotify(title, msg)
 	c.mu.Lock()
-	c.notifyQueue = append(c.notifyQueue, notifyPayload{title: t, msg: m})
+	c.nextNotifySeq++
+	seq := c.nextNotifySeq
+	if len(c.notifyQueue) >= maxNotifyQueue {
+		copy(c.notifyQueue, c.notifyQueue[len(c.notifyQueue)-maxNotifyQueue+1:])
+		c.notifyQueue = c.notifyQueue[:maxNotifyQueue-1]
+	}
+	c.notifyQueue = append(c.notifyQueue, notifyPayload{seq: seq, title: t, msg: m})
 	c.mu.Unlock()
-	procPostMessageW.Call(c.hwnd, wmAppNotify, 0, 0)
+	if ret, _, _ := procPostMessageW.Call(c.hwnd, wmAppNotify, 0, 0); ret == 0 {
+		c.dropQueuedNotify(seq)
+	}
+}
+
+func (c *Controller) dropQueuedNotify(seq uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, item := range c.notifyQueue {
+		if item.seq == seq {
+			c.notifyQueue = append(c.notifyQueue[:i], c.notifyQueue[i+1:]...)
+			return
+		}
+	}
 }
 
 // Refresh schedules a non-blocking update of the tray icon and tooltip.
 func (c *Controller) Refresh() {
-	if c == nil || c.hwnd == 0 {
+	if c == nil || c.hwnd == 0 || c.closed.Load() {
 		return
 	}
 	procPostMessageW.Call(c.hwnd, wmAppRefresh, 0, 0)
@@ -180,6 +207,7 @@ func (c *Controller) Stop() {
 		return
 	}
 	c.stopOnce.Do(func() {
+		c.closed.Store(true)
 		procPostMessageW.Call(c.hwnd, wmAppStop, 0, 0)
 	})
 }
@@ -204,12 +232,19 @@ func Run(ctx context.Context, b Backend, onReady func(*Controller)) error {
 
 	c.installIcon()
 	stopCtx := watchContext(ctx, c)
-	defer stopCtx()
 
 	if onReady != nil {
-		go onReady(c)
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			onReady(c)
+		}()
 	}
-	return runMessageLoop()
+	err = runMessageLoop()
+	c.closed.Store(true)
+	stopCtx()
+	c.wg.Wait()
+	return err
 }
 
 func newController(b Backend) (*Controller, error) {
@@ -250,7 +285,10 @@ func createTrayWindow(className string) (uintptr, error) {
 		hInstance:     hInst,
 		lpszClassName: clsPtr,
 	}
-	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	atom, _, regErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	if atom == 0 && regErr != syscall.Errno(errorClassAlreadyExists) {
+		return 0, fmt.Errorf("tray: RegisterClassExW failed: %w", regErr)
+	}
 
 	hwnd, _, callErr := procCreateWindowExW.Call(
 		wsExToolWindow,
@@ -271,6 +309,7 @@ func watchContext(ctx context.Context, c *Controller) func() {
 		return func() {}
 	}
 	done := make(chan struct{})
+	var once sync.Once
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -278,7 +317,7 @@ func watchContext(ctx context.Context, c *Controller) func() {
 		case <-done:
 		}
 	}()
-	return func() { close(done) }
+	return func() { once.Do(func() { close(done) }) }
 }
 
 func runMessageLoop() error {
@@ -324,10 +363,17 @@ func (c *Controller) handleMessage(msg uint32, lParam uintptr) bool {
 		c.flushNotifications()
 		return true
 	case wmAppStop:
+		c.closed.Store(true)
+		if c.menuOpen {
+			c.pendingStop = true
+			procEndMenu.Call()
+			return true
+		}
 		c.deleteIcon()
 		procDestroyWindow.Call(c.hwnd)
 		return true
 	case wmDestroy:
+		c.closed.Store(true)
 		c.deleteIcon()
 		procPostQuitMessage.Call(0)
 		return true
@@ -357,8 +403,8 @@ func (c *Controller) buildNID(snap StateSnapshot, flags uint32) notifyIconDataW 
 func (c *Controller) installIcon() {
 	snap := c.backend.Snapshot()
 	nid := c.buildNID(snap, nifMessage|nifIcon|nifTip)
-	procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
-	c.hasIcon = true
+	ret, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+	c.hasIcon = ret != 0
 }
 
 func (c *Controller) updateIcon() {
@@ -367,9 +413,11 @@ func (c *Controller) updateIcon() {
 	action := uintptr(nimModify)
 	if !c.hasIcon {
 		action = nimAdd
-		c.hasIcon = true
 	}
-	procShellNotifyIconW.Call(action, uintptr(unsafe.Pointer(&nid)))
+	ret, _, _ := procShellNotifyIconW.Call(action, uintptr(unsafe.Pointer(&nid)))
+	if action == nimAdd {
+		c.hasIcon = ret != 0
+	}
 }
 
 func (c *Controller) deleteIcon() {
@@ -393,6 +441,12 @@ func (c *Controller) flushNotifications() {
 	if len(items) == 0 {
 		return
 	}
+	if !c.hasIcon {
+		c.installIcon()
+		if !c.hasIcon {
+			return
+		}
+	}
 	snap := c.backend.Snapshot()
 	for _, n := range items {
 		nid := c.buildNID(snap, nifInfo|nifIcon|nifTip|nifMessage)
@@ -414,8 +468,4 @@ func destroyAllIcons(icons map[IconKind]uintptr) {
 		destroyIcon(h)
 		delete(icons, k)
 	}
-}
-
-func unsafePointer(p *uint16) unsafe.Pointer {
-	return unsafe.Pointer(p)
 }

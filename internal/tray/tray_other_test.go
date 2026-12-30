@@ -21,12 +21,13 @@ func TestOtherStubs(t *testing.T) {
 	if MessageBoxConfirm("t", "m") {
 		t.Fatal("MessageBoxConfirm should return false on non-Windows")
 	}
+	MessageBoxError("t", "m")
 	if err := OpenTarget("https://example.com"); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("OpenTarget err = %v, want ErrUnsupported", err)
 	}
-	release, ok := AcquireSingleInstance("", time.Millisecond)
-	if !ok {
-		t.Fatal("AcquireSingleInstance should return true on non-Windows")
+	release, ok, err := AcquireSingleInstance("", time.Millisecond)
+	if !ok || err != nil {
+		t.Fatalf("AcquireSingleInstance = (%v, %v), want (true, nil)", ok, err)
 	}
 	release()
 

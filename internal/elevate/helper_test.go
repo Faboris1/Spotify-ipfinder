@@ -131,11 +131,11 @@ func TestRunHelperWithResult_FallbackAndErrors(t *testing.T) {
 	}
 	argsFn := func(reqPath, resPath string) []string { return []string{reqPath, resPath} }
 
-	res, err := RunHelperWithResult(blocker, "", func(args []string, _ time.Duration) (int, error) {
+	_, err := RunHelperWithResult(blocker, "", func(args []string, _ time.Duration) (int, error) {
 		return 0, nil
 	}, argsFn, ElevatedActionRequest{FlushDNS: true}, time.Second)
-	if err != nil || res.OK {
-		t.Fatalf("no-result exit 0 = (%+v, %v)", res, err)
+	if err == nil || !strings.Contains(err.Error(), "no result") {
+		t.Fatalf("no-result exit 0 err = %v; want 'no result'", err)
 	}
 
 	// Nil runner / argsFn.
@@ -149,9 +149,38 @@ func TestRunHelperWithResult_FallbackAndErrors(t *testing.T) {
 	if _, err := RunHelperWithResult("", "x", func([]string, time.Duration) (int, error) { return 0, nil }, argsFn, make(chan int), time.Second); err == nil {
 		t.Error("expected marshal error")
 	}
-	// Non-object JSON request passes through.
-	if _, err := RunHelperWithResult("", "x", func([]string, time.Duration) (int, error) { return 0, nil }, argsFn, []string{"a"}, time.Second); err != nil {
-		t.Errorf("array req unexpected error: %v", err)
+	// Non-object JSON request must fail.
+	if _, err := RunHelperWithResult("", "x", func([]string, time.Duration) (int, error) { return 0, nil }, argsFn, []string{"a"}, time.Second); err == nil {
+		t.Errorf("array req must fail")
+	}
+	// Exit 0 with OK: false returns result message error.
+	_, err = RunHelperWithResult("", "x", func(args []string, _ time.Duration) (int, error) {
+		_ = WriteJSONAtomic(args[1], ElevatedResult{OK: false, Message: "rejected"})
+		return 0, nil
+	}, argsFn, map[string]any{}, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "rejected") {
+		t.Fatalf("ok=false exit 0 = %v", err)
+	}
+	// Exit 0 with OK: false and empty message.
+	_, err = RunHelperWithResult("", "x", func(args []string, _ time.Duration) (int, error) {
+		_ = WriteJSONAtomic(args[1], ElevatedResult{OK: false})
+		return 0, nil
+	}, argsFn, map[string]any{}, time.Second)
+	if err == nil {
+		t.Fatalf("ok=false empty message must fail")
+	}
+	// Timeout preserves jobDir so late-approved helper is not raced.
+	var timedOutJobDir string
+	timeoutDir := t.TempDir()
+	_, err = RunHelperWithResult(timeoutDir, "to", func(args []string, _ time.Duration) (int, error) {
+		timedOutJobDir = filepath.Dir(args[0])
+		return -1, ErrWaitTimeout
+	}, argsFn, map[string]any{}, time.Second)
+	if !errors.Is(err, ErrWaitTimeout) {
+		t.Fatalf("expected ErrWaitTimeout, got %v", err)
+	}
+	if _, statErr := os.Stat(timedOutJobDir); statErr != nil {
+		t.Fatalf("expected timed-out jobDir to be preserved, got %v", statErr)
 	}
 	// UAC cancelled.
 	if _, err := RunHelperWithResult("", "x", func([]string, time.Duration) (int, error) { return -1, ErrUACCancelled }, argsFn, map[string]any{}, time.Second); !errors.Is(err, ErrUACCancelled) {
@@ -188,11 +217,60 @@ func TestRunHelperWithResult_FallbackAndErrors(t *testing.T) {
 	}, argsFn, map[string]any{}, time.Second); err == nil {
 		t.Error("expected decode error for corrupt result")
 	}
-	// Corrupt result file with runErr returns runErr.
-	if _, err := RunHelperWithResult("", "x", func(args []string, _ time.Duration) (int, error) {
+	// Corrupt result file with runErr joins both errors.
+	_, err = RunHelperWithResult("", "x", func(args []string, _ time.Duration) (int, error) {
 		_ = os.WriteFile(args[1], []byte("{bad"), 0600)
 		return -1, sentinel
-	}, argsFn, map[string]any{}, time.Second); !errors.Is(err, sentinel) {
-		t.Fatalf("corrupt result + runErr = %v; want sentinel", err)
+	}, argsFn, map[string]any{}, time.Second)
+	if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "decode json") {
+		t.Fatalf("corrupt result + runErr = %v; want joined sentinel and decode error", err)
+	}
+}
+
+func TestValidateHelperResultPath(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	req := filepath.Join(dir, "apply-request.json")
+	res := filepath.Join(dir, "apply-result.json")
+	if err := ValidateHelperResultPath(req, res, "apply"); err != nil {
+		t.Fatalf("valid path rejected: %v", err)
+	}
+	if err := ValidateHelperResultPath("", res, "apply"); err == nil {
+		t.Error("expected empty reqPath error")
+	}
+	if err := ValidateHelperResultPath(req, `\\server\share\apply-result.json`, "apply"); err == nil {
+		t.Error("expected UNC rejection")
+	}
+	if err := ValidateHelperResultPath(req, "apply-result.json", "apply"); err == nil {
+		t.Error("expected relative path rejection")
+	}
+	if err := ValidateHelperResultPath(req, filepath.Join(dir, "wrong.json"), "apply"); err == nil {
+		t.Error("expected bad filename rejection")
+	}
+	otherDir := t.TempDir()
+	if err := ValidateHelperResultPath(req, filepath.Join(otherDir, "apply-result.json"), "apply"); err == nil {
+		t.Error("expected different directory rejection")
+	}
+	if err := ValidateHelperResultPath(req, filepath.Join(dir, "helper-result.json"), ""); err != nil {
+		t.Errorf("default prefix helper-result.json rejected: %v", err)
+	}
+	if err := ValidateHelperResultPath(`\\server\share\req.json`, `\\server\share\apply-result.json`, "apply"); err == nil {
+		t.Error("expected UNC reqPath rejection")
+	}
+	if err := ValidateHelperResultPath(filepath.Join(dir, "apply-request.json"), filepath.Join(dir, "sub", "apply-result.json"), "apply"); err == nil {
+		t.Error("expected mismatched dir rejection")
+	}
+	// Existing directory at resPath fails non-regular check.
+	dirRes := filepath.Join(dir, "apply-result.json")
+	if err := os.Mkdir(dirRes, 0700); err == nil {
+		if err := ValidateHelperResultPath(req, dirRes, "apply"); err == nil {
+			t.Error("expected non-regular dir result rejection")
+		}
+		_ = os.Remove(dirRes)
+	}
+	// Missing parent directory fails lstat.
+	missingDir := filepath.Join(dir, "nope")
+	if err := ValidateHelperResultPath(filepath.Join(missingDir, "apply-request.json"), filepath.Join(missingDir, "apply-result.json"), "apply"); err == nil {
+		t.Error("expected missing dir rejection")
 	}
 }

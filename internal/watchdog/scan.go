@@ -18,20 +18,23 @@ import (
 // full domain probe, report persistence, and optional hosts application.
 func (s *Service) FullScanAndApply(ctx context.Context, reason string, allowUAC bool, notify bool) ScanSummary {
 	if !s.scanMu.TryLock() {
-		return ScanSummary{Message: "Сканирование уже выполняется"}
+		return ScanSummary{Busy: true, Message: "Сканирование уже выполняется"}
 	}
 	defer s.scanMu.Unlock()
 
 	cfg := s.beginScan(reason)
 	defer s.endScan()
 
-	candidates, existingIPs := s.gatherCandidates(ctx, cfg)
+	candidates, existingIPs, localLoadOK := s.gatherCandidates(ctx, cfg)
 	if len(candidates) == 0 {
 		return s.finishFailedScan(reason, cfg, "Нет кандидатов IP для проверки", notify)
 	}
 
 	alive, err := s.d.Prober.CheckStage1(ctx, candidates)
 	if err != nil {
+		return s.finishCancelledOrErr(ctx, err, len(candidates))
+	}
+	if err := ctx.Err(); err != nil {
 		return s.finishCancelledOrErr(ctx, err, len(candidates))
 	}
 	if len(alive) == 0 {
@@ -43,33 +46,65 @@ func (s *Service) FullScanAndApply(ctx context.Context, reason string, allowUAC 
 	if err != nil {
 		return s.finishCancelledOrErr(ctx, err, len(candidates))
 	}
-	return s.processScanResults(ctx, reason, cfg, existingIPs, candidates, checks, results, allowUAC, notify)
+	if err := ctx.Err(); err != nil {
+		return s.finishCancelledOrErr(ctx, err, len(candidates))
+	}
+	return s.processScanResults(ctx, reason, cfg, existingIPs, candidates, localLoadOK, checks, results, allowUAC, notify)
 }
 
 func (s *Service) beginScan(reason string) config.Config {
+	msg := "Запущено сканирование IP"
+	if reason == "watchdog" {
+		msg = "Запущена автоматическая проверка IP"
+	}
 	s.mu.Lock()
 	cfg := s.cfg
 	s.scanning = true
 	s.snap.State = StateScanning
 	s.snap.StatusText = "Поиск рабочего IP..."
-	if reason == "watchdog" {
-		s.addEventLocked(eventInfo, "Запущена автоматическая проверка IP")
-	} else {
-		s.addEventLocked(eventInfo, "Запущено сканирование IP")
-	}
+	ev := s.appendEventLocked(eventInfo, msg)
 	s.mu.Unlock()
+	s.dispatchEvent(ev)
 	s.emitUpdate()
 	return cfg
 }
 
 func (s *Service) endScan() {
+	var ev *Event
 	s.mu.Lock()
 	s.scanning = false
+	if s.snap.State == StateScanning {
+		s.restoreFromScanningLocked()
+		e := s.appendEventLocked(eventWarn, s.snap.StatusText)
+		ev = &e
+	}
 	s.mu.Unlock()
+	if ev != nil {
+		s.dispatchEvent(*ev)
+	}
 	s.emitUpdate()
 }
 
-func (s *Service) gatherCandidates(ctx context.Context, cfg config.Config) (candidates, existing []string) {
+func (s *Service) restoreFromScanningLocked() {
+	switch {
+	case !s.cfg.Watchdog.Enabled:
+		s.snap.State = StatePaused
+		s.snap.StatusText = "Мониторинг отключён"
+	case s.snap.ManualPaused:
+		s.snap.State = StatePaused
+		s.snap.StatusText = "На паузе"
+	case s.snap.PendingApply != nil:
+		s.snap.State = StateNeedsApply
+		s.snap.StatusText = "IP ожидает применения"
+	default:
+		s.snap.State = StateError
+		if s.snap.StatusText == "" || s.snap.StatusText == "Поиск рабочего IP..." {
+			s.snap.StatusText = "Сканирование прервано"
+		}
+	}
+}
+
+func (s *Service) gatherCandidates(ctx context.Context, cfg config.Config) (candidates, existing []string, localLoadOK bool) {
 	seen := make(map[string]struct{})
 	add := func(ip string) {
 		if ip == "" {
@@ -83,34 +118,51 @@ func (s *Service) gatherCandidates(ctx context.Context, cfg config.Config) (cand
 	}
 
 	if s.d.DataDir != "" {
-		if loaded, err := s.d.LoadIPs(s.ipsPath()); err == nil {
+		loaded, err := s.d.LoadIPs(s.ipsPath())
+		if err != nil {
+			s.recordEvent(eventWarn, "Не удалось прочитать ips.txt: "+err.Error())
+		} else {
+			localLoadOK = true
 			existing = loaded
 			for _, ip := range loaded {
 				add(ip)
 			}
 		}
 	}
-	if st, err := s.d.ReadStatus(s.d.HostsPath, s.d.DataDir); err == nil && st.Active && st.IP != "" {
+	st, err := s.d.ReadStatus(s.d.HostsPath, s.d.DataDir)
+	if err != nil {
+		s.recordEvent(eventWarn, "Не удалось прочитать hosts: "+err.Error())
+	} else if st.Active && st.IP != "" {
 		add(st.IP)
 	}
 	if s.d.FetchOnlineIPs != nil {
-		online, _ := s.d.FetchOnlineIPs(ctx, cfg.ListURLs, nil, 0)
+		online, warnings := s.d.FetchOnlineIPs(ctx, cfg.ListURLs, nil, 0)
+		for _, w := range warnings {
+			if w != "" {
+				s.recordEvent(eventWarn, w)
+			}
+		}
 		for _, ip := range online {
 			add(ip)
 		}
 	}
-	return candidates, existing
+	return candidates, existing, localLoadOK
 }
 
 func (s *Service) finishCancelledOrErr(ctx context.Context, err error, scanned int) ScanSummary {
 	msg := err.Error()
+	var ev *Event
 	s.mu.Lock()
 	if ctx.Err() == nil {
 		s.snap.State = StateError
 		s.snap.StatusText = msg
-		s.addEventLocked(eventErr, "Ошибка сканирования: "+msg)
+		e := s.appendEventLocked(eventErr, "Ошибка сканирования: "+msg)
+		ev = &e
 	}
 	s.mu.Unlock()
+	if ev != nil {
+		s.dispatchEvent(*ev)
+	}
 	return ScanSummary{Scanned: scanned, Message: msg}
 }
 
@@ -123,8 +175,9 @@ func (s *Service) finishFailedScan(reason string, cfg config.Config, msg string,
 	if reason == "watchdog" {
 		s.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.FailedScanCooldownSec) * time.Second)
 	}
-	s.addEventLocked(eventWarn, msg)
+	ev := s.appendEventLocked(eventWarn, msg)
 	s.mu.Unlock()
+	s.dispatchEvent(ev)
 	if notify {
 		s.notify("Spotify-ipfinder", msg)
 	}
@@ -136,13 +189,14 @@ func (s *Service) processScanResults(
 	reason string,
 	cfg config.Config,
 	existing, candidates []string,
+	localLoadOK bool,
 	checks []domains.DomainCheck,
 	results []probe.IPResult,
 	allowUAC, notify bool,
 ) ScanSummary {
 	now := s.d.Now()
 	entries, workingIPs, working := toResultEntries(results, cfg.MinPassedDomains)
-	s.persistScanOutputs(now, cfg, existing, workingIPs, entries, len(checks))
+	s.persistScanOutputs(now, cfg, existing, workingIPs, localLoadOK, entries, len(checks))
 
 	s.mu.Lock()
 	s.snap.LastResults = cloneResults(entries)
@@ -200,24 +254,35 @@ func toResultEntries(results []probe.IPResult, minPass int) ([]storage.ResultEnt
 	return entries, workingIPs, working
 }
 
-func (s *Service) persistScanOutputs(now time.Time, cfg config.Config, existing, workingIPs []string, entries []storage.ResultEntry, totalDomains int) {
+func (s *Service) persistScanOutputs(now time.Time, cfg config.Config, existing, workingIPs []string, localLoadOK bool, entries []storage.ResultEntry, totalDomains int) {
 	if s.d.DataDir == "" {
 		return
 	}
-	_ = s.d.WriteResults(s.resultsPath(), now, entries, totalDomains, cfg.MinPassedDomains)
-	_ = s.d.SaveResultsJSON(s.resultsJSONPath(), storage.ResultsSnapshot{
+	if err := s.d.WriteResults(s.resultsPath(), now, entries, totalDomains, cfg.MinPassedDomains); err != nil {
+		s.recordEvent(eventWarn, "Не удалось записать results.txt: "+err.Error())
+	}
+	if err := s.d.SaveResultsJSON(s.resultsJSONPath(), storage.ResultsSnapshot{
 		Timestamp:    now,
 		TotalDomains: totalDomains,
 		MinPass:      cfg.MinPassedDomains,
 		Results:      entries,
-	})
-	if len(workingIPs) > 0 {
-		_ = s.d.SaveIPs(s.ipsPath(), existing, workingIPs, cfg.PruneDead)
+	}); err != nil {
+		s.recordEvent(eventWarn, "Не удалось сохранить results.json: "+err.Error())
+	}
+	if len(workingIPs) == 0 {
+		return
+	}
+	if !localLoadOK {
+		s.recordEvent(eventWarn, "ips.txt не обновлён: не удалось прочитать текущий список")
+		return
+	}
+	if err := s.d.SaveIPs(s.ipsPath(), existing, workingIPs, cfg.PruneDead); err != nil {
+		s.recordEvent(eventWarn, "Не удалось сохранить ips.txt: "+err.Error())
 	}
 }
 
-func (s *Service) storePending(best probe.IPResult, now time.Time, notify bool, text string) {
-	pending := &PendingApply{
+func newPendingApply(best probe.IPResult, now time.Time) *PendingApply {
+	return &PendingApply{
 		IP:            best.IP,
 		PassedDomains: slices.Clone(best.PassedDomains),
 		PassedCount:   best.PassedCount,
@@ -225,13 +290,18 @@ func (s *Service) storePending(best probe.IPResult, now time.Time, notify bool, 
 		Latency:       best.Latency,
 		FoundAt:       now,
 	}
+}
+
+func (s *Service) storePending(best probe.IPResult, now time.Time, notify bool, text string) {
+	pending := newPendingApply(best, now)
 	s.mu.Lock()
 	s.snap.PendingApply = pending
 	s.snap.State = StateNeedsApply
 	s.snap.StatusText = text
 	s.snap.NextCheckAt = now.Add(time.Duration(s.cfg.Watchdog.IntervalSec) * time.Second)
-	s.addEventLocked(eventWarn, fmt.Sprintf("Ожидает применения: %s (%d/%d)", best.IP, best.PassedCount, best.TotalDomains))
+	ev := s.appendEventLocked(eventWarn, fmt.Sprintf("Ожидает применения: %s (%d/%d)", best.IP, best.PassedCount, best.TotalDomains))
 	s.mu.Unlock()
+	s.dispatchEvent(ev)
 	if notify {
 		s.notify("Spotify-ipfinder", fmt.Sprintf("Найден рабочий IP %s (%d/%d). Нажмите «Применить».", best.IP, best.PassedCount, best.TotalDomains))
 	}
@@ -264,22 +334,24 @@ func (s *Service) handleApplyError(best probe.IPResult, err error, notify bool) 
 		s.storePending(best, s.d.Now(), notify, "UAC отменён — IP ожидает применения")
 		return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: true, Message: "Запрос прав администратора отменён"}
 	}
+	now := s.d.Now()
 	msg := "Ошибка обновления hosts: " + err.Error()
-	s.storePending(best, s.d.Now(), false, msg)
+	pending := newPendingApply(best, now)
 	s.mu.Lock()
+	s.snap.PendingApply = pending
 	s.snap.State = StateError
-	s.addEventLocked(eventErr, msg)
+	s.snap.StatusText = msg
+	s.snap.NextCheckAt = now.Add(time.Duration(s.cfg.Watchdog.IntervalSec) * time.Second)
+	ev := s.appendEventLocked(eventErr, msg)
 	s.mu.Unlock()
+	s.dispatchEvent(ev)
+	s.notify("Spotify-ipfinder", msg)
 	return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: !s.d.IsAdmin(), Message: msg}
 }
 
 func (s *Service) finishApplySuccess(ctx context.Context, best probe.IPResult, cfg config.Config, isAdmin, changed, notify bool) ScanSummary {
-	if changed && isAdmin && cfg.FlushDNSOnChange && s.d.FlushDNS != nil {
-		if err := s.d.FlushDNS(ctx); err != nil {
-			s.mu.Lock()
-			s.addEventLocked(eventWarn, "Не удалось сбросить DNS: "+err.Error())
-			s.mu.Unlock()
-		}
+	if changed && isAdmin {
+		s.flushDNSIfEnabled(ctx, cfg)
 	}
 	s.refreshHostsStatus()
 
@@ -290,14 +362,17 @@ func (s *Service) finishApplySuccess(ctx context.Context, best probe.IPResult, c
 	}
 
 	s.mu.Lock()
-	s.lastSwitchOK = now
+	if changed {
+		s.lastSwitchOK = now
+	}
 	s.snap.PendingApply = nil
 	s.snap.Failures = 0
 	s.snap.State = StateOK
 	s.snap.StatusText = msg
 	s.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.IntervalSec) * time.Second)
-	s.addEventLocked(eventOK, msg)
+	ev := s.appendEventLocked(eventOK, msg)
 	s.mu.Unlock()
+	s.dispatchEvent(ev)
 
 	if changed && cfg.Watchdog.AutoRestartSpotify {
 		s.maybeAutoRestartSpotify(ctx)
@@ -324,13 +399,11 @@ func (s *Service) maybeAutoRestartSpotify(ctx context.Context) {
 		return
 	}
 	err := s.d.RestartSpotify(ctx)
-	s.mu.Lock()
 	if err != nil {
-		s.addEventLocked(eventWarn, "Не удалось перезапустить Spotify: "+err.Error())
-	} else {
-		s.addEventLocked(eventInfo, "Spotify перезапущен")
+		s.recordEvent(eventWarn, "Не удалось перезапустить Spotify: "+err.Error())
+		return
 	}
-	s.mu.Unlock()
+	s.recordEvent(eventInfo, "Spotify перезапущен")
 }
 
 // ApplyPending applies the currently stored PendingApply IP, prompting for UAC
@@ -348,6 +421,7 @@ func (s *Service) ApplyPending(ctx context.Context) (bool, string) {
 		s.mu.Unlock()
 		return false, "Нет отложенного IP для применения"
 	}
+	s.scanning = true
 	best := probe.IPResult{
 		IP:            pending.IP,
 		PassedDomains: slices.Clone(pending.PassedDomains),
@@ -356,9 +430,9 @@ func (s *Service) ApplyPending(ctx context.Context) (bool, string) {
 		Latency:       pending.Latency,
 	}
 	s.mu.Unlock()
+	defer s.endScan()
 
 	res := s.applyIP(ctx, best, cfg, true, false)
-	s.emitUpdate()
 	s.wake()
 	return res.Applied, res.Message
 }
@@ -367,7 +441,7 @@ func (s *Service) ApplyPending(ctx context.Context) (bool, string) {
 // admin, UAC, and pending-apply rules as FullScanAndApply.
 func (s *Service) ApplySpecificIP(ctx context.Context, ip string, allowUAC bool) ScanSummary {
 	if !s.scanMu.TryLock() {
-		return ScanSummary{Message: "Операция уже выполняется"}
+		return ScanSummary{Busy: true, Message: "Операция уже выполняется"}
 	}
 	defer s.scanMu.Unlock()
 
@@ -383,8 +457,10 @@ func (s *Service) ApplySpecificIP(ctx context.Context, ip string, allowUAC bool)
 		s.mu.Lock()
 		s.snap.State = StateError
 		s.snap.StatusText = msg
-		s.addEventLocked(eventErr, msg)
+		ev := s.appendEventLocked(eventErr, msg)
 		s.mu.Unlock()
+		s.dispatchEvent(ev)
+		s.notify("Spotify-ipfinder", msg)
 		return ScanSummary{BestIP: ip, Message: msg}
 	}
 	summary := ScanSummary{
@@ -397,9 +473,7 @@ func (s *Service) ApplySpecificIP(ctx context.Context, ip string, allowUAC bool)
 	}
 	if res.PassedCount < cfg.MinPassedDomains {
 		msg := fmt.Sprintf("IP %s прошёл только %d/%d доменов (минимум %d)", res.IP, res.PassedCount, res.TotalDomains, cfg.MinPassedDomains)
-		s.mu.Lock()
-		s.addEventLocked(eventWarn, msg)
-		s.mu.Unlock()
+		s.recordEvent(eventWarn, msg)
 		summary.Message = msg
 		return summary
 	}

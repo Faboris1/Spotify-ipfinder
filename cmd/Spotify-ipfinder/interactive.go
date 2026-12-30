@@ -130,7 +130,13 @@ func maybeRestartSpotify(ctx context.Context, cfg config, d deps) string {
 	}
 	if useInteractiveTUI(d) {
 		yes, err := d.runConfirm(ctx, d.stdin, d.stdout, d.theme, "Перезапустить Spotify сейчас?", true)
-		if err != nil || !yes {
+		if err != nil {
+			if !errors.Is(err, ui.ErrCancelled) {
+				ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Ошибка подтверждения перезапуска Spotify: %v", err))
+			}
+			return reminder
+		}
+		if !yes {
 			return reminder
 		}
 		return doSpotifyRestart(ctx, d)
@@ -160,13 +166,17 @@ func homeMenuItems() []ui.MenuItem {
 	}
 }
 
-func launchTrayFromMenu(cfg config, d deps) (int, bool) {
+func launchTrayFromMenu(cfg config, explicit map[string]bool, d deps) (int, bool) {
+	if cfg.DryRun {
+		ui.RenderStepInfo(d.stdout, d.theme, "Режим --dry-run", "трей не запущен")
+		return 0, true
+	}
 	exe, err := resolveExecutablePath()
 	if err != nil {
 		ui.RenderStepErr(d.stderr, d.theme, err.Error())
 		return 1, false
 	}
-	args := append([]string{"--tray"}, forwardDataDirArgs(cfg)...)
+	args := append([]string{"--tray"}, forwardDataDirArgs(cfg, explicit)...)
 	if err := d.launchTrayDetached(exe, args); err != nil {
 		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Не удалось запустить трей: %v", err))
 		return 1, false
@@ -175,17 +185,19 @@ func launchTrayFromMenu(cfg config, d deps) (int, bool) {
 	return 0, true
 }
 
-func dispatchMenuChoice(ctx context.Context, cfg config, choice string, br *bufio.Reader, d deps) (handled bool, code int, skipPause bool) {
+func dispatchMenuChoice(ctx context.Context, cfg config, explicit map[string]bool, choice string, br *bufio.Reader, d deps) (handled bool, code int, skipPause bool) {
 	nextDeps := d
 	nextDeps.stdin = br
 	switch choice {
 	case "", "1":
 		next := cfg
 		next.Apply = true
-		if stop, c := elevateWith("обновления hosts", func() error {
-			return nextDeps.relaunchWithArgs(buildForwardArgs(next, "--apply"))
-		}, nextDeps); stop {
-			return true, c, false
+		if !next.DryRun {
+			if stop, c := elevateWith("обновления hosts", func() error {
+				return nextDeps.relaunchWithArgs(buildForwardArgs(next, explicit, "--apply"))
+			}, nextDeps); stop {
+				return true, c, false
+			}
 		}
 		return true, runApplyAction(ctx, next, nextDeps.now(), nextDeps), false
 	case "2":
@@ -193,15 +205,17 @@ func dispatchMenuChoice(ctx context.Context, cfg config, choice string, br *bufi
 		next.Check = true
 		return true, runApplyAction(ctx, next, nextDeps.now(), nextDeps), false
 	case "3":
-		c, skip := launchTrayFromMenu(cfg, nextDeps)
+		c, skip := launchTrayFromMenu(cfg, explicit, nextDeps)
 		return true, c, skip
 	case "5":
 		next := cfg
 		next.Restore = true
-		if stop, c := elevateWith("восстановления hosts", func() error {
-			return nextDeps.relaunchWithArgs(buildForwardArgs(next, "--restore"))
-		}, nextDeps); stop {
-			return true, c, false
+		if !next.DryRun {
+			if stop, c := elevateWith("восстановления hosts", func() error {
+				return nextDeps.relaunchWithArgs(buildForwardArgs(next, explicit, "--restore"))
+			}, nextDeps); stop {
+				return true, c, false
+			}
 		}
 		return true, runRestore(ctx, next, nextDeps.now(), nextDeps), false
 	case "0":
@@ -221,18 +235,18 @@ func showDoctorAndWait(ctx context.Context, cfg config, br *bufio.Reader, d deps
 	return err == nil
 }
 
-func runHomeMenu(ctx context.Context, cfg config, d deps) (int, bool) {
+func runHomeMenu(ctx context.Context, cfg config, explicit map[string]bool, d deps) (int, bool) {
 	if useInteractiveTUI(d) {
-		return runHomeMenuTUI(ctx, cfg, d)
+		return runHomeMenuTUI(ctx, cfg, explicit, d)
 	}
-	return runHomeMenuPlain(ctx, cfg, d)
+	return runHomeMenuPlain(ctx, cfg, explicit, d)
 }
 
-func runHomeMenuTUI(ctx context.Context, cfg config, d deps) (int, bool) {
+func runHomeMenuTUI(ctx context.Context, cfg config, explicit map[string]bool, d deps) (int, bool) {
 	br := asBufReader(d.stdin)
 	items := homeMenuItems()
 	for {
-		info := buildStatusInfo(d)
+		info, _, _ := buildStatusInfo(d)
 		choice, err := d.runMenu(ctx, d.stdin, d.stdout, d.theme, appName, "v"+appVersion, formatHeaderStatus(info), items)
 		if err != nil {
 			if errors.Is(err, ui.ErrCancelled) {
@@ -247,18 +261,18 @@ func runHomeMenuTUI(ctx context.Context, cfg config, d deps) (int, bool) {
 			}
 			continue
 		}
-		if handled, code, skipPause := dispatchMenuChoice(ctx, cfg, choice, br, d); handled {
+		if handled, code, skipPause := dispatchMenuChoice(ctx, cfg, explicit, choice, br, d); handled {
 			return code, skipPause
 		}
 		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Неверный выбор %q: введите 1–5 или 0.", choice))
 	}
 }
 
-func runHomeMenuPlain(ctx context.Context, cfg config, d deps) (int, bool) {
+func runHomeMenuPlain(ctx context.Context, cfg config, explicit map[string]bool, d deps) (int, bool) {
 	br := asBufReader(d.stdin)
 	items := homeMenuItems()
 	for {
-		info := buildStatusInfo(d)
+		info, _, _ := buildStatusInfo(d)
 		ui.RenderHeader(d.stdout, d.theme, appName, "v"+appVersion, formatHeaderStatus(info))
 		ui.RenderMenu(d.stdout, d.theme, items)
 		fmt.Fprintln(d.stdout)
@@ -278,7 +292,7 @@ func runHomeMenuPlain(ctx context.Context, cfg config, d deps) (int, bool) {
 			}
 			continue
 		}
-		if handled, code, skipPause := dispatchMenuChoice(ctx, cfg, choice, br, d); handled {
+		if handled, code, skipPause := dispatchMenuChoice(ctx, cfg, explicit, choice, br, d); handled {
 			return code, skipPause
 		}
 		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Неверный выбор %q: введите 1–5 или 0.", choice))

@@ -54,5 +54,17 @@ func LoadResultsJSON(path string) (ResultsSnapshot, error) {
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return ResultsSnapshot{}, fmt.Errorf("parse results file %s: %w", path, err)
 	}
+	if len(snap.Results) > 0 {
+		filtered := make([]ResultEntry, 0, len(snap.Results))
+		for _, entry := range snap.Results {
+			canonical, ok := parsePublicIPv4Token(entry.IP)
+			if !ok {
+				continue
+			}
+			entry.IP = canonical
+			filtered = append(filtered, entry)
+		}
+		snap.Results = filtered
+	}
 	return snap, nil
 }

@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
@@ -142,6 +143,80 @@ func StripANSI(s string) string {
 		b.WriteByte(c)
 	}
 	return b.String()
+}
+
+// SanitizeText strips ANSI CSI/OSC escape sequences and C0/C1 control characters
+// (including \r, \n, \x00..\x1f, \x7f, and U+0080..U+009f) while preserving valid UTF-8.
+func SanitizeText(s string) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '\x1b' {
+			i = skipESCSequence(s, i)
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == 0x9b {
+			i = skipCSI(s, i+size)
+			continue
+		}
+		if r == 0x9d {
+			i = skipOSC(s, i+size)
+			continue
+		}
+		if r <= 0x1f || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			i += size
+			continue
+		}
+		b.WriteRune(r)
+		i += size
+	}
+	return b.String()
+}
+
+func skipESCSequence(s string, i int) int {
+	if i+1 >= len(s) {
+		return i + 1
+	}
+	switch s[i+1] {
+	case '[':
+		return skipCSI(s, i+2)
+	case ']':
+		return skipOSC(s, i+2)
+	default:
+		return i + 1
+	}
+}
+
+func skipCSI(s string, i int) int {
+	for i < len(s) {
+		c := s[i]
+		i++
+		if c >= 0x40 && c <= 0x7e {
+			return i
+		}
+	}
+	return i
+}
+
+func skipOSC(s string, i int) int {
+	for i < len(s) {
+		if s[i] == '\x07' {
+			return i + 1
+		}
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '\\' {
+			return i + 2
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == 0x9c {
+			return i + size
+		}
+		i += size
+	}
+	return i
 }
 
 // VisibleWidth returns the terminal column count of s using Lip Gloss width rules.

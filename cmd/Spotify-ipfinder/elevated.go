@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -18,38 +19,55 @@ import (
 )
 
 const (
-	defaultKeepBackups   = 20
-	maxKeepBackups       = 100
-	elevatedOpTimeout    = 30 * time.Second
-	elevatedAutostartExt = "autostart"
+	defaultKeepBackups      = 20
+	maxKeepBackups          = 100
+	elevatedOpTimeout       = 30 * time.Second
+	elevatedAutostartExt    = "autostart"
+	autostartResultBaseName = "autostart-result.json"
 )
 
 type elevatedDeps struct {
-	readJSON        func(path string, maxBytes int64, dst any) error
-	writeJSON       func(path string, v any) error
-	updateHostsOpts func(hostsPath, backupDir, ip string, passed, managed []string, keep int, force bool) (bool, error)
-	removeManaged   func(hostsPath, backupDir string, managed []string) error
-	restoreHosts    func(hostsPath, backupPath string) error
-	flushDNS        func(ctx context.Context) error
-	installTask     func(ctx context.Context, exePath string) error
-	uninstallTask   func(ctx context.Context) error
-	executablePath  func() (string, error)
-	stderr          io.Writer
+	readJSON            func(path string, maxBytes int64, dst any) error
+	writeJSON           func(path string, v any) error
+	updateHostsOpts     func(hostsPath, backupDir, ip string, passed, managed []string, keep int, force bool) (bool, error)
+	removeManagedResult func(hostsPath, backupDir string, managed []string) (bool, error)
+	restoreHosts        func(hostsPath, backupPath string) error
+	flushDNS            func(ctx context.Context) error
+	installTask         func(ctx context.Context, exePath string) error
+	uninstallTask       func(ctx context.Context) error
+	executablePath      func() (string, error)
+	expectedHostsPath   string
+	protectedBackupDir  string
+	ensureProtectedDir  func(dir string) error
+	autostartRoots      []string
+	stderr              io.Writer
 }
 
 func defaultElevatedDeps() elevatedDeps {
 	return elevatedDeps{
-		readJSON:        elevate.ReadJSONBounded,
-		writeJSON:       elevate.WriteJSONAtomic,
-		updateHostsOpts: hosts.UpdateWithOptions,
-		removeManaged:   hosts.RemoveManaged,
-		restoreHosts:    hosts.Restore,
-		flushDNS:        hosts.FlushDNS,
-		installTask:     autostart.InstallElevated,
-		uninstallTask:   autostart.UninstallElevated,
-		executablePath:  resolveExecutablePath,
-		stderr:          os.Stderr,
+		readJSON:            elevate.ReadJSONBounded,
+		writeJSON:           elevate.WriteJSONAtomic,
+		updateHostsOpts:     hosts.UpdateWithOptions,
+		removeManagedResult: hosts.RemoveManagedWithResult,
+		restoreHosts:        hosts.Restore,
+		flushDNS:            hosts.FlushDNS,
+		installTask:         autostart.InstallElevated,
+		uninstallTask:       autostart.UninstallElevated,
+		executablePath:      resolveExecutablePath,
+		expectedHostsPath:   hosts.DefaultHostsPath,
+		protectedBackupDir:  hosts.ProtectedBackupDir(),
+		ensureProtectedDir:  hosts.EnsureProtectedDir,
+		autostartRoots:      defaultAutostartRoots(),
+		stderr:              os.Stderr,
 	}
+}
+
+func defaultAutostartRoots() []string {
+	roots := []string{os.TempDir()}
+	if base := resolveBaseDir(); base != "" && base != "." {
+		roots = append(roots, base)
+	}
+	return roots
 }
 
 func resolveExecutablePath() (string, error) {
@@ -61,6 +79,18 @@ func resolveExecutablePath() (string, error) {
 		exe = resolved
 	}
 	return exe, nil
+}
+
+func isUNCPath(p string) bool {
+	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`)
+}
+
+func pathsEqual(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 func validatePublicIPv4(raw string) error {
@@ -101,6 +131,72 @@ func validateHostsPath(p string) error {
 	return nil
 }
 
+func validatePinnedHostsPath(reqPath, expectedPath string) error {
+	if strings.TrimSpace(expectedPath) == "" {
+		return errors.New("эталонный путь к файлу hosts не настроен")
+	}
+	if err := validateHostsPath(reqPath); err != nil {
+		return err
+	}
+	if isUNCPath(reqPath) && !isUNCPath(expectedPath) {
+		return fmt.Errorf("недопустимый UNC-путь к hosts %q", reqPath)
+	}
+	if !pathsEqual(reqPath, expectedPath) {
+		return fmt.Errorf("переопределение пути к hosts запрещено: %q", reqPath)
+	}
+	return nil
+}
+
+func matchesAllowedRoot(parent string, roots []string) bool {
+	parentResolved, parentErr := filepath.EvalSymlinks(parent)
+	for _, root := range roots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		if pathsEqual(parent, root) {
+			return true
+		}
+		if parentErr == nil {
+			if rootResolved, err := filepath.EvalSymlinks(root); err == nil && pathsEqual(parentResolved, rootResolved) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateAutostartResultPath(resPath string, roots []string) error {
+	if strings.TrimSpace(resPath) == "" || isUNCPath(resPath) || !filepath.IsAbs(resPath) {
+		return fmt.Errorf("недопустимый путь результата autostart: %q", resPath)
+	}
+	if filepath.Base(resPath) != autostartResultBaseName {
+		return fmt.Errorf("недопустимое имя файла результата autostart: %q", filepath.Base(resPath))
+	}
+	resDir := filepath.Clean(filepath.Dir(resPath))
+	if !strings.HasPrefix(filepath.Base(resDir), "autostart-") {
+		return fmt.Errorf("каталог результата autostart должен начинаться с autostart-: %q", resDir)
+	}
+	if !matchesAllowedRoot(filepath.Dir(resDir), roots) {
+		return fmt.Errorf("каталог результата autostart вне разрешённого корня: %q", resDir)
+	}
+	dirInfo, err := os.Lstat(resDir)
+	if err != nil {
+		return fmt.Errorf("проверка каталога результата autostart: %w", err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return fmt.Errorf("каталог результата autostart является ссылкой или не каталогом: %q", resDir)
+	}
+	return validateRegularIfAbsentOK(resPath, "файл результата autostart")
+}
+
+func validateRegularIfAbsentOK(path, label string) error {
+	err := validateRegularIfExists(path, label)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 func validateRegularIfExists(path string, label string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -110,6 +206,19 @@ func validateRegularIfExists(path string, label string) error {
 		return fmt.Errorf("%s %q является ссылкой или нерегулярным файлом", label, path)
 	}
 	return nil
+}
+
+func prepareProtectedBackupDir(ed elevatedDeps) (string, error) {
+	backupDir := strings.TrimSpace(ed.protectedBackupDir)
+	if backupDir == "" {
+		return "", errors.New("защищённый каталог резервных копий не настроен")
+	}
+	if ed.ensureProtectedDir != nil {
+		if err := ed.ensureProtectedDir(backupDir); err != nil {
+			return "", fmt.Errorf("подготовка защищённого каталога бэкапов: %w", err)
+		}
+	}
+	return backupDir, nil
 }
 
 func normalizeKeepBackups(n int) int {
@@ -139,6 +248,16 @@ func failElevated(ed elevatedDeps, resPath string, err error) int {
 	return 1
 }
 
+func appendDNSWarning(ctx context.Context, ed elevatedDeps, flush bool, msg string) string {
+	if !flush {
+		return msg
+	}
+	if dnsErr := ed.flushDNS(ctx); dnsErr != nil {
+		return msg + fmt.Sprintf(" (предупреждение DNS: %v)", dnsErr)
+	}
+	return msg
+}
+
 func handleElevatedApply(reqPath string) int {
 	return handleElevatedApplyWith(context.Background(), reqPath, defaultElevatedDeps())
 }
@@ -148,35 +267,41 @@ func handleElevatedApplyWith(ctx context.Context, reqPath string, ed elevatedDep
 	if err := ed.readJSON(reqPath, elevate.DefaultMaxJSONBytes, &req); err != nil {
 		return failElevated(ed, "", fmt.Errorf("чтение запроса apply: %w", err))
 	}
-	if err := validateHostsPath(req.HostsPath); err != nil {
+	if err := elevate.ValidateHelperResultPath(reqPath, req.ResultPath, "apply"); err != nil {
+		return failElevated(ed, "", err)
+	}
+	if err := validateApplyRequest(req, ed); err != nil {
 		return failElevated(ed, req.ResultPath, err)
 	}
-	if err := validatePublicIPv4(req.IP); err != nil {
-		return failElevated(ed, req.ResultPath, err)
-	}
-	if err := validateSpotifyDomains(req.Domains, true, "domains"); err != nil {
-		return failElevated(ed, req.ResultPath, err)
-	}
-	if err := validateSpotifyDomains(req.ManagedHosts, true, "managed_hosts"); err != nil {
+	backupDir, err := prepareProtectedBackupDir(ed)
+	if err != nil {
 		return failElevated(ed, req.ResultPath, err)
 	}
 	opCtx, cancel := context.WithTimeout(ctx, elevatedOpTimeout)
 	defer cancel()
-	changed, err := ed.updateHostsOpts(req.HostsPath, req.BackupDir, req.IP, req.Domains, req.ManagedHosts, normalizeKeepBackups(req.KeepBackups), false)
+	changed, err := ed.updateHostsOpts(ed.expectedHostsPath, backupDir, req.IP, req.Domains, req.ManagedHosts, normalizeKeepBackups(req.KeepBackups), false)
 	if err != nil {
 		return failElevated(ed, req.ResultPath, err)
 	}
 	msg := fmt.Sprintf("hosts уже настроен на %s", req.IP)
 	if changed {
-		msg = fmt.Sprintf("hosts обновлён: %s (%d доменов)", req.IP, len(req.Domains))
-		if req.FlushDNS {
-			if dnsErr := ed.flushDNS(opCtx); dnsErr != nil {
-				msg += fmt.Sprintf(" (DNS: %v)", dnsErr)
-			}
-		}
+		msg = appendDNSWarning(opCtx, ed, req.FlushDNS, fmt.Sprintf("hosts обновлён: %s (%d доменов)", req.IP, len(req.Domains)))
 	}
 	writeElevatedResult(ed, req.ResultPath, elevate.ElevatedResult{OK: true, Message: msg, Changed: changed})
 	return 0
+}
+
+func validateApplyRequest(req elevate.ElevatedApplyRequest, ed elevatedDeps) error {
+	if err := validatePinnedHostsPath(req.HostsPath, ed.expectedHostsPath); err != nil {
+		return err
+	}
+	if err := validatePublicIPv4(req.IP); err != nil {
+		return err
+	}
+	if err := validateSpotifyDomains(req.Domains, true, "domains"); err != nil {
+		return err
+	}
+	return validateSpotifyDomains(req.ManagedHosts, true, "managed_hosts")
 }
 
 func handleElevatedRemove(reqPath string) int {
@@ -188,24 +313,30 @@ func handleElevatedRemoveWith(ctx context.Context, reqPath string, ed elevatedDe
 	if err := ed.readJSON(reqPath, elevate.DefaultMaxJSONBytes, &req); err != nil {
 		return failElevated(ed, "", fmt.Errorf("чтение запроса remove: %w", err))
 	}
-	if err := validateHostsPath(req.HostsPath); err != nil {
+	if err := elevate.ValidateHelperResultPath(reqPath, req.ResultPath, "remove"); err != nil {
+		return failElevated(ed, "", err)
+	}
+	if err := validatePinnedHostsPath(req.HostsPath, ed.expectedHostsPath); err != nil {
 		return failElevated(ed, req.ResultPath, err)
 	}
 	if err := validateSpotifyDomains(req.ManagedHosts, true, "managed_hosts"); err != nil {
 		return failElevated(ed, req.ResultPath, err)
 	}
-	opCtx, cancel := context.WithTimeout(ctx, elevatedOpTimeout)
-	defer cancel()
-	if err := ed.removeManaged(req.HostsPath, req.BackupDir, req.ManagedHosts); err != nil {
+	backupDir, err := prepareProtectedBackupDir(ed)
+	if err != nil {
 		return failElevated(ed, req.ResultPath, err)
 	}
-	msg := "записи Spotify удалены из hosts"
-	if req.FlushDNS {
-		if dnsErr := ed.flushDNS(opCtx); dnsErr != nil {
-			msg += fmt.Sprintf(" (DNS: %v)", dnsErr)
-		}
+	opCtx, cancel := context.WithTimeout(ctx, elevatedOpTimeout)
+	defer cancel()
+	changed, err := ed.removeManagedResult(ed.expectedHostsPath, backupDir, req.ManagedHosts)
+	if err != nil {
+		return failElevated(ed, req.ResultPath, err)
 	}
-	writeElevatedResult(ed, req.ResultPath, elevate.ElevatedResult{OK: true, Message: msg, Changed: true})
+	msg := "управляемые записи Spotify не найдены (без изменений)"
+	if changed {
+		msg = appendDNSWarning(opCtx, ed, req.FlushDNS, "записи Spotify удалены из hosts")
+	}
+	writeElevatedResult(ed, req.ResultPath, elevate.ElevatedResult{OK: true, Message: msg, Changed: changed})
 	return 0
 }
 
@@ -218,47 +349,55 @@ func handleElevatedRestoreWith(ctx context.Context, reqPath string, ed elevatedD
 	if err := ed.readJSON(reqPath, elevate.DefaultMaxJSONBytes, &req); err != nil {
 		return failElevated(ed, "", fmt.Errorf("чтение запроса restore: %w", err))
 	}
-	if err := validateHostsPath(req.HostsPath); err != nil {
+	if err := elevate.ValidateHelperResultPath(reqPath, req.ResultPath, "restore"); err != nil {
+		return failElevated(ed, "", err)
+	}
+	if err := validatePinnedHostsPath(req.HostsPath, ed.expectedHostsPath); err != nil {
 		return failElevated(ed, req.ResultPath, err)
 	}
 	if err := validateSpotifyDomains(req.ManagedHosts, false, "managed_hosts"); err != nil {
 		return failElevated(ed, req.ResultPath, err)
 	}
-	opCtx, cancel := context.WithTimeout(ctx, elevatedOpTimeout)
-	defer cancel()
-	msg, err := applyRestoreAction(req, ed)
+	backupDir, err := prepareProtectedBackupDir(ed)
 	if err != nil {
 		return failElevated(ed, req.ResultPath, err)
 	}
-	if req.FlushDNS {
-		if dnsErr := ed.flushDNS(opCtx); dnsErr != nil {
-			msg += fmt.Sprintf(" (DNS: %v)", dnsErr)
-		}
+	opCtx, cancel := context.WithTimeout(ctx, elevatedOpTimeout)
+	defer cancel()
+	msg, changed, err := applyRestoreAction(ed, backupDir, req.ManagedHosts)
+	if err != nil {
+		return failElevated(ed, req.ResultPath, err)
 	}
-	writeElevatedResult(ed, req.ResultPath, elevate.ElevatedResult{OK: true, Message: msg, Changed: true})
+	if changed {
+		msg = appendDNSWarning(opCtx, ed, req.FlushDNS, msg)
+	}
+	writeElevatedResult(ed, req.ResultPath, elevate.ElevatedResult{OK: true, Message: msg, Changed: changed})
 	return 0
 }
 
-func applyRestoreAction(req elevate.ElevatedActionRequest, ed elevatedDeps) (string, error) {
-	origBackup := filepath.Join(req.BackupDir, hosts.OrigBackupName)
+func applyRestoreAction(ed elevatedDeps, backupDir string, managed []string) (string, bool, error) {
+	origBackup := filepath.Join(backupDir, hosts.OrigBackupName)
 	err := validateRegularIfExists(origBackup, "резервная копия")
 	if err == nil {
-		if rErr := ed.restoreHosts(req.HostsPath, origBackup); rErr != nil {
-			return "", rErr
+		if rErr := ed.restoreHosts(ed.expectedHostsPath, origBackup); rErr != nil {
+			return "", false, rErr
 		}
-		return "hosts восстановлен из " + hosts.OrigBackupName, nil
+		return "hosts восстановлен из " + hosts.OrigBackupName, true, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return "", err
+		return "", false, err
 	}
-	managed := req.ManagedHosts
 	if len(managed) == 0 {
 		managed = domains.AllManagedHosts(true)
 	}
-	if rErr := ed.removeManaged(req.HostsPath, req.BackupDir, managed); rErr != nil {
-		return "", rErr
+	changed, rErr := ed.removeManagedResult(ed.expectedHostsPath, backupDir, managed)
+	if rErr != nil {
+		return "", false, rErr
 	}
-	return "удалён управляемый блок Spotify из hosts", nil
+	if !changed {
+		return "управляемые записи Spotify не найдены (без изменений)", false, nil
+	}
+	return "удалён управляемый блок Spotify из hosts", true, nil
 }
 
 func handleElevatedAutostart(mode, resPath string) int {
@@ -266,6 +405,13 @@ func handleElevatedAutostart(mode, resPath string) int {
 }
 
 func handleElevatedAutostartWith(ctx context.Context, mode, resPath string, ed elevatedDeps) int {
+	roots := ed.autostartRoots
+	if len(roots) == 0 {
+		roots = defaultAutostartRoots()
+	}
+	if err := validateAutostartResultPath(resPath, roots); err != nil {
+		return failElevated(ed, "", err)
+	}
 	opCtx, cancel := context.WithTimeout(ctx, elevatedOpTimeout)
 	defer cancel()
 	switch strings.ToLower(strings.TrimSpace(mode)) {

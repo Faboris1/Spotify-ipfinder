@@ -182,3 +182,35 @@ func TestReplaceWithRetryFailures(t *testing.T) {
 		t.Error("invalid target path: error = nil")
 	}
 }
+
+func TestLoadResultsJSONFiltersNonPublicIPs(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "results.json")
+	raw := `{
+  "total_domains": 18,
+  "min_pass": 9,
+  "results": [
+    {"IP": " 1.1.1.1 ", "PassedCount": 18, "Working": true},
+    {"IP": "127.0.0.1", "PassedCount": 18, "Working": true},
+    {"IP": "10.0.0.5", "PassedCount": 18, "Working": true},
+    {"IP": "169.254.169.254", "PassedCount": 18, "Working": true},
+    {"IP": "::1", "PassedCount": 18, "Working": true},
+    {"IP": "::ffff:8.8.8.8", "PassedCount": 18, "Working": true},
+    {"IP": "not-an-ip", "PassedCount": 18, "Working": true},
+    {"IP": "8.8.8.8", "PassedCount": 10, "Working": true}
+  ]
+}`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := LoadResultsJSON(path)
+	if err != nil {
+		t.Fatalf("LoadResultsJSON: %v", err)
+	}
+	if len(snap.Results) != 2 {
+		t.Fatalf("Results len = %d (%+v); want 2 public IPv4 entries", len(snap.Results), snap.Results)
+	}
+	if snap.Results[0].IP != "1.1.1.1" || snap.Results[1].IP != "8.8.8.8" {
+		t.Errorf("got IPs [%q, %q]; want [1.1.1.1, 8.8.8.8]", snap.Results[0].IP, snap.Results[1].IP)
+	}
+}

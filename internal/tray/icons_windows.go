@@ -80,7 +80,7 @@ func createStatusIcon(kind IconKind) (uintptr, error) {
 	}
 	defer procDeleteObject.Call(hColor)
 
-	hMask, _, err := procCreateBitmap.Call(iconSize, iconSize, 1, 1, 0)
+	hMask, _, err := procCreateBitmap.Call(iconSize, iconSize, 1, 1, uintptr(unsafe.Pointer(&zeroMaskBits[0])))
 	if hMask == 0 {
 		return 0, fmt.Errorf("tray: CreateBitmap failed: %w", err)
 	}
@@ -93,6 +93,9 @@ func createStatusIcon(kind IconKind) (uintptr, error) {
 	}
 	return hIcon, nil
 }
+
+// zeroMaskBits holds a zeroed 1bpp AND mask (32x32 / 8 = 128 bytes) so CreateBitmap never gets NULL.
+var zeroMaskBits [iconSize * 4]byte
 
 func newBadgeDIB(hdc uintptr, kind IconKind) (uintptr, error) {
 	bi := bitmapInfo{
@@ -115,6 +118,9 @@ func newBadgeDIB(hdc uintptr, kind IconKind) (uintptr, error) {
 		0,
 	)
 	if hColor == 0 || bits == nil {
+		if hColor != 0 {
+			procDeleteObject.Call(hColor)
+		}
 		return 0, fmt.Errorf("tray: CreateDIBSection failed: %w", err)
 	}
 	pixels := unsafe.Slice((*uint32)(bits), iconSize*iconSize)

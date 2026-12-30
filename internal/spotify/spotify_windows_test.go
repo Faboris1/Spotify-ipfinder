@@ -126,12 +126,119 @@ func TestDefaultRunCmd_HiddenTaskkill(t *testing.T) {
 }
 
 func TestDefaultLaunchFunc(t *testing.T) {
-	t.Parallel()
-	whoami := filepath.Join(os.Getenv("SystemRoot"), "System32", "whoami.exe")
+	prev := isAdminFn
+	t.Cleanup(func() { isAdminFn = prev })
+	isAdminFn = func() bool { return false }
+
+	whoami := filepath.Join(systemDir(), "whoami.exe")
 	if err := defaultLaunchFunc(whoami); err != nil {
 		t.Fatalf("defaultLaunchFunc(%s): %v", whoami, err)
 	}
 	if err := defaultLaunchFunc(filepath.Join(t.TempDir(), "missing.exe")); err == nil {
 		t.Fatal("expected error launching missing exe")
+	}
+}
+
+func TestLaunchDeElevatedWith(t *testing.T) {
+	t.Parallel()
+	var closed []uintptr
+	makeOK := func() deElevateOps {
+		closed = nil
+		return deElevateOps{
+			getShellWindow: func() uintptr { return 10 },
+			getWindowPID:   func(uintptr) uint32 { return 20 },
+			openProcess:    func(uint32) (uintptr, error) { return 30, nil },
+			openToken:      func(uintptr) (uintptr, error) { return 40, nil },
+			dupToken:       func(uintptr) (uintptr, error) { return 50, nil },
+			createProcess:  func(uintptr, string) error { return nil },
+			closeHandle:    func(h uintptr) { closed = append(closed, h) },
+		}
+	}
+	if err := launchDeElevatedWith(makeOK(), `C:\Spotify\Spotify.exe`); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(closed) != 3 {
+		t.Fatalf("expected 3 handles closed, got %v", closed)
+	}
+
+	// Failure cases never fall back.
+	cases := []struct {
+		name string
+		mod  func(*deElevateOps)
+	}{
+		{"no shell window", func(o *deElevateOps) { o.getShellWindow = func() uintptr { return 0 } }},
+		{"no pid", func(o *deElevateOps) { o.getWindowPID = func(uintptr) uint32 { return 0 } }},
+		{"openProcess fail", func(o *deElevateOps) { o.openProcess = func(uint32) (uintptr, error) { return 0, errors.New("op") } }},
+		{"openToken fail", func(o *deElevateOps) { o.openToken = func(uintptr) (uintptr, error) { return 0, errors.New("ot") } }},
+		{"dupToken fail", func(o *deElevateOps) { o.dupToken = func(uintptr) (uintptr, error) { return 0, errors.New("dt") } }},
+		{"createProcess fail", func(o *deElevateOps) { o.createProcess = func(uintptr, string) error { return errors.New("cp") } }},
+	}
+	for _, tc := range cases {
+		o := makeOK()
+		tc.mod(&o)
+		if err := launchDeElevatedWith(o, `C:\Spotify\Spotify.exe`); err == nil {
+			t.Errorf("%s: expected error", tc.name)
+		}
+	}
+}
+
+func TestSystemDirAndNonZeroErr(t *testing.T) {
+	t.Parallel()
+	if sd := systemDir(); sd == "" || !strings.Contains(strings.ToLower(sd), "system32") {
+		t.Fatalf("systemDir = %q", sd)
+	}
+	if err := nonZeroErr(syscall.Errno(0), "fallback"); err == nil || err.Error() != "fallback" {
+		t.Fatalf("nonZeroErr(0) = %v", err)
+	}
+	if err := nonZeroErr(errors.New("real"), "fallback"); err == nil || err.Error() != "real" {
+		t.Fatalf("nonZeroErr(real) = %v", err)
+	}
+}
+
+func TestDeElevateWin32Helpers_SafeChecks(t *testing.T) {
+	t.Parallel()
+	// Invalid handles fail cleanly.
+	if _, err := openProcessLimited(0); err == nil {
+		t.Error("expected openProcessLimited(0) error")
+	}
+	if _, err := openProcessTokenDuplicate(0); err == nil {
+		t.Error("expected openProcessTokenDuplicate(0) error")
+	}
+	if _, err := duplicatePrimaryToken(0); err == nil {
+		t.Error("expected duplicatePrimaryToken(0) error")
+	}
+	if err := createProcessWithToken(0, "bad\x00exe"); err == nil {
+		t.Error("expected NUL error in createProcessWithToken")
+	}
+	if err := createProcessWithToken(0, `C:\nonexistent\Spotify.exe`); err == nil {
+		t.Error("expected invalid-token error in createProcessWithToken")
+	}
+	// Open and duplicate our own process token (no process spawned).
+	hProc, err := openProcessLimited(uint32(os.Getpid()))
+	if err != nil {
+		t.Fatalf("openProcessLimited(self): %v", err)
+	}
+	defer defaultDeElevateOps.closeHandle(hProc)
+
+	tok, err := openProcessTokenDuplicate(hProc)
+	if err != nil {
+		t.Fatalf("openProcessTokenDuplicate(self): %v", err)
+	}
+	defer defaultDeElevateOps.closeHandle(tok)
+
+	primary, err := duplicatePrimaryToken(tok)
+	if err != nil {
+		t.Fatalf("duplicatePrimaryToken(self): %v", err)
+	}
+	defaultDeElevateOps.closeHandle(primary)
+}
+
+func TestFindExecutableAndTaskkillSmoke(t *testing.T) {
+	t.Parallel()
+	if got := taskkillPathFromDir(systemDir()); !strings.HasSuffix(strings.ToLower(got), "taskkill.exe") {
+		t.Fatalf("taskkillPathFromDir = %q", got)
+	}
+	if _, ok := findExecutableIn(t.TempDir(), t.TempDir(), os.Lstat); ok {
+		t.Fatal("expected false in empty temp dirs")
 	}
 }

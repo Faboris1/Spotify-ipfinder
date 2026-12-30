@@ -33,14 +33,17 @@ func MessageBoxConfirm(_, _ string) bool {
 	return false
 }
 
+// MessageBoxError is a no-op on non-Windows platforms.
+func MessageBoxError(_, _ string) {}
+
 // OpenTarget returns ErrUnsupported on non-Windows platforms.
 func OpenTarget(_ string) error {
 	return ErrUnsupported
 }
 
-// AcquireSingleInstance returns a no-op releaser and true on non-Windows platforms.
-func AcquireSingleInstance(_ string, _ time.Duration) (func(), bool) {
-	return func() {}, true
+// AcquireSingleInstance returns a no-op releaser, true, and nil on non-Windows platforms.
+func AcquireSingleInstance(_ string, _ time.Duration) (func(), bool, error) {
+	return func() {}, true, nil
 }
 
 // HideConsoleWindow is a no-op on non-Windows platforms.

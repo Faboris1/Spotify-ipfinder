@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
+	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 )
 
 const (
@@ -56,6 +57,7 @@ type Options struct {
 	LatencyProbes    int
 	Port             string
 	RootCAs          *x509.CertPool
+	AllowNonPublic   bool // For unit tests targeting loopback httptest TLS servers only.
 	OnStage1Progress func(done, total, alive int)
 	OnStage2Progress func(done, total int)
 }
@@ -103,6 +105,26 @@ func New(opts Options) *Prober {
 	return &Prober{opts: opts}
 }
 
+func (p *Prober) isAllowedIP(ip string) (string, bool) {
+	addr, ok := iputil.ParseIPv4(ip)
+	if !ok {
+		return "", false
+	}
+	if !p.opts.AllowNonPublic && !iputil.IsPublicIPv4(addr) {
+		return "", false
+	}
+	return addr.String(), true
+}
+
+func makeIndexJobs(n int) chan int {
+	jobs := make(chan int, n)
+	for i := range n {
+		jobs <- i
+	}
+	close(jobs)
+	return jobs
+}
+
 // CheckStage1 filters ips to those serving a valid, non-geo-blocked 200 response for open.spotify.com.
 func (p *Prober) CheckStage1(ctx context.Context, ips []string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
@@ -113,19 +135,10 @@ func (p *Prober) CheckStage1(ctx context.Context, ips []string) ([]string, error
 	}
 
 	okFlags := make([]bool, len(ips))
-	workers := min(p.opts.Concurrency, len(ips))
-
-	jobs := make(chan int, len(ips))
-	for i := range ips {
-		jobs <- i
-	}
-	close(jobs)
-
+	jobs := makeIndexJobs(len(ips))
 	var doneCount, aliveCount atomic.Int64
-	total := len(ips)
-
 	var wg sync.WaitGroup
-	for range workers {
+	for range min(p.opts.Concurrency, len(ips)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -133,18 +146,19 @@ func (p *Prober) CheckStage1(ctx context.Context, ips []string) ([]string, error
 				if ctx.Err() != nil {
 					return
 				}
-				passed, _ := p.probeDomain(ctx, ips[idx], stage1Check)
+				passed := false
+				if canonical, ok := p.isAllowedIP(ips[idx]); ok {
+					passed, _ = p.probeDomain(ctx, canonical, stage1Check)
+				}
 				okFlags[idx] = passed
-				p.reportStage1(&doneCount, &aliveCount, total, passed)
+				p.reportStage1(&doneCount, &aliveCount, len(ips), passed)
 			}
 		}()
 	}
 	wg.Wait()
-
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
 	alive := make([]string, 0, len(ips))
 	for i, ok := range okFlags {
 		if ok {
@@ -166,26 +180,52 @@ func (p *Prober) FullCheck(ctx context.Context, aliveIPs []string, checks []doma
 
 	results := make([]IPResult, len(aliveIPs))
 	sem := make(chan struct{}, p.opts.Concurrency)
-
+	jobs := makeIndexJobs(len(aliveIPs))
 	var stage2Done atomic.Int64
 	totalProbes := len(aliveIPs) * len(checks)
-
 	var wg sync.WaitGroup
-	for i, ip := range aliveIPs {
+	for range min(p.opts.Concurrency, len(aliveIPs)) {
 		wg.Add(1)
-		go func(idx int, targetIP string) {
+		go func() {
 			defer wg.Done()
-			results[idx] = p.checkOneIP(ctx, sem, targetIP, checks, &stage2Done, totalProbes)
-		}(i, ip)
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				results[idx] = p.fullCheckOne(ctx, sem, aliveIPs[idx], checks, &stage2Done, totalProbes)
+			}
+		}()
 	}
 	wg.Wait()
-
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
 	SortResults(results)
 	return results, nil
+}
+
+func (p *Prober) fullCheckOne(ctx context.Context, sem chan struct{}, targetIP string, checks []domains.DomainCheck, doneCount *atomic.Int64, totalProbes int) IPResult {
+	canonical, ok := p.isAllowedIP(targetIP)
+	if !ok {
+		for range checks {
+			p.reportStage2(doneCount, totalProbes)
+		}
+		return failedIPResult(targetIP, checks)
+	}
+	return p.checkOneIP(ctx, sem, canonical, checks, doneCount, totalProbes)
+}
+
+func failedIPResult(ip string, checks []domains.DomainCheck) IPResult {
+	failed := make([]string, len(checks))
+	for i, dc := range checks {
+		failed[i] = dc.Host
+	}
+	return IPResult{
+		IP:            ip,
+		FailedDomains: failed,
+		TotalDomains:  len(checks),
+		LatencyFailed: true,
+	}
 }
 
 // SortResults sorts results by PassedCount DESC, LatencyFailed ASC, Latency ASC, IP ASC.
@@ -244,16 +284,33 @@ func (p *Prober) runDomainChecks(ctx context.Context, sem chan struct{}, ip stri
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				if !acquire(ctx, sem) {
+				ok, acquired := p.probeWithSem(ctx, sem, ip, checks[idx])
+				if !acquired {
 					return
 				}
-				ok, _ := p.probeDomain(ctx, ip, checks[idx])
-				<-sem
 				passedFlags[idx] = ok
 				p.reportStage2(doneCount, totalProbes)
 			}
 		}()
 	}
+}
+
+func (p *Prober) probeWithSem(ctx context.Context, sem chan struct{}, ip string, check domains.DomainCheck) (ok, acquired bool) {
+	if !acquire(ctx, sem) {
+		return false, false
+	}
+	defer func() { <-sem }()
+	ok, _ = p.probeDomain(ctx, ip, check)
+	return ok, true
+}
+
+func (p *Prober) latencyProbeWithSem(ctx context.Context, sem chan struct{}, ip string) (elapsed time.Duration, ok, acquired bool) {
+	if !acquire(ctx, sem) {
+		return 0, false, false
+	}
+	defer func() { <-sem }()
+	ok, elapsed = p.probeDomain(ctx, ip, stage1Check)
+	return elapsed, ok, true
 }
 
 func (p *Prober) checkOneIP(ctx context.Context, sem chan struct{}, ip string, checks []domains.DomainCheck, doneCount *atomic.Int64, totalProbes int) IPResult {
@@ -297,11 +354,10 @@ func (p *Prober) checkOneIP(ctx context.Context, sem chan struct{}, ip string, c
 func (p *Prober) measureLatency(ctx context.Context, sem chan struct{}, ip string) (time.Duration, bool) {
 	samples := make([]time.Duration, 0, p.opts.LatencyProbes)
 	for range p.opts.LatencyProbes {
-		if !acquire(ctx, sem) {
+		elapsed, ok, acquired := p.latencyProbeWithSem(ctx, sem, ip)
+		if !acquired {
 			break
 		}
-		ok, elapsed := p.probeDomain(ctx, ip, stage1Check)
-		<-sem
 		if ok {
 			samples = append(samples, elapsed)
 		}
@@ -318,19 +374,7 @@ func (p *Prober) measureLatency(ctx context.Context, sem chan struct{}, ip strin
 	return (samples[mid-1] + samples[mid]) / 2, true
 }
 
-func (p *Prober) probeDomain(ctx context.Context, ip string, check domains.DomainCheck) (bool, time.Duration) {
-	method := check.Method
-	if method == "" {
-		method = http.MethodGet
-	}
-	path := check.Path
-	if path == "" {
-		path = "/"
-	}
-
-	reqCtx, cancel := context.WithTimeout(ctx, p.opts.Timeout)
-	defer cancel()
-
+func withTCPTrace(ctx context.Context) (context.Context, func(time.Time) time.Duration) {
 	var tcpMu sync.Mutex
 	var tcpStart time.Time
 	var tcpRTT time.Duration
@@ -342,26 +386,53 @@ func (p *Prober) probeDomain(ctx context.Context, ip string, check domains.Domai
 			tcpMu.Unlock()
 		},
 		ConnectDone: func(_, _ string, err error) {
-			if err == nil {
-				tcpMu.Lock()
-				if !tcpStart.IsZero() {
-					tcpRTT = time.Since(tcpStart)
-					if tcpRTT <= 0 {
-						tcpRTT = time.Microsecond
-					}
-					tcpConnected = true
-				}
-				tcpMu.Unlock()
+			if err != nil {
+				return
 			}
+			tcpMu.Lock()
+			if !tcpStart.IsZero() {
+				tcpRTT = max(time.Since(tcpStart), time.Microsecond)
+				tcpConnected = true
+			}
+			tcpMu.Unlock()
 		},
 	}
-	reqCtx = httptrace.WithClientTrace(reqCtx, trace)
+	elapsed := func(start time.Time) time.Duration {
+		d := time.Since(start)
+		tcpMu.Lock()
+		if tcpConnected {
+			d = tcpRTT
+		}
+		tcpMu.Unlock()
+		return d
+	}
+	return httptrace.WithClientTrace(ctx, trace), elapsed
+}
+
+func (p *Prober) probeDomain(ctx context.Context, ip string, check domains.DomainCheck) (bool, time.Duration) {
+	if ip != "" {
+		canonical, ok := p.isAllowedIP(ip)
+		if !ok {
+			return false, 0
+		}
+		ip = canonical
+	}
+	method := check.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	path := check.Path
+	if path == "" {
+		path = "/"
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, p.opts.Timeout)
+	defer cancel()
+	reqCtx, tcpLatency := withTCPTrace(reqCtx)
 
 	client, transport := p.newClient(ip, check.Host)
 	defer transport.CloseIdleConnections()
 
-	targetURL := "https://" + check.Host + path
-	req, err := http.NewRequestWithContext(reqCtx, method, targetURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, method, "https://"+check.Host+path, nil)
 	if err != nil {
 		return false, 0
 	}
@@ -373,39 +444,24 @@ func (p *Prober) probeDomain(ctx context.Context, ip string, check domains.Domai
 	if err != nil {
 		return false, 0
 	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
+	defer func() { _ = resp.Body.Close() }()
+	return evaluateResponse(resp, check), tcpLatency(start)
+}
 
-	tcpLatency := func() time.Duration {
-		elapsed := time.Since(start)
-		tcpMu.Lock()
-		if tcpConnected {
-			elapsed = tcpRTT
-		}
-		tcpMu.Unlock()
-		return elapsed
-	}
-
+func evaluateResponse(resp *http.Response, check domains.DomainCheck) bool {
 	if !slices.Contains(check.ExpectedCodes, resp.StatusCode) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodyBytes))
-		return false, tcpLatency()
+		return false
 	}
-
 	if check.CheckGeoBlock {
 		bodyBytes, err := readGeoBlockBody(resp, maxGeoBlockBodyBytes)
-		elapsed := tcpLatency()
-		if err != nil {
-			return false, elapsed
+		if err != nil || isGeoBlocked(resp.Header.Get("Location"), bodyBytes) {
+			return false
 		}
-		if isGeoBlocked(resp.Header.Get("Location"), bodyBytes) {
-			return false, elapsed
-		}
-		return true, elapsed
+		return true
 	}
-
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodyBytes))
-	return true, tcpLatency()
+	return true
 }
 
 func readGeoBlockBody(resp *http.Response, limit int64) ([]byte, error) {

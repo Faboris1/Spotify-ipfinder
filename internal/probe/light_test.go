@@ -29,7 +29,7 @@ var lightHosts = []string{"open.spotify.com", "api.spotify.com", "accounts.spoti
 func TestLightCheckWithIP(t *testing.T) {
 	srv := newLocalTLSServerWithCert(t, lightHosts, lightTestHandler)
 	ip, port := serverHostPort(t, srv)
-	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv)})
+	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
 
 	ok, lat := p.LightCheck(context.Background(), ip, domains.LightCheckDomains())
 	if !ok {
@@ -49,7 +49,7 @@ func TestLightCheckOneFails(t *testing.T) {
 		lightTestHandler(w, r)
 	})
 	ip, port := serverHostPort(t, srv)
-	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv)})
+	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
 
 	ok, lat := p.LightCheck(context.Background(), ip, domains.LightCheckDomains())
 	if ok {
@@ -69,7 +69,7 @@ func TestLightCheckGeoBlocked(t *testing.T) {
 		lightTestHandler(w, r)
 	})
 	ip, port := serverHostPort(t, srv)
-	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv)})
+	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
 
 	if ok, _ := p.LightCheck(context.Background(), ip, domains.LightCheckDomains()); ok {
 		t.Error("LightCheck = true; want false for geo-blocked open.spotify.com")
@@ -79,7 +79,7 @@ func TestLightCheckGeoBlocked(t *testing.T) {
 func TestLightCheckLatencyFallsBackToFirstPositive(t *testing.T) {
 	srv := newLocalTLSServerWithCert(t, lightHosts, lightTestHandler)
 	ip, port := serverHostPort(t, srv)
-	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv)})
+	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
 
 	checks := []domains.DomainCheck{
 		{Host: "api.spotify.com", Path: "/v1/me", Method: http.MethodGet, ExpectedCodes: []int{401}},
@@ -133,7 +133,7 @@ func TestLightCheckCancelledMidFlight(t *testing.T) {
 	})
 	t.Cleanup(func() { close(release) })
 	ip, port := serverHostPort(t, srv)
-	p := New(Options{Port: port, Timeout: 5 * time.Second, RootCAs: testCertPool(t, srv)})
+	p := New(Options{Port: port, Timeout: 5 * time.Second, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
@@ -149,7 +149,7 @@ func TestLightCheckCancelledMidFlight(t *testing.T) {
 func TestCheckSingleIP(t *testing.T) {
 	srv := newLocalTLSServerWithCert(t, lightHosts, lightTestHandler)
 	ip, port := serverHostPort(t, srv)
-	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv)})
+	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
 
 	checks := domains.LightCheckDomains()
 	res, err := p.CheckSingleIP(context.Background(), ip, checks)
@@ -176,7 +176,7 @@ func TestCheckSingleIPPartialFailure(t *testing.T) {
 		lightTestHandler(w, r)
 	})
 	ip, port := serverHostPort(t, srv)
-	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv)})
+	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
 
 	res, err := p.CheckSingleIP(context.Background(), ip, domains.LightCheckDomains())
 	if err != nil {
@@ -198,6 +198,14 @@ func TestCheckSingleIPErrors(t *testing.T) {
 	if _, err := p.CheckSingleIP(context.Background(), "", domains.LightCheckDomains()); err == nil {
 		t.Error("empty ip: error = nil; want error")
 	}
+	for _, bad := range []string{"127.0.0.1", "10.0.0.1", "::1", "not-an-ip"} {
+		if _, err := p.CheckSingleIP(context.Background(), bad, domains.LightCheckDomains()); err == nil {
+			t.Errorf("CheckSingleIP(%q): error = nil; want disallowed ip error", bad)
+		}
+		if ok, lat := p.LightCheck(context.Background(), bad, domains.LightCheckDomains()); ok || lat != 0 {
+			t.Errorf("LightCheck(%q) = (%v, %v); want (false, 0)", bad, ok, lat)
+		}
+	}
 }
 
 func TestCheckSingleIPCancelledMidFlight(t *testing.T) {
@@ -205,7 +213,7 @@ func TestCheckSingleIPCancelledMidFlight(t *testing.T) {
 		<-r.Context().Done()
 	})
 	ip, port := serverHostPort(t, srv)
-	p := New(Options{Port: port, Timeout: 5 * time.Second, RootCAs: testCertPool(t, srv)})
+	p := New(Options{Port: port, Timeout: 5 * time.Second, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()

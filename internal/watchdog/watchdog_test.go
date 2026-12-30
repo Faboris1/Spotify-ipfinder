@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -647,9 +648,12 @@ func TestRemoveAndRestoreHostsAutoPause(t *testing.T) {
 		t.Fatalf("expected paused after RemoveHosts, got %+v", sn)
 	}
 
-	// Admin RestoreHosts succeeds, flushes DNS, and auto-pauses.
+	// Admin RestoreHosts succeeds, flushes DNS, and auto-pauses when orig backup exists.
 	h.svc.SetManualPaused(false)
 	h.isAdmin = true
+	if err := os.WriteFile(h.svc.origBackupPath(), []byte("127.0.0.1 localhost\n"), 0o600); err != nil {
+		t.Fatalf("write orig backup: %v", err)
+	}
 	if err := h.svc.RestoreHosts(ctx, false); err != nil {
 		t.Fatalf("RestoreHosts failed: %v", err)
 	}

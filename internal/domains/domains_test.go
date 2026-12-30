@@ -281,6 +281,8 @@ func TestIsSpotifyHostname(t *testing.T) {
 		{"op\ten.spotify.com", false},
 		{"-bad.spotify.com", false},
 		{"bad-.spotify.com", false},
+		{"bad_host.spotify.com", false},
+		{"_.scdn.co", false},
 		{"exa$mple.spotify.com", false},
 		{"пример.spotify.com", false},
 		{strings.Repeat("a", 64) + ".spotify.com", false},

@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -44,6 +45,8 @@ func TestCompareSemver(t *testing.T) {
 		{"2.0.0-alpha", "2.0.0-alpha.1", -1},
 		{"2.0.0-alpha.1", "2.0.0-alpha", 1},
 		{"2.0.0-rc.1", "2.0.0-rc.1", 0},
+		{"2.0.0-", "2.0.0", 0},
+		{"2.0.0-alpha$bad", "2.0.0", 0},
 		{"", "2.0.0", 0},
 		{"dev", "2.0.0", 0},
 		{"1.2", "1.2.0", 0},
@@ -55,6 +58,14 @@ func TestCompareSemver(t *testing.T) {
 		if got := CompareSemver(tc.cur, tc.lat); got != tc.want {
 			t.Errorf("CompareSemver(%q, %q) = %d, want %d", tc.cur, tc.lat, got, tc.want)
 		}
+	}
+
+	maj, min, pat, pre, ok := ParseSemver("v2.1.3-beta.1+build.9")
+	if !ok || maj != 2 || min != 1 || pat != 3 || pre != "beta.1" {
+		t.Fatalf("ParseSemver = (%d,%d,%d,%q,%v)", maj, min, pat, pre, ok)
+	}
+	if _, _, _, _, ok := ParseSemver("v2.1.3-bad_char"); ok {
+		t.Fatal("expected ParseSemver to reject invalid prerelease chars")
 	}
 }
 
@@ -75,7 +86,7 @@ func TestCheckLatestRelease(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		info, avail, err := CheckLatestRelease(context.Background(), nil, srv.URL, "1.1.0")
+		info, avail, err := CheckLatestRelease(context.Background(), srv.Client(), srv.URL, "1.1.0")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -111,13 +122,93 @@ func TestCheckLatestRelease(t *testing.T) {
 	})
 
 	t.Run("untrusted html_url", func(t *testing.T) {
+		badURLs := []string{
+			"https://evil.example/release",
+			"https://github.com/other/repo/releases/tag/v2.0.0",
+			"http://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0",
+			"https://user:pass@github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0",
+			"https://github.com:443/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0",
+			"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0\u001b[31m",
+		}
+		for _, u := range badURLs {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"tag_name":"v2.0.0","html_url":` + `"` + strings.ReplaceAll(u, "\x1b", `\u001b`) + `"` + `}`))
+			}))
+			if _, _, err := CheckLatestRelease(context.Background(), srv.Client(), srv.URL, "1.0.0"); err == nil {
+				t.Errorf("expected error for untrusted html_url %q", u)
+			}
+			srv.Close()
+		}
+	})
+
+	t.Run("unparseable tag_name returns error and ANSI stripped", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte(`{"tag_name":"v2.0.0","html_url":"https://evil.example/release"}`))
+			_, _ = w.Write([]byte(`{"tag_name":"not-semver","html_url":"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0"}`))
 		}))
 		defer srv.Close()
 
 		if _, _, err := CheckLatestRelease(context.Background(), srv.Client(), srv.URL, "1.0.0"); err == nil {
-			t.Fatal("expected error for untrusted html_url")
+			t.Fatal("expected error for unparseable tag_name")
+		}
+
+		srvANSI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"tag_name":"\u001b[31mv2.0.1\u0007","html_url":"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.1"}`))
+		}))
+		defer srvANSI.Close()
+
+		info, avail, err := CheckLatestRelease(context.Background(), srvANSI.Client(), srvANSI.URL, "2.0.0")
+		if err != nil || !avail || info.TagName != "v2.0.1" {
+			t.Fatalf("got info=%+v avail=%v err=%v; want clean v2.0.1", info, avail, err)
+		}
+	})
+
+	t.Run("default client enforces https userinfo redirect and dial SSRF guards", func(t *testing.T) {
+		for _, bad := range []string{"http://api.github.com/x", "https://u:p@api.github.com/x", "https:///x"} {
+			if _, _, err := CheckLatestRelease(context.Background(), nil, bad, "1.0.0"); err == nil {
+				t.Errorf("expected error for apiURL %q with default client", bad)
+			}
+		}
+		c, tr := newDefaultUpdateClient()
+		defer tr.CloseIdleConnections()
+		prev, _ := http.NewRequest(http.MethodGet, "https://api.github.com/a", nil)
+		for _, redir := range []string{
+			"http://api.github.com/b",
+			"https://u@api.github.com/b",
+			"https:///b",
+			"https://127.0.0.1/b",
+			"https://[::1]/b",
+		} {
+			req, _ := http.NewRequest(http.MethodGet, redir, nil)
+			if err := c.CheckRedirect(req, []*http.Request{prev}); err == nil {
+				t.Errorf("expected redirect %q to be rejected", redir)
+			}
+		}
+		if err := c.CheckRedirect(prev, make([]*http.Request, maxUpdateRedirects)); err == nil {
+			t.Error("expected redirect count limit error")
+		}
+		var dialed []string
+		stubDial := func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		}
+		dcMixed := newSafeDialContext(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("140.82.121.6"), netip.MustParseAddr("10.0.0.1")}, nil
+		}, stubDial)
+		if _, err := dcMixed(context.Background(), "tcp", "api.github.com:443"); err == nil {
+			t.Error("expected mixed public+private DNS result to be rejected")
+		}
+		dcOK := newSafeDialContext(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("140.82.121.6")}, nil
+		}, stubDial)
+		conn, err := dcOK(context.Background(), "tcp", "api.github.com:443")
+		if err != nil {
+			t.Fatalf("unexpected dial error: %v", err)
+		}
+		_ = conn.Close()
+		if !slices.Equal(dialed, []string{"140.82.121.6:443"}) {
+			t.Errorf("dialed = %v; want [140.82.121.6:443]", dialed)
 		}
 	})
 
@@ -171,8 +262,9 @@ func TestCheckLatestRelease(t *testing.T) {
 	t.Run("unreachable server", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 		url := srv.URL
+		client := srv.Client()
 		srv.Close()
-		if _, _, err := CheckLatestRelease(context.Background(), nil, url, "1.0.0"); err == nil {
+		if _, _, err := CheckLatestRelease(context.Background(), client, url, "1.0.0"); err == nil {
 			t.Fatal("expected error for unreachable server")
 		}
 	})
@@ -208,14 +300,14 @@ func TestCheckIPv6Leak(t *testing.T) {
 		}
 	})
 
-	t.Run("listAddrs error returns zero status", func(t *testing.T) {
+	t.Run("listAddrs error records AddrErr", func(t *testing.T) {
 		st := CheckIPv6Leak(
 			context.Background(),
 			true,
 			func() ([]net.Addr, error) { return nil, errors.New("boom") },
 			nil,
 		)
-		if st.HasGlobal || st.LeakWarning {
+		if st.HasGlobal || st.LeakWarning || !strings.Contains(st.AddrErr, "boom") {
 			t.Fatalf("unexpected status: %+v", st)
 		}
 	})
@@ -266,7 +358,7 @@ func TestCheckIPv6Leak(t *testing.T) {
 				return []netip.Addr{netip.MustParseAddr("2600:1901:1:1::1")}, nil
 			},
 		)
-		if !st.HasGlobal || st.LeakWarning || len(st.SpotifyRecords) != 1 {
+		if !st.HasGlobal || st.LeakWarning || len(st.SpotifyRecords) != 1 || len(st.LookupErrs) != 1 || !strings.Contains(st.LookupErrs[0], "dns fail") {
 			t.Fatalf("unexpected status: %+v", st)
 		}
 	})
@@ -393,6 +485,15 @@ func TestRunDoctorReadOnlyAndDefaults(t *testing.T) {
 		ReadStatus: func(hp, _ string) (hosts.Status, error) {
 			return hosts.Status{}, errors.New("read failed")
 		},
+		FindConflicts: func(_ string, _ []string) ([]hosts.Conflict, error) {
+			return nil, errors.New("conflict failed")
+		},
+		LoadIPs: func(_ string) ([]string, error) {
+			return nil, errors.New("ips failed")
+		},
+		AutostartQuery: func(context.Context) (bool, error) {
+			return false, errors.New("schtasks failed")
+		},
 		LightCheck: func(_ context.Context, ip string, _ []domains.DomainCheck) (bool, time.Duration) {
 			if ip != "" {
 				t.Errorf("expected empty liveIP when hosts inactive, got %q", ip)
@@ -416,6 +517,9 @@ func TestRunDoctorReadOnlyAndDefaults(t *testing.T) {
 
 	if rep.HostsStatus.HostsPath != hostsFile {
 		t.Fatalf("HostsPath = %q, want %q", rep.HostsStatus.HostsPath, hostsFile)
+	}
+	if rep.HostsErr != "read failed" || rep.ConflictsErr != "conflict failed" || rep.LoadIPsErr != "ips failed" || rep.AutostartErr != "schtasks failed" {
+		t.Fatalf("expected local check errors recorded, got %+v", rep)
 	}
 	if rep.UpdateCheckErr != "offline" || rep.UpdateAvailable {
 		t.Fatalf("unexpected update error state: %+v", rep)

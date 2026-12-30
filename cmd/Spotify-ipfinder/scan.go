@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -69,36 +70,75 @@ func toTableRows(working []probe.IPResult, totalDomains, minPass int) []ui.Table
 	return rows
 }
 
+func removeManagedViaDeps(d deps, managed []string) (bool, error) {
+	if d.removeManagedResult != nil {
+		return d.removeManagedResult(d.hostsPath, d.baseDir, managed)
+	}
+	if err := d.removeManaged(d.hostsPath, d.baseDir, managed); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func checkOrigBackupExists(origBackup string, d deps) (bool, error) {
+	err := validateRegularIfExists(origBackup, "резервная копия")
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return d.fileExists(origBackup), nil
+	}
+	return false, err
+}
+
 func runRestore(ctx context.Context, cfg config, start time.Time, d deps) int {
 	if cfg.DryRun {
 		ui.RenderStepInfo(d.stdout, d.theme, "Режим --dry-run", "hosts не восстановлен")
 		return 0
 	}
 	origBackup := filepath.Join(d.baseDir, hosts.OrigBackupName)
-	var hostDetail string
-	if d.fileExists(origBackup) {
-		if err := d.restoreHosts(d.hostsPath, origBackup); err != nil {
-			ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка восстановления hosts из %s: %v", hosts.OrigBackupName, err))
-			return 1
-		}
-		hostDetail = "hosts восстановлен из " + hosts.OrigBackupName
-		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", "восстановлен из "+hosts.OrigBackupName, "")
-	} else {
-		if err := d.removeManaged(d.hostsPath, d.baseDir, domains.AllManagedHosts(true)); err != nil {
-			ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка очистки управляемого блока в hosts: %v", err))
-			return 1
-		}
-		hostDetail = fmt.Sprintf("удалён блок %s (копия %s не найдена)", hosts.BeginMarker, hosts.OrigBackupName)
-		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", fmt.Sprintf("удалён блок %s и записи Spotify", hosts.BeginMarker), "")
+	hasBackup, err := checkOrigBackupExists(origBackup, d)
+	if err != nil {
+		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка проверки %s: %v", hosts.OrigBackupName, err))
+		return 1
 	}
-	dnsDetail := flushDNSReport(ctx, d)
-	lines := []string{hostDetail, dnsDetail}
-	if spLine := maybeRestartSpotify(ctx, cfg, d); spLine != "" {
-		lines = append(lines, spLine)
+	hostDetail, changed, err := performRestore(origBackup, hasBackup, d)
+	if err != nil {
+		ui.RenderStepErr(d.stderr, d.theme, err.Error())
+		return 1
+	}
+	lines := []string{hostDetail}
+	if changed {
+		lines = append(lines, flushDNSReport(ctx, d))
+		if spLine := maybeRestartSpotify(ctx, cfg, d); spLine != "" {
+			lines = append(lines, spLine)
+		}
+	} else {
+		lines = append(lines, "DNS-кэш не сбрасывался")
 	}
 	fmt.Fprintln(d.stdout)
 	ui.RenderSummary(d.stdout, d.theme, "Восстановление завершено", formatElapsed(d.now().Sub(start)), lines, false)
 	return 0
+}
+
+func performRestore(origBackup string, hasBackup bool, d deps) (string, bool, error) {
+	if hasBackup {
+		if err := d.restoreHosts(d.hostsPath, origBackup); err != nil {
+			return "", false, fmt.Errorf("ошибка восстановления hosts из %s: %w", hosts.OrigBackupName, err)
+		}
+		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", "восстановлен из "+hosts.OrigBackupName, "")
+		return "hosts восстановлен из " + hosts.OrigBackupName, true, nil
+	}
+	changed, err := removeManagedViaDeps(d, domains.AllManagedHosts(true))
+	if err != nil {
+		return "", false, fmt.Errorf("ошибка очистки управляемого блока в hosts: %w", err)
+	}
+	if !changed {
+		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", "управляемые записи Spotify не найдены (без изменений)", "")
+		return fmt.Sprintf("управляемые записи Spotify не найдены (копия %s не найдена)", hosts.OrigBackupName), false, nil
+	}
+	ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", fmt.Sprintf("удалён блок %s и записи Spotify", hosts.BeginMarker), "")
+	return fmt.Sprintf("удалён блок %s (копия %s не найдена)", hosts.BeginMarker, hosts.OrigBackupName), true, nil
 }
 
 func flushDNSReport(ctx context.Context, d deps) string {
@@ -302,34 +342,28 @@ func writeHostsChoice(cfg config, sel probe.IPResult, d deps) (bool, error) {
 	return true, d.updateHosts(d.hostsPath, d.baseDir, sel.IP, sel.PassedDomains, managed)
 }
 
-func applySelection(ctx context.Context, cfg config, ipsPath string, localIPs []string, localLoadOK bool, working []probe.IPResult, totalDomains int, d deps) (probe.IPResult, bool, error) {
+func applySelection(ctx context.Context, cfg config, ipsPath string, localIPs []string, localLoadOK bool, working []probe.IPResult, totalDomains int, d deps) (probe.IPResult, bool, string, error) {
 	sel, err := pickIP(ctx, cfg, working, totalDomains, d)
 	if err != nil {
-		return probe.IPResult{}, false, err
+		return probe.IPResult{}, false, "", err
 	}
 	if err := saveWorkingIPs(ctx, cfg, ipsPath, localIPs, localLoadOK, working, d); err != nil {
-		return probe.IPResult{}, false, err
+		return probe.IPResult{}, false, "", err
 	}
 	if err := ctx.Err(); err != nil {
-		return probe.IPResult{}, false, err
+		return probe.IPResult{}, false, "", err
 	}
 	changed, err := writeHostsChoice(cfg, sel, d)
 	if err != nil {
-		return probe.IPResult{}, false, fmt.Errorf("ошибка обновления hosts: %w", err)
+		return probe.IPResult{}, false, "", fmt.Errorf("ошибка обновления hosts: %w", err)
 	}
 	if !changed {
-		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", fmt.Sprintf("%s (без изменений)", sel.IP), "")
-		return sel, true, nil
+		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", fmt.Sprintf("%s (без изменений, DNS не сбрасывался)", sel.IP), "")
+		return sel, false, "без изменений (DNS не сбрасывался)", nil
 	}
 	ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", fmt.Sprintf("%s (%d доменов)", sel.IP, len(sel.PassedDomains)), "")
-	dnsOK := true
-	if err := d.flushDNS(ctx); err != nil {
-		dnsOK = false
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Не удалось сбросить DNS-кэш: %v", err))
-	} else {
-		ui.RenderStepOK(d.stdout, d.theme, "DNS-кэш", "сброшен", "")
-	}
-	return sel, dnsOK, nil
+	dnsLine := flushDNSReport(ctx, d)
+	return sel, true, dnsLine, nil
 }
 
 func elevateWith(action string, fn func() error, d deps) (bool, int) {
@@ -367,19 +401,19 @@ func reportCheckResult(cfg config, workingCount, totalDomains int, start time.Ti
 	if cfg.DryRun {
 		note = "Режим --dry-run: файлы и hosts не изменены"
 	}
+	isErr := workingCount == 0
 	fmt.Fprintln(d.stdout)
-	ui.RenderSummary(d.stdout, d.theme, "Проверка завершена", formatElapsed(d.now().Sub(start)), []string{status, note}, false)
+	ui.RenderSummary(d.stdout, d.theme, "Проверка завершена", formatElapsed(d.now().Sub(start)), []string{status, note}, isErr)
+	if isErr {
+		return 1
+	}
 	return 0
 }
 
-func reportApplySummary(sel probe.IPResult, totalDomains int, dnsOK bool, spotifyLine string, start time.Time, d deps) {
+func reportApplySummary(sel probe.IPResult, totalDomains int, dnsLine, spotifyLine string, start time.Time, d deps) {
 	miscMark := "—"
 	if sel.HasPassedDomain(miscCDNHost) {
 		miscMark = "✅"
-	}
-	dnsLine := "DNS-кэш сброшен"
-	if !dnsOK {
-		dnsLine = "DNS-кэш: не удалось сбросить"
 	}
 	lines := []string{
 		fmt.Sprintf("IP: %s · %d/%d доменов · пинг %s", sel.IP, sel.PassedCount, totalDomains, storage.FormatLatency(sel.Latency, sel.LatencyFailed)),
@@ -416,7 +450,7 @@ func runApplyAction(ctx context.Context, cfg config, start time.Time, d deps) in
 		renderNoWorkingState(d, cfg.MinPass, totalDomains)
 		return 1
 	}
-	sel, dnsOK, err := applySelection(ctx, cfg, ipsPath, localIPs, localLoadOK, working, totalDomains, d)
+	sel, changed, dnsLine, err := applySelection(ctx, cfg, ipsPath, localIPs, localLoadOK, working, totalDomains, d)
 	if err != nil {
 		if errors.Is(err, ui.ErrCancelled) {
 			ui.RenderStepInfo(d.stdout, d.theme, "Выбор отменён", "hosts и ips.txt не изменены")
@@ -425,7 +459,10 @@ func runApplyAction(ctx context.Context, cfg config, start time.Time, d deps) in
 		ui.RenderStepErr(d.stderr, d.theme, err.Error())
 		return 1
 	}
-	spLine := maybeRestartSpotify(ctx, cfg, d)
-	reportApplySummary(sel, totalDomains, dnsOK, spLine, start, d)
+	var spLine string
+	if changed {
+		spLine = maybeRestartSpotify(ctx, cfg, d)
+	}
+	reportApplySummary(sel, totalDomains, dnsLine, spLine, start, d)
 	return 0
 }

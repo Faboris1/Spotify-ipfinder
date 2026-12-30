@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -23,17 +23,18 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Verify release tag ref
+        id: meta
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -56,12 +57,86 @@ jobs:
             exit 1
           fi
           echo "Verified tag $TAG -> $TAG_COMMIT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Check formatting (gofmt)
+        shell: bash
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files found (run 'gofmt -w .'):" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
 
       - name: Run go vet
         run: go vet ./...
 
-      - name: Run Windows unit tests
-        run: go test -count=1 -timeout=60s ./...
+      - name: Verify go.mod hygiene
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Eq '^[[:space:]]*replace([[:space:]]|\(|$)' go.mod; then
+            echo "go.mod must not declare replace directives:" >&2
+            grep -En '^[[:space:]]*replace([[:space:]]|\(|$)' go.mod >&2
+            exit 1
+          fi
+          if [ ! -f go.sum ]; then
+            echo "go.sum is missing" >&2
+            exit 1
+          fi
+          go mod verify
+
+      - name: Run Windows unit tests with coverage (>=80% per package)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/go-test.out"
+          go test -count=1 -timeout=60s -cover ./... | tee "$out"
+          awk '
+            /coverage: [0-9.]+% of statements/ {
+              pkg = $2
+              for (i = 1; i <= NF; i++) {
+                if ($i == "coverage:") {
+                  pct = $(i + 1)
+                  sub(/%$/, "", pct)
+                  seen++
+                  if (pct + 0 < 80.0) {
+                    printf "FAIL: %s coverage %.1f%% < 80.0%%\n", pkg, pct + 0 > "/dev/stderr"
+                    fail = 1
+                  }
+                }
+              }
+            }
+            END {
+              if (seen == 0) {
+                print "FAIL: no package coverage lines found in go test output" > "/dev/stderr"
+                exit 1
+              }
+              if (fail) exit 1
+              printf "OK: %d packages meet >=80.0%% coverage floor\n", seen
+            }
+          ' "$out"
+
+      - name: Smoke-test Windows release binary
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/Spotify-ipfinder.exe"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
+            -trimpath \
+            -ldflags="-s -w -X main.appVersion=${VERSION}" \
+            -o "$out" \
+            ./cmd/Spotify-ipfinder
+          ver_out="$("$out" --version)"
+          echo "Binary --version output: $ver_out"
+          if [[ "$ver_out" != *"$VERSION"* ]]; then
+            echo "Expected --version output to contain $VERSION" >&2
+            exit 1
+          fi
+          rm -f "$out"
 
   release:
     needs: test-windows
@@ -70,12 +145,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           cache: true
@@ -115,19 +190,24 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
             -trimpath \
             -ldflags="-s -w -X main.appVersion=${VERSION}" \
             -o dist/Spotify-ipfinder.exe \
             ./cmd/Spotify-ipfinder
+          sha="$(sha256sum dist/Spotify-ipfinder.exe | awk '{print $1}')"
+          printf '**SHA-256 (`Spotify-ipfinder.exe`):** `%s`\n' "$sha" > "${RUNNER_TEMP}/release-body.md"
+          echo "Built dist/Spotify-ipfinder.exe (sha256: $sha)"
           ls -la dist/
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
+          body_path: ${{ runner.temp }}/release-body.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: dist/Spotify-ipfinder.exe

@@ -62,10 +62,13 @@ func (w *Watchdog) Start(ctx context.Context) {
 
 	go func() {
 		defer close(done)
+		defer cancel()
+		defer func() {
+			w.mu.Lock()
+			w.running = false
+			w.mu.Unlock()
+		}()
 		w.loop(runCtx)
-		w.mu.Lock()
-		w.running = false
-		w.mu.Unlock()
 	}()
 }
 
@@ -149,7 +152,7 @@ func (w *Watchdog) Tick(ctx context.Context) {
 		return
 	}
 	if ok {
-		w.handlePass(now, ip, latency)
+		w.handlePass(ctx, now, ip, latency)
 		return
 	}
 
@@ -158,10 +161,14 @@ func (w *Watchdog) Tick(ctx context.Context) {
 		return
 	}
 	if !online {
-		w.handleOffline(now)
+		w.handleOffline(ctx, now)
 		return
 	}
 	w.handleFailure(ctx, now)
+}
+
+func (w *Watchdog) activeLocked(ctx context.Context) bool {
+	return w.svc.cfg.Watchdog.Enabled && !w.svc.snap.ManualPaused && ctx.Err() == nil
 }
 
 func (w *Watchdog) shouldRun(now time.Time) bool {
@@ -173,8 +180,13 @@ func (w *Watchdog) shouldRun(now time.Time) bool {
 	return w.svc.snap.NextCheckAt.IsZero() || !now.Before(w.svc.snap.NextCheckAt)
 }
 
-func (w *Watchdog) handlePass(now time.Time, ip string, latency time.Duration) {
+func (w *Watchdog) handlePass(ctx context.Context, now time.Time, ip string, latency time.Duration) {
+	var ev *Event
 	w.svc.mu.Lock()
+	if !w.activeLocked(ctx) {
+		w.svc.mu.Unlock()
+		return
+	}
 	prev := w.svc.snap.State
 	w.svc.snap.Failures = 0
 	w.svc.snap.State = StateOK
@@ -185,28 +197,45 @@ func (w *Watchdog) handlePass(now time.Time, ip string, latency time.Duration) {
 	w.svc.snap.StatusText = fmt.Sprintf("Работает (%s, %d мс)", target, max(0, int(latency.Round(time.Millisecond).Milliseconds())))
 	w.svc.snap.NextCheckAt = now.Add(time.Duration(w.svc.cfg.Watchdog.IntervalSec) * time.Second)
 	if prev != StateOK {
-		w.svc.addEventLocked(eventOK, "Соединение в норме ("+target+")")
+		e := w.svc.appendEventLocked(eventOK, "Соединение в норме ("+target+")")
+		ev = &e
 	}
 	w.svc.mu.Unlock()
+	if ev != nil {
+		w.svc.dispatchEvent(*ev)
+	}
 	w.svc.emitUpdate()
 }
 
-func (w *Watchdog) handleOffline(now time.Time) {
+func (w *Watchdog) handleOffline(ctx context.Context, now time.Time) {
+	var ev *Event
 	w.svc.mu.Lock()
+	if !w.activeLocked(ctx) {
+		w.svc.mu.Unlock()
+		return
+	}
 	prev := w.svc.snap.State
 	w.svc.snap.Failures = 0
 	w.svc.snap.State = StateOffline
 	w.svc.snap.StatusText = "Нет подключения к интернету"
 	w.svc.snap.NextCheckAt = now.Add(time.Duration(w.svc.cfg.Watchdog.OfflineRetrySec) * time.Second)
 	if prev != StateOffline {
-		w.svc.addEventLocked(eventWarn, "Нет интернета — hosts и ips.txt не затронуты")
+		e := w.svc.appendEventLocked(eventWarn, "Нет интернета — hosts и ips.txt не затронуты")
+		ev = &e
 	}
 	w.svc.mu.Unlock()
+	if ev != nil {
+		w.svc.dispatchEvent(*ev)
+	}
 	w.svc.emitUpdate()
 }
 
 func (w *Watchdog) handleFailure(ctx context.Context, now time.Time) {
 	w.svc.mu.Lock()
+	if !w.activeLocked(ctx) {
+		w.svc.mu.Unlock()
+		return
+	}
 	cfg := w.svc.cfg
 	w.svc.snap.Failures++
 	failures := w.svc.snap.Failures
@@ -215,24 +244,42 @@ func (w *Watchdog) handleFailure(ctx context.Context, now time.Time) {
 		w.svc.snap.State = StateSuspect
 		w.svc.snap.StatusText = fmt.Sprintf("Сбой проверки (%d/%d)", failures, threshold)
 		w.svc.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.RetryOnFailSec) * time.Second)
-		w.svc.addEventLocked(eventWarn, w.svc.snap.StatusText)
+		ev := w.svc.appendEventLocked(eventWarn, w.svc.snap.StatusText)
 		w.svc.mu.Unlock()
+		w.svc.dispatchEvent(ev)
 		w.svc.emitUpdate()
 		return
 	}
-	if w.enterCooldownLocked(now, cfg) {
+	if ev, inCD := w.enterCooldownLocked(now, cfg); inCD {
 		w.svc.mu.Unlock()
+		if ev != nil {
+			w.svc.dispatchEvent(*ev)
+		}
 		w.svc.emitUpdate()
 		return
 	}
 	w.svc.mu.Unlock()
 
 	summary := w.svc.FullScanAndApply(ctx, "watchdog", cfg.Watchdog.AutoPromptUAC, true)
+	w.schedulePostScan(ctx, now, cfg, summary)
+}
+
+func (w *Watchdog) schedulePostScan(ctx context.Context, now time.Time, cfg config.Config, summary ScanSummary) {
+	if ctx.Err() != nil {
+		return
+	}
 	w.svc.mu.Lock()
+	if !w.activeLocked(ctx) {
+		w.svc.mu.Unlock()
+		return
+	}
 	if w.svc.snap.NextCheckAt.IsZero() || !w.svc.snap.NextCheckAt.After(now) {
-		if summary.Applied || summary.Pending {
+		switch {
+		case summary.Busy:
+			w.svc.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.RetryOnFailSec) * time.Second)
+		case summary.Applied || summary.Pending:
 			w.svc.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.IntervalSec) * time.Second)
-		} else {
+		default:
 			w.svc.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.FailedScanCooldownSec) * time.Second)
 		}
 	}
@@ -240,28 +287,28 @@ func (w *Watchdog) handleFailure(ctx context.Context, now time.Time) {
 	w.svc.emitUpdate()
 }
 
-func (w *Watchdog) enterCooldownLocked(now time.Time, cfg config.Config) bool {
+func (w *Watchdog) enterCooldownLocked(now time.Time, cfg config.Config) (*Event, bool) {
 	if cd := time.Duration(cfg.Watchdog.CooldownSec) * time.Second; cd > 0 && !w.svc.lastSwitchOK.IsZero() {
 		if until := w.svc.lastSwitchOK.Add(cd); now.Before(until) {
-			w.setCooldownLocked(until, "Пауза после переключения IP")
-			return true
+			return w.setCooldownLocked(until, "Пауза после переключения IP"), true
 		}
 	}
 	if cd := time.Duration(cfg.Watchdog.FailedScanCooldownSec) * time.Second; cd > 0 && !w.svc.lastFailedScan.IsZero() {
 		if until := w.svc.lastFailedScan.Add(cd); now.Before(until) {
-			w.setCooldownLocked(until, "Пауза после неудачного сканирования")
-			return true
+			return w.setCooldownLocked(until, "Пауза после неудачного сканирования"), true
 		}
 	}
-	return false
+	return nil, false
 }
 
-func (w *Watchdog) setCooldownLocked(until time.Time, msg string) {
+func (w *Watchdog) setCooldownLocked(until time.Time, msg string) *Event {
 	prev := w.svc.snap.State
 	w.svc.snap.State = StateCooldown
 	w.svc.snap.StatusText = msg
 	w.svc.snap.NextCheckAt = until
 	if prev != StateCooldown {
-		w.svc.addEventLocked(eventInfo, msg)
+		ev := w.svc.appendEventLocked(eventInfo, msg)
+		return &ev
 	}
+	return nil
 }

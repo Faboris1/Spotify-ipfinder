@@ -166,6 +166,7 @@ func TestFindConflicts(t *testing.T) {
 	}
 	want := []Conflict{
 		{Line: 2, IP: "1.2.3.4", Host: "spotify.com"},
+		{Line: 3, IP: "0.0.0.0", Host: "api.spotify.com"},
 		{Line: 7, IP: "5.5.5.5", Host: "spotify.com"},
 		{Line: 7, IP: "5.5.5.5", Host: "api.spotify.com"},
 		{Line: 14, IP: "7.7.7.7", Host: "api.spotify.com"},

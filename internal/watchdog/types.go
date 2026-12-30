@@ -82,6 +82,7 @@ type ScanSummary struct {
 	Applied      bool
 	Pending      bool
 	NeedsAdmin   bool
+	Busy         bool
 	Message      string
 	Results      []probe.IPResult
 }
@@ -106,30 +107,33 @@ type Prober interface {
 // Unset function fields fall back to production defaults except for optional
 // elevated helpers, update checks, and callbacks.
 type Deps struct {
-	Config          config.Config
-	DataDir         string
-	HostsPath       string
-	Prober          Prober
-	Now             func() time.Time
-	FetchOnlineIPs  func(ctx context.Context, urls []string, client *http.Client, conc int) ([]string, []string)
-	LoadIPs         func(path string) ([]string, error)
-	SaveIPs         func(path string, existing, working []string, prune bool) error
-	WriteResults    func(path string, at time.Time, entries []storage.ResultEntry, total, minPass int) error
-	SaveResultsJSON func(path string, snap storage.ResultsSnapshot) error
-	LoadResultsJSON func(path string) (storage.ResultsSnapshot, error)
-	ReadStatus      func(hostsPath, backupDir string) (hosts.Status, error)
-	UpdateHosts     func(hostsPath, backupDir, ip string, passed, managed []string, keep int, force bool) (bool, error)
-	RemoveManaged   func(hostsPath, backupDir string, managed []string) error
-	RestoreHosts    func(hostsPath, backupPath string) error
-	FlushDNS        func(ctx context.Context) error
-	RestartSpotify  func(ctx context.Context) error
-	SpotifyRunning  func() bool
-	IsAdmin         func() bool
-	ElevatedApply   func(ctx context.Context, ip string, passed, managed []string) (bool, error)
-	ElevatedRemove  func(ctx context.Context, managed []string) error
-	ElevatedRestore func(ctx context.Context) error
-	CheckUpdate     func(ctx context.Context) (UpdateInfo, error)
-	SaveConfig      func(path string, cfg config.Config) error
-	OnUpdate        func(Snapshot)
-	OnNotify        func(title, message string)
+	Config              config.Config
+	DataDir             string
+	HostsPath           string
+	Prober              Prober
+	Now                 func() time.Time
+	FetchOnlineIPs      func(ctx context.Context, urls []string, client *http.Client, conc int) ([]string, []string)
+	LoadIPs             func(path string) ([]string, error)
+	SaveIPs             func(path string, existing, working []string, prune bool) error
+	WriteResults        func(path string, at time.Time, entries []storage.ResultEntry, total, minPass int) error
+	SaveResultsJSON     func(path string, snap storage.ResultsSnapshot) error
+	LoadResultsJSON     func(path string) (storage.ResultsSnapshot, error)
+	ReadStatus          func(hostsPath, backupDir string) (hosts.Status, error)
+	UpdateHosts         func(hostsPath, backupDir, ip string, passed, managed []string, keep int, force bool) (bool, error)
+	RemoveManaged       func(hostsPath, backupDir string, managed []string) error
+	RemoveManagedResult func(hostsPath, backupDir string, managed []string) (bool, error)
+	RestoreHosts        func(hostsPath, backupPath string) error
+	FlushDNS            func(ctx context.Context) error
+	RestartSpotify      func(ctx context.Context) error
+	SpotifyRunning      func() bool
+	IsAdmin             func() bool
+	ElevatedApply       func(ctx context.Context, ip string, passed, managed []string) (bool, error)
+	ElevatedRemove      func(ctx context.Context, managed []string) error
+	ElevatedRestore     func(ctx context.Context) error
+	CheckUpdate         func(ctx context.Context) (UpdateInfo, error)
+	SaveConfig          func(path string, cfg config.Config) error
+	ConfigCorrupt       bool
+	OnUpdate            func(Snapshot)
+	OnNotify            func(title, message string)
+	OnEvent             func(Event)
 }

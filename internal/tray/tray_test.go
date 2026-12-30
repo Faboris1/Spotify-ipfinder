@@ -277,6 +277,7 @@ func TestDispatchCommand(t *testing.T) {
 		Choices: []IPChoice{
 			{IP: ""},
 			{IP: "198.51.100.42", Working: true},
+			{IP: "203.0.113.99", Working: false},
 		},
 	}
 	fb := &fakeBackend{snap: snap, confirm: true}
@@ -317,6 +318,9 @@ func TestDispatchCommand(t *testing.T) {
 	}
 	if DispatchCommand(CmdPickIPBase, snap, fb) {
 		t.Error("expected false for empty IP choice")
+	}
+	if DispatchCommand(CmdPickIPBase+2, snap, fb) {
+		t.Error("expected false for non-working IP choice")
 	}
 	if DispatchCommand(CmdPickIPBase+99, snap, fb) {
 		t.Error("expected false for out-of-range IP choice")

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/sources"
@@ -17,6 +19,8 @@ import (
 
 const (
 	maxConfigBytes = 1 << 20
+	maxIntervalSec = 86400
+	maxListURLs    = 32
 	appDirName     = "Spotify-ipfinder"
 	currentVersion = 1
 )
@@ -46,6 +50,7 @@ type Config struct {
 	KeepBackups          int            `json:"keep_backups"`
 	FlushDNSOnChange     bool           `json:"flush_dns_on_change"`
 	NotificationsEnabled bool           `json:"notifications_enabled"`
+	AutoUpdateCheck      bool           `json:"auto_update_check"`
 	ListURLs             []string       `json:"list_urls"`
 	Watchdog             WatchdogConfig `json:"watchdog"`
 }
@@ -60,6 +65,7 @@ func Default() Config {
 		KeepBackups:          20,
 		FlushDNSOnChange:     true,
 		NotificationsEnabled: true,
+		AutoUpdateCheck:      true,
 		ListURLs:             sources.DefaultURLs(),
 		Watchdog: WatchdogConfig{
 			Enabled:               true,
@@ -75,26 +81,50 @@ func Default() Config {
 }
 
 // Normalize returns a copy of c with out-of-range values clamped to safe bounds.
-// An empty ListURLs falls back to the default source list.
+// Watchdog intervals are capped at 24h to prevent duration overflows.
+// ListURLs is filtered to valid HTTPS URLs without userinfo, capped at 32 entries;
+// an empty result falls back to the default source list.
 func (c Config) Normalize() Config {
 	c.Version = max(c.Version, currentVersion)
 	c.MinPassedDomains = max(c.MinPassedDomains, 1)
 	c.Concurrency = clamp(c.Concurrency, 1, 128)
 	c.TimeoutSec = clamp(c.TimeoutSec, 1, 30)
 	c.KeepBackups = clamp(c.KeepBackups, 1, 100)
-	if len(c.ListURLs) == 0 {
-		c.ListURLs = sources.DefaultURLs()
-	} else {
-		c.ListURLs = slices.Clone(c.ListURLs)
-	}
+	c.ListURLs = normalizeListURLs(c.ListURLs)
 	w := &c.Watchdog
-	w.IntervalSec = max(w.IntervalSec, 5)
+	w.IntervalSec = clamp(w.IntervalSec, 5, maxIntervalSec)
 	w.FailThreshold = max(w.FailThreshold, 1)
-	w.RetryOnFailSec = max(w.RetryOnFailSec, 5)
-	w.OfflineRetrySec = max(w.OfflineRetrySec, 10)
-	w.CooldownSec = max(w.CooldownSec, 0)
-	w.FailedScanCooldownSec = max(w.FailedScanCooldownSec, 0)
+	w.RetryOnFailSec = clamp(w.RetryOnFailSec, 5, maxIntervalSec)
+	w.OfflineRetrySec = clamp(w.OfflineRetrySec, 10, maxIntervalSec)
+	w.CooldownSec = clamp(w.CooldownSec, 0, maxIntervalSec)
+	w.FailedScanCooldownSec = clamp(w.FailedScanCooldownSec, 0, maxIntervalSec)
 	return c
+}
+
+func normalizeListURLs(raw []string) []string {
+	filtered := make([]string, 0, min(len(raw), maxListURLs))
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if !isValidListURL(trimmed) {
+			continue
+		}
+		filtered = append(filtered, trimmed)
+		if len(filtered) >= maxListURLs {
+			break
+		}
+	}
+	if len(filtered) == 0 {
+		return sources.DefaultURLs()
+	}
+	return slices.Clone(filtered)
+}
+
+func isValidListURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https") && u.Host != "" && u.Hostname() != "" && u.User == nil
 }
 
 func clamp(v, lo, hi int) int {
@@ -102,9 +132,11 @@ func clamp(v, lo, hi int) int {
 }
 
 // ResolveDataDir picks the directory for config, state and results. An explicit
-// path always wins. Otherwise the executable's directory is used; when allowWrites is
-// true and that directory is not writable, it falls back to %LOCALAPPDATA%\Spotify-ipfinder
-// (or the user config dir) and finally to the system temp dir.
+// path always wins. When allowWrites is true, a writable executable directory is
+// used; otherwise it falls back to %LOCALAPPDATA%\Spotify-ipfinder (or user config dir).
+// When allowWrites is false and the executable directory has neither config.json nor
+// ips.txt, an existing %LOCALAPPDATA%\Spotify-ipfinder (or user config dir) is used.
+// It never falls back to the shared system temp directory.
 func ResolveDataDir(explicit string, allowWrites bool) string {
 	return resolveDataDir(explicit, allowWrites, executableDir)
 }
@@ -114,10 +146,46 @@ func resolveDataDir(explicit string, allowWrites bool, exeDir func() (string, er
 		return filepath.Clean(explicit)
 	}
 	dir, err := exeDir()
-	if err == nil && (!allowWrites || isDirWritable(dir)) {
+	if allowWrites {
+		if err == nil && isDirWritable(dir) {
+			return dir
+		}
+		if fb := fallbackDataDir(); fb != "" {
+			return fb
+		}
+		return dir
+	}
+	if err == nil && hasDataFiles(dir) {
+		return dir
+	}
+	if fb := existingFallbackDataDir(); fb != "" {
+		return fb
+	}
+	if err == nil {
 		return dir
 	}
 	return fallbackDataDir()
+}
+
+func hasDataFiles(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for _, name := range []string{"config.json", "ips.txt"} {
+		if info, err := os.Stat(filepath.Join(dir, name)); err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
+}
+
+func existingFallbackDataDir() string {
+	if fb := fallbackDataDir(); fb != "" {
+		if info, err := os.Stat(fb); err == nil && info.IsDir() {
+			return fb
+		}
+	}
+	return ""
 }
 
 func executableDir() (string, error) {
@@ -138,7 +206,7 @@ func fallbackDataDir() string {
 	if base, err := os.UserConfigDir(); err == nil && base != "" {
 		return filepath.Join(base, appDirName)
 	}
-	return filepath.Join(os.TempDir(), appDirName)
+	return ""
 }
 
 // isDirWritable verifies writability by creating and removing a real temp file.
@@ -157,7 +225,7 @@ func isDirWritable(dir string) bool {
 // A missing file yields Default(); it is written to disk only when createIfMissing is true.
 // Symlinks, non-regular files and files over 1 MB are refused.
 func Load(path string, createIfMissing bool) (Config, error) {
-	info, err := os.Lstat(path)
+	f, err := openRegularFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		cfg := Default().Normalize()
 		if createIfMissing {
@@ -168,31 +236,44 @@ func Load(path string, createIfMissing bool) (Config, error) {
 		return cfg, nil
 	}
 	if err != nil {
-		return Default().Normalize(), fmt.Errorf("stat config %s: %w", path, err)
-	}
-	if err := checkRegular(path, info); err != nil {
 		return Default().Normalize(), err
 	}
-	return readConfig(path)
+	defer func() { _ = f.Close() }()
+	return readConfig(path, f)
 }
 
-func checkRegular(path string, info os.FileInfo) error {
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return fmt.Errorf("refusing non-regular or symlink config %s", path)
+func openRegularFile(path string) (*os.File, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("stat config %s: %w", path, err)
 	}
-	if info.Size() > maxConfigBytes {
-		return fmt.Errorf("config %s exceeds maximum allowed size (%d bytes)", path, maxConfigBytes)
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular or symlink config %s", path)
 	}
-	return nil
-}
-
-func readConfig(path string) (Config, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return Default().Normalize(), fmt.Errorf("open config %s: %w", path, err)
+		return nil, fmt.Errorf("open config %s: %w", path, err)
 	}
-	defer func() { _ = f.Close() }()
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat open config %s: %w", path, err)
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		_ = f.Close()
+		return nil, fmt.Errorf("config %s changed or is not regular during open", path)
+	}
+	if finfo.Size() > maxConfigBytes {
+		_ = f.Close()
+		return nil, fmt.Errorf("config %s exceeds maximum allowed size (%d bytes)", path, maxConfigBytes)
+	}
+	return f, nil
+}
 
+func readConfig(path string, f *os.File) (Config, error) {
 	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
 	if err != nil {
 		return Default().Normalize(), fmt.Errorf("read config %s: %w", path, err)
@@ -208,15 +289,25 @@ func readConfig(path string) (Config, error) {
 	return cfg.Normalize(), nil
 }
 
+func checkReplaceTarget(dst string) error {
+	info, err := os.Lstat(dst)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat config %s: %w", dst, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to replace non-regular or symlink config %s", dst)
+	}
+	return nil
+}
+
 // Save atomically writes the normalized cfg to path as indented JSON. Existing symlinks
 // and non-regular files at path are refused.
 func Save(path string, cfg Config) error {
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return fmt.Errorf("refusing to replace non-regular or symlink config %s", path)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat config %s: %w", path, err)
+	if err := checkReplaceTarget(path); err != nil {
+		return err
 	}
 
 	data, err := json.MarshalIndent(cfg.Normalize(), "", "  ")
@@ -271,6 +362,9 @@ func renameWithRetry(src, dst string) error {
 	const attempts = 4
 	var err error
 	for i := range attempts {
+		if err = checkReplaceTarget(dst); err != nil {
+			return err
+		}
 		if err = renameFile(src, dst); err == nil {
 			return nil
 		}

@@ -3,48 +3,54 @@
 package tray
 
 import (
+	"fmt"
+	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const errorAlreadyExists = 183
 
 // AcquireSingleInstance creates or opens a named Windows mutex to ensure only
 // one tray process runs per user session. It retries briefly until retry elapses.
-func AcquireSingleInstance(name string, retry time.Duration) (func(), bool) {
+// A collision (ERROR_ALREADY_EXISTS) returns (noop, false, nil); OS/UTF-16 errors
+// return (noop, false, err).
+func AcquireSingleInstance(name string, retry time.Duration) (func(), bool, error) {
+	noop := func() {}
 	if name == "" {
 		name = DefaultMutexName
 	}
 	namePtr, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
-		return func() {}, false
+		return noop, false, fmt.Errorf("tray: invalid mutex name: %w", err)
 	}
 
 	deadline := time.Now().Add(retry)
 	for {
-		handle, _, callErr := procCreateMutexW.Call(0, 1, uintptr(unsafePointer(namePtr)))
+		// Pass bInitialOwner = 0 so releasing does not depend on OS thread affinity.
+		handle, _, callErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
 		if handle == 0 {
-			return func() {}, false
+			return noop, false, fmt.Errorf("tray: CreateMutexW failed: %w", callErr)
 		}
 		if callErr != syscall.Errno(errorAlreadyExists) {
-			return makeMutexReleaser(handle), true
+			return makeMutexReleaser(handle), true, nil
 		}
 		procCloseHandle.Call(handle)
 		if retry <= 0 || !time.Now().Before(deadline) {
-			return func() {}, false
+			return noop, false, nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 }
 
 func makeMutexReleaser(handle uintptr) func() {
-	released := false
+	var once sync.Once
 	return func() {
-		if released || handle == 0 {
-			return
-		}
-		released = true
-		procReleaseMutex.Call(handle)
-		procCloseHandle.Call(handle)
+		once.Do(func() {
+			if handle != 0 {
+				procCloseHandle.Call(handle)
+			}
+		})
 	}
 }

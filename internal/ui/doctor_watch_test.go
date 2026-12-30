@@ -82,8 +82,9 @@ func TestRenderDoctorBranches(t *testing.T) {
 				LeakWarning:    true,
 				SpotifyRecords: []string{"2600::1", "2600::2", "2600::3", "2600::4", "2600::5"},
 			},
-			DataDir:         `C:\ReadOnly`,
+			DataDir:         `C:\Very\Long\Nested\Directory\Path\For\Spotify\IP\Finder\Data\Folder\Inside\AppData`,
 			DataDirWritable: false,
+			SpotifyPath:     `C:\Users\Example\AppData\Roaming\Spotify\Subfolder\Deep\Path\Spotify.exe`,
 			LatestVersion:   "v2.1.0",
 			UpdateAvailable: true,
 			ReleaseURL:      "https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.1.0",
@@ -96,16 +97,24 @@ func TestRenderDoctorBranches(t *testing.T) {
 		if strings.Contains(out, "\u2714") {
 			t.Fatalf("must not contain U+2714:\n%s", out)
 		}
+		for i, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+			if w := VisibleWidth(line); w > layoutWidth {
+				t.Errorf("line %d exceeds %d cols (%d): %q", i, layoutWidth, w, line)
+			}
+		}
 		for _, want := range []string{
 			"Недоступен",
-			"Обнаружена утечка IPv6 (AAAA поверх IPv4 hosts)",
+			"Обнаружена утечка IPv6",
+			"AAAA поверх IPv4 hosts",
 			"2600::1",
 			"+ ещё 1",
 			"Найдено: 5",
 			"стр. 5: 1.1.1.1 → open.spotify.com",
 			"Выключена",
 			"только чтение",
-			"Доступна v2.1.0 — https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.1.0",
+			"Доступна v2.1.0",
+			"https://github.com/Faboris1/Spotify-ipfinder/releases/",
+			"tag/v2.1.0",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("missing %q in:\n%s", want, out)
@@ -117,21 +126,47 @@ func TestRenderDoctorBranches(t *testing.T) {
 		var buf bytes.Buffer
 		rep := doctor.Report{
 			IPv6:           doctor.IPv6Status{HasGlobal: true},
-			UpdateCheckErr: "connection   timed out while dialing api.github.com because network is down",
+			UpdateCheckErr: "connection\x1b[31m   timed out\x1b]0;pwn\x07 while dialing api.github.com because network is down",
 		}
 		RenderDoctor(&buf, Theme{Color: false}, rep)
 		out := buf.String()
-		if strings.ContainsRune(out, '\x1b') {
-			t.Fatalf("Color:false output contains ESC:\n%q", out)
+		if strings.ContainsRune(out, '\x1b') || strings.Contains(out, "pwn") {
+			t.Fatalf("Color:false output leaked control/OSC sequence:\n%q", out)
+		}
+		for i, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+			if w := VisibleWidth(line); w > layoutWidth {
+				t.Errorf("line %d exceeds %d cols (%d): %q", i, layoutWidth, w, line)
+			}
 		}
 		for _, want := range []string{
 			"Не выполнялась",
-			"Глобальный IPv6 есть, конфликтов AAAA нет",
-			"Не удалось проверить (",
-			"…)",
+			"Глобальный IPv6, AAAA в норме",
+			"Не удалось проверить",
+			"connection timed out",
+			"…",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("missing %q in:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("sanitizes ansi and wraps long versions", func(t *testing.T) {
+		var buf bytes.Buffer
+		rep := doctor.Report{
+			LatestVersion:  "v9.9.9-" + strings.Repeat("alpha", 12) + "\x1b[31m\r\n",
+			CurrentVersion: "v9.9.9-" + strings.Repeat("alpha", 12) + "\x1b[31m\r\n",
+			SpotifyPath:    `C:\Path\` + "\x1b]0;evil\x07" + "Spotify.exe",
+			DataDir:        `C:\Data\` + "\x9b31m" + "dir",
+		}
+		RenderDoctor(&buf, Theme{Color: false}, rep)
+		out := buf.String()
+		if strings.ContainsRune(out, '\x1b') || strings.Contains(out, "evil") || strings.Contains(out, "\u009b") {
+			t.Fatalf("sanitization failed:\n%q", out)
+		}
+		for i, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+			if w := VisibleWidth(line); w > layoutWidth {
+				t.Errorf("line %d exceeds %d cols (%d): %q", i, layoutWidth, w, line)
 			}
 		}
 	})
@@ -151,6 +186,80 @@ func TestRenderDoctorBranches(t *testing.T) {
 		}
 		if doctorAccentColor(doctor.Report{DataDirWritable: true}) != colorMuted {
 			t.Errorf("expected muted accent for inactive healthy report")
+		}
+		if doctorAccentColor(doctor.Report{DataDirWritable: true, HostsErr: "denied"}) != colorRed {
+			t.Errorf("expected red accent when HostsErr is set")
+		}
+		for name, rep := range map[string]doctor.Report{
+			"ConflictsErr": {DataDirWritable: true, ConflictsErr: "boom"},
+			"LoadIPsErr":   {DataDirWritable: true, LoadIPsErr: "boom"},
+			"AutostartErr": {DataDirWritable: true, AutostartErr: "boom"},
+			"AddrErr":      {DataDirWritable: true, IPv6: doctor.IPv6Status{AddrErr: "boom"}},
+			"LookupErrs":   {DataDirWritable: true, IPv6: doctor.IPv6Status{LookupErrs: []string{"boom"}}},
+		} {
+			if got := doctorAccentColor(rep); got != colorAmber {
+				t.Errorf("%s: expected amber accent, got %v", name, got)
+			}
+		}
+	})
+
+	t.Run("report error fields sanitize wrap and never fake healthy", func(t *testing.T) {
+		var buf bytes.Buffer
+		rep := doctor.Report{
+			HostsErr:        "access denied\x1b[31m\r\n" + strings.Repeat("path/segment/", 6),
+			ConflictsErr:    "parse failed\x1b]0;evil\x07",
+			LoadIPsErr:      "ips.txt unreadable\u009b31m",
+			AutostartErr:    "schtasks error 5",
+			DataDirWritable: true,
+			IPv6: doctor.IPv6Status{
+				HasGlobal: true,
+				AddrErr:   "net.InterfaceAddrs failed",
+				LookupErrs: []string{
+					"open.spotify.com: timeout",
+					"api.spotify.com: timeout",
+					"audio-fa.scdn.co: timeout",
+					"misc.scdn.co: timeout",
+					"spclient.wg.spotify.com: timeout",
+				},
+			},
+		}
+		RenderDoctor(&buf, Theme{Color: false}, rep)
+		out := buf.String()
+		if strings.ContainsRune(out, '\x1b') || strings.Contains(out, "evil") || strings.Contains(out, "\u009b") {
+			t.Fatalf("error fields leaked control/escape sequence:\n%q", out)
+		}
+		for i, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+			if w := VisibleWidth(line); w > layoutWidth {
+				t.Errorf("line %d exceeds %d cols (%d): %q", i, layoutWidth, w, line)
+			}
+		}
+		for _, want := range []string{
+			"Ошибка чтения",
+			"access denied",
+			"Конфликты hosts",
+			"parse failed",
+			"ips.txt unreadable",
+			"schtasks error 5",
+			"Неполная проверка IPv6",
+			"net.InterfaceAddrs failed",
+			"open.spotify.com: timeout",
+			"+ ещё 1 ошибок AAAA",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("missing %q in:\n%s", want, out)
+			}
+		}
+		for _, forbidden := range []string{
+			"Стандартный (не изменён)",
+			"Конфликтов нет",
+			"0 IP в ips.txt",
+			"— Выключена",
+			"Утечек IPv6 не обнаружено",
+			"AAAA в норме",
+		} {
+			if strings.Contains(out, forbidden) {
+				t.Errorf("must not show fake healthy text %q:\n%s", forbidden, out)
+			}
 		}
 	})
 }
@@ -372,6 +481,58 @@ func TestRunWatchDashboardNonAnimated(t *testing.T) {
 	}
 	if !strings.Contains(out, "1.2.3.4") || !strings.Contains(out, "33 мс") {
 		t.Errorf("unexpected output:\n%s", out)
+	}
+}
+
+func TestSanitizeTextAndMenuFooter(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty", "", ""},
+		{"cyrillic preserved", "Привет, Spotify! ✅", "Привет, Spotify! ✅"},
+		{"csi stripped", "ok\x1b[31;1mred\x1b[0m!", "okred!"},
+		{"osc bel stripped", "a\x1b]0;title\x07b", "ab"},
+		{"osc st stripped", "a\x1b]8;;https://evil\x1b\\b", "ab"},
+		{"c1 csi and osc", "a\u009b31mb\u009d0;t\u009cc", "abc"},
+		{"c0 del c1 controls", "x\x00\x01\r\n\t\x1f\x7f\u0080\u0085\u009fy", "xy"},
+		{"unterminated esc", "abc\x1b", "abc"},
+		{"lone esc", "a\x1bXb", "aXb"},
+	}
+	for _, tc := range cases {
+		if got := SanitizeText(tc.in); got != tc.want {
+			t.Errorf("%s: SanitizeText(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+
+	ev := watchdog.Event{
+		At:      time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC),
+		Level:   "info",
+		Message: "line1\x1b[31m\nline2\x1b]0;bad\x07!",
+	}
+	card := renderWatchCard(Theme{Color: false}, watchdog.Snapshot{Events: []watchdog.Event{ev}}, ev.At, false)
+	if strings.ContainsRune(card, '\x1b') || strings.Contains(card, "bad") {
+		t.Fatalf("watch event leaked escape/OSC:\n%q", card)
+	}
+	if !strings.Contains(card, "line1 line2!") {
+		t.Fatalf("expected sanitized single-line watch event:\n%q", card)
+	}
+
+	mm := newMenuModel(Theme{Color: false}, "App", "v2.0.1", "ok", []MenuItem{{Key: "1", Title: "One"}})
+	if !strings.Contains(mm.View(), "1–5 быстрый выбор") {
+		t.Fatalf("expected updated menu footer '1–5 быстрый выбор', got:\n%s", mm.View())
+	}
+
+	if got := wrapVisible("", 10); got != nil {
+		t.Errorf("wrapVisible empty = %v, want nil", got)
+	}
+	if got := wrapVisible("abc", 0); len(got) != 1 || got[0] != "abc" {
+		t.Errorf("wrapVisible zero width = %v", got)
+	}
+	hard := wrapVisible(strings.Repeat("x", 10), 4)
+	if len(hard) != 3 || hard[0] != "xxxx" || hard[1] != "xxxx" || hard[2] != "xx" {
+		t.Errorf("unexpected hard wrap: %v", hard)
 	}
 }
 

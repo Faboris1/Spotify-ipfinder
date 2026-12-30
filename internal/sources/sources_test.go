@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -99,11 +101,14 @@ func TestFetchOnlineIPs(t *testing.T) {
 				"1.1.1.1 open.spotify.com",
 				"1.0.0.1 scdn.co",
 				"8.8.8.8 audio-ak.spotifycdn.com",
+				"8.8.4.4 audio.spotifycdn.net",
 				"4.4.4.4 evilspotify.com",
-				"8.8.4.4 evilscdn.co",
+				"9.9.9.1 evilscdn.co",
 				"9.9.9.9 spotify.com.evil.com",
 				"35.186.224.25 evilspotifycdn.com",
 				"1.2.3.4 spotifycdn-evil.com",
+				"2.3.4.5 spotifycdn.evil.com",
+				"3.4.5.6 foo.spotifycdn.evil.org",
 			}, "\n") + "\n"))
 		}))
 		defer kwSrv.Close()
@@ -112,7 +117,7 @@ func TestFetchOnlineIPs(t *testing.T) {
 		if len(warnings) != 0 {
 			t.Errorf("unexpected warnings: %v", warnings)
 		}
-		want := []string{"1.1.1.1", "1.0.0.1", "8.8.8.8"}
+		want := []string{"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"}
 		if !slices.Equal(ips, want) {
 			t.Errorf("ips = %v; want %v", ips, want)
 		}
@@ -272,6 +277,125 @@ func TestFetchOnlineIPs(t *testing.T) {
 		publicReq, _ := http.NewRequest(http.MethodGet, "https://raw.githubusercontent.com/other/hosts", nil)
 		if err := c.CheckRedirect(publicReq, []*http.Request{prevReq}); err != nil {
 			t.Errorf("unexpected error for safe https redirect: %v", err)
+		}
+
+		// Also reject non-https redirect even without prior https request, userinfo, and empty host.
+		httpPrev, _ := http.NewRequest(http.MethodGet, "http://example.com/start", nil)
+		if err := c.CheckRedirect(downgradeReq, []*http.Request{httpPrev}); err == nil {
+			t.Error("expected http -> http redirect to be rejected")
+		}
+		userReq, _ := http.NewRequest(http.MethodGet, "https://user:pass@example.com/hosts", nil)
+		if err := c.CheckRedirect(userReq, []*http.Request{prevReq}); err == nil {
+			t.Error("expected redirect with userinfo to be rejected")
+		}
+		emptyHostReq, _ := http.NewRequest(http.MethodGet, "https:///hosts", nil)
+		if err := c.CheckRedirect(emptyHostReq, []*http.Request{prevReq}); err == nil {
+			t.Error("expected redirect with empty host to be rejected")
+		}
+		tooMany := make([]*http.Request, maxRedirects)
+		if err := c.CheckRedirect(publicReq, tooMany); err == nil {
+			t.Error("expected redirect count limit error")
+		}
+	})
+
+	t.Run("caps urls at 32 validates strict urls and sanitizes warnings", func(t *testing.T) {
+		var calls int
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("")),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+		many := make([]string, maxSourceURLs+5)
+		for i := range many {
+			many[i] = "https://example.test/list"
+		}
+		_, warnings := FetchOnlineIPs(context.Background(), many, client, 4)
+		if calls != maxSourceURLs {
+			t.Errorf("calls = %d; want %d", calls, maxSourceURLs)
+		}
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "truncated") {
+			t.Errorf("warnings = %v; want truncation warning", warnings)
+		}
+
+		// Default strict client rejects http, userinfo, and empty host without dialing.
+		_, strictWarns := FetchOnlineIPs(context.Background(), []string{
+			"http://example.com/a",
+			"https://user:pass@example.com/b",
+			"https:///c",
+		}, nil, 2)
+		if len(strictWarns) != 3 {
+			t.Errorf("strictWarns len = %d (%v); want 3", len(strictWarns), strictWarns)
+		}
+
+		// Sanitize ANSI CSI and C0/C1 control chars from warning text.
+		dirty := "bad\x1b[31mRED\x07\x7f\u0085\u009b32mOK\nEND"
+		clean := sanitizeWarning(dirty)
+		if clean != "badREDOKEND" {
+			t.Errorf("sanitizeWarning = %q; want %q", clean, "badREDOKEND")
+		}
+	})
+
+	t.Run("safeDialContext blocks non-public IPs and dials validated literals", func(t *testing.T) {
+		var dialed []string
+		stubDial := func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		}
+
+		// Reject private IPv4 and non-global IPv6 literals.
+		for _, host := range []string{"127.0.0.1:443", "10.0.0.1:443", "[::1]:443", "[fc00::1]:443", "[fe80::1]:443", "[::ffff:8.8.8.8]:443"} {
+			dc := newSafeDialContext(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				t.Fatal("lookup must not be called for IP literal")
+				return nil, nil
+			}, stubDial)
+			if conn, err := dc(context.Background(), "tcp", host); err == nil {
+				_ = conn.Close()
+				t.Errorf("expected %s to be rejected", host)
+			}
+		}
+
+		// Reject DNS response containing any non-public IP (prevents DNS rebinding/mixed records).
+		dcMixed := newSafeDialContext(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("127.0.0.1")}, nil
+		}, stubDial)
+		if conn, err := dcMixed(context.Background(), "tcp", "evil.example:443"); err == nil {
+			_ = conn.Close()
+			t.Error("expected mixed public+private DNS result to be rejected")
+		}
+
+		// Reject empty DNS result.
+		dcEmpty := newSafeDialContext(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return nil, nil
+		}, stubDial)
+		if conn, err := dcEmpty(context.Background(), "tcp", "empty.example:443"); err == nil {
+			_ = conn.Close()
+			t.Error("expected empty DNS result to be rejected")
+		}
+
+		// Dial validated public IPv4 literal directly instead of hostname.
+		dialed = nil
+		dcOK := newSafeDialContext(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946")}, nil
+		}, stubDial)
+		conn, err := dcOK(context.Background(), "tcp", "example.com:443")
+		if err != nil {
+			t.Fatalf("unexpected dial error: %v", err)
+		}
+		_ = conn.Close()
+		if !slices.Equal(dialed, []string{"93.184.216.34:443"}) {
+			t.Errorf("dialed = %v; want [93.184.216.34:443]", dialed)
+		}
+
+		// Invalid addr format.
+		if _, err := dcOK(context.Background(), "tcp", "no-port"); err == nil {
+			t.Error("expected invalid dial addr error")
 		}
 	})
 

@@ -18,7 +18,7 @@ func TestDefault(t *testing.T) {
 	if c.Version != 1 || c.MinPassedDomains != 9 || c.Concurrency != 32 || c.TimeoutSec != 4 || c.KeepBackups != 20 {
 		t.Errorf("unexpected scalar defaults: %+v", c)
 	}
-	if !c.FlushDNSOnChange || !c.NotificationsEnabled || c.ExtraCDN || c.PruneDead {
+	if !c.FlushDNSOnChange || !c.NotificationsEnabled || !c.AutoUpdateCheck || c.ExtraCDN || c.PruneDead {
 		t.Errorf("unexpected bool defaults: %+v", c)
 	}
 	if !reflect.DeepEqual(c.ListURLs, sources.DefaultURLs()) {
@@ -56,7 +56,13 @@ func TestNormalizeClamps(t *testing.T) {
 	}
 
 	high := Config{Version: 7, MinPassedDomains: 12, Concurrency: 1000, TimeoutSec: 999, KeepBackups: 5000,
-		ListURLs: []string{"https://example.com/hosts"},
+		ListURLs: []string{
+			"https://example.com/hosts",
+			"http://insecure.example.com/hosts",
+			"https://user:pass@example.com/hosts",
+			"https:///no-host",
+			"://bad-url",
+		},
 		Watchdog: WatchdogConfig{IntervalSec: 120, FailThreshold: 5, RetryOnFailSec: 20, OfflineRetrySec: 40, CooldownSec: -1, FailedScanCooldownSec: -9}}
 	got = high.Normalize()
 	if got.Version != 7 || got.MinPassedDomains != 12 || got.Concurrency != 128 || got.TimeoutSec != 30 || got.KeepBackups != 100 {
@@ -65,9 +71,39 @@ func TestNormalizeClamps(t *testing.T) {
 	if got.Watchdog.IntervalSec != 120 || got.Watchdog.CooldownSec != 0 || got.Watchdog.FailedScanCooldownSec != 0 {
 		t.Errorf("high watchdog = %+v", got.Watchdog)
 	}
+	if len(got.ListURLs) != 1 || got.ListURLs[0] != "https://example.com/hosts" {
+		t.Errorf("filtered ListURLs = %v; want [https://example.com/hosts]", got.ListURLs)
+	}
 	got.ListURLs[0] = "mutated"
 	if high.ListURLs[0] != "https://example.com/hosts" {
 		t.Error("Normalize shares ListURLs backing array with the receiver")
+	}
+
+	overflow := Config{
+		Watchdog: WatchdogConfig{
+			IntervalSec:           999999,
+			RetryOnFailSec:        999999,
+			OfflineRetrySec:       999999,
+			CooldownSec:           999999,
+			FailedScanCooldownSec: 999999,
+		},
+	}
+	ow := overflow.Normalize().Watchdog
+	if ow.IntervalSec != maxIntervalSec || ow.RetryOnFailSec != maxIntervalSec || ow.OfflineRetrySec != maxIntervalSec || ow.CooldownSec != maxIntervalSec || ow.FailedScanCooldownSec != maxIntervalSec {
+		t.Errorf("interval cap failed: %+v", ow)
+	}
+
+	many := make([]string, 40)
+	for i := range many {
+		many[i] = "https://example.com/list"
+	}
+	if gotMany := (Config{ListURLs: many}).Normalize().ListURLs; len(gotMany) != maxListURLs {
+		t.Errorf("ListURLs cap = %d; want %d", len(gotMany), maxListURLs)
+	}
+
+	onlyBad := Config{ListURLs: []string{"http://example.com/a", "https://u@example.com/b"}}
+	if !reflect.DeepEqual(onlyBad.Normalize().ListURLs, sources.DefaultURLs()) {
+		t.Errorf("all-invalid ListURLs did not fall back to defaults")
 	}
 }
 
@@ -130,9 +166,36 @@ func TestFallbackDataDir(t *testing.T) {
 	t.Setenv("APPDATA", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HOME", "")
-	want := filepath.Join(os.TempDir(), appDirName)
-	if got := fallbackDataDir(); got != want {
-		t.Errorf("temp fallback = %q; want %q", got, want)
+	if got := fallbackDataDir(); got != "" {
+		t.Errorf("empty env fallback = %q; want empty string (never os.TempDir())", got)
+	}
+
+	// Read-only mode prefers existing fallback dir when exe dir has no data files.
+	local := t.TempDir()
+	t.Setenv("LOCALAPPDATA", local)
+	fb := filepath.Join(local, appDirName)
+	if err := os.MkdirAll(fb, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	emptyExe := t.TempDir()
+	if got := resolveDataDir("", false, func() (string, error) { return emptyExe, nil }); got != fb {
+		t.Errorf("read-only empty exe dir = %q; want existing fallback %q", got, fb)
+	}
+	if err := os.WriteFile(filepath.Join(emptyExe, "config.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveDataDir("", false, func() (string, error) { return emptyExe, nil }); got != emptyExe {
+		t.Errorf("read-only exe dir with config.json = %q; want %q", got, emptyExe)
+	}
+
+	// allowWrites with no env fallback stays on exe dir rather than os.TempDir().
+	t.Setenv("LOCALAPPDATA", "")
+	t.Setenv("APPDATA", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", "")
+	missingExe := filepath.Join(t.TempDir(), "missing")
+	if got := resolveDataDir("", true, func() (string, error) { return missingExe, nil }); got != missingExe {
+		t.Errorf("allowWrites without fallback = %q; want %q (never os.TempDir())", got, missingExe)
 	}
 }
 
