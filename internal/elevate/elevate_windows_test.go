@@ -4,7 +4,9 @@ package elevate
 
 import (
 	"errors"
+	"syscall"
 	"testing"
+	"unsafe"
 )
 
 func TestRelaunchWith(t *testing.T) {
@@ -72,6 +74,40 @@ func TestRelaunchWith(t *testing.T) {
 			t.Fatal("expected error when getwd fails")
 		}
 	})
+}
+
+func TestFormatArgs_WindowsRoundTrip(t *testing.T) {
+	cases := [][]string{
+		{"--apply", "--hosts", `C:\Users\O'Brien\My! Dir\hosts`},
+		{"", "simple", `with spaces`, `embedded"quote`, `trail\`, `trail space\`, `two\\`, `mixed\\"end\`},
+		{`C:\Users\Макс\Новая папка\test.txt`, "a&b|c;d^e%f"},
+	}
+
+	for _, args := range cases {
+		cmdLine := `"app.exe" ` + FormatArgs(args)
+		ptr, err := syscall.UTF16PtrFromString(cmdLine)
+		if err != nil {
+			t.Fatalf("UTF16PtrFromString(%q): %v", cmdLine, err)
+		}
+		var argc int32
+		argv, err := syscall.CommandLineToArgv(ptr, &argc)
+		if err != nil {
+			t.Fatalf("CommandLineToArgv(%q): %v", cmdLine, err)
+		}
+		got := make([]string, 0, argc-1)
+		for i := int32(1); i < argc; i++ {
+			got = append(got, syscall.UTF16ToString(argv[i][:]))
+		}
+		_, _ = syscall.LocalFree(syscall.Handle(unsafe.Pointer(argv)))
+		if len(got) != len(args) {
+			t.Fatalf("round-trip len mismatch for %q -> %q: got %q (%d), want %d", args, cmdLine, got, len(got), len(args))
+		}
+		for i := range args {
+			if got[i] != args[i] {
+				t.Errorf("round-trip arg[%d] mismatch for %q: got %q, want %q", i, cmdLine, got[i], args[i])
+			}
+		}
+	}
 }
 
 func TestEncodeShellExecuteArgs(t *testing.T) {

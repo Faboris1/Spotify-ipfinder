@@ -1,10 +1,7 @@
 package elevate
 
 import (
-	"runtime"
-	"syscall"
 	"testing"
-	"unsafe"
 )
 
 func TestFormatArgs(t *testing.T) {
@@ -41,44 +38,6 @@ func TestFormatArgs(t *testing.T) {
 				t.Errorf("FormatArgs(%q) = %q; want %q", tt.args, got, tt.want)
 			}
 		})
-	}
-}
-
-func TestFormatArgs_WindowsRoundTrip(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("CommandLineToArgvW only available on Windows")
-	}
-
-	cases := [][]string{
-		{"--apply", "--hosts", `C:\Users\O'Brien\My! Dir\hosts`},
-		{"", "simple", `with spaces`, `embedded"quote`, `trail\`, `trail space\`, `two\\`, `mixed\\"end\`},
-		{`C:\Users\Макс\Новая папка\test.txt`, "a&b|c;d^e%f"},
-	}
-
-	for _, args := range cases {
-		cmdLine := `"app.exe" ` + FormatArgs(args)
-		ptr, err := syscall.UTF16PtrFromString(cmdLine)
-		if err != nil {
-			t.Fatalf("UTF16PtrFromString(%q): %v", cmdLine, err)
-		}
-		var argc int32
-		argv, err := syscall.CommandLineToArgv(ptr, &argc)
-		if err != nil {
-			t.Fatalf("CommandLineToArgv(%q): %v", cmdLine, err)
-		}
-		got := make([]string, 0, argc-1)
-		for i := int32(1); i < argc; i++ {
-			got = append(got, syscall.UTF16ToString(argv[i][:]))
-		}
-		_, _ = syscall.LocalFree(syscall.Handle(unsafe.Pointer(argv)))
-		if len(got) != len(args) {
-			t.Fatalf("round-trip len mismatch for %q -> %q: got %q (%d), want %d", args, cmdLine, got, len(got), len(args))
-		}
-		for i := range args {
-			if got[i] != args[i] {
-				t.Errorf("round-trip arg[%d] mismatch for %q: got %q, want %q", i, cmdLine, got[i], args[i])
-			}
-		}
 	}
 }
 
