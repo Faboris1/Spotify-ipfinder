@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -122,4 +123,61 @@ func restartWith(
 		return fmt.Errorf("launch Spotify %s: %w", exePath, err)
 	}
 	return nil
+}
+
+// pathSource yields a candidate Spotify.exe path (running process, registry...).
+type pathSource func() (string, bool)
+
+// findExecutableFrom tries each source in order, accepting the first path that
+// is a regular file, and finally falls back to the standard install directories.
+func findExecutableFrom(sources []pathSource, appData, localAppData string, stat statFunc) (string, bool) {
+	for _, source := range sources {
+		path, ok := source()
+		if !ok {
+			continue
+		}
+		path = cleanExecutablePath(path)
+		if path == "" {
+			continue
+		}
+		if info, err := stat(path); err == nil && !info.IsDir() && info.Mode().IsRegular() {
+			return path, true
+		}
+	}
+	return findExecutableIn(appData, localAppData, stat)
+}
+
+// cleanExecutablePath trims whitespace and surrounding quotes and expands
+// %VAR% references as found in REG_EXPAND_SZ registry values.
+func cleanExecutablePath(raw string) string {
+	path := strings.TrimSpace(raw)
+	path = strings.Trim(path, `"`)
+	path = strings.TrimSpace(path)
+	return expandPercentVars(path, os.Getenv)
+}
+
+func expandPercentVars(s string, getenv func(string) string) string {
+	var sb strings.Builder
+	for {
+		start := strings.IndexByte(s, '%')
+		if start < 0 {
+			break
+		}
+		end := strings.IndexByte(s[start+1:], '%')
+		if end < 0 {
+			break
+		}
+		name := s[start+1 : start+1+end]
+		value := getenv(name)
+		if value == "" {
+			sb.WriteString(s[:start+1])
+			s = s[start+1:]
+			continue
+		}
+		sb.WriteString(s[:start])
+		sb.WriteString(value)
+		s = s[start+end+2:]
+	}
+	sb.WriteString(s)
+	return sb.String()
 }

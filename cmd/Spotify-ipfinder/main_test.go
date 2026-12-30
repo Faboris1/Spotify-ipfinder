@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/doctor"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
@@ -85,7 +86,21 @@ func newTestDeps(t *testing.T) (deps, *bytes.Buffer, *bytes.Buffer) {
 		removeManaged: func(string, string, []string) error { return nil },
 		restoreHosts:  func(string, string) error { return nil },
 		flushDNS:      func(context.Context) error { return nil },
-		fileExists:    func(string) bool { return false },
+		doctorDeps: doctor.Deps{
+			FindConflicts: func(string, []string) ([]hosts.Conflict, error) { return nil, nil },
+			LightCheck: func(context.Context, string, []domains.DomainCheck) (bool, time.Duration) {
+				return true, 42 * time.Millisecond
+			},
+			CheckIPv6:          func(context.Context, bool) doctor.IPv6Status { return doctor.IPv6Status{} },
+			AutostartInstalled: func(context.Context) bool { return false },
+			FindSpotify:        func() (string, bool) { return "", false },
+			IsDirWritable:      func(string) bool { return true },
+			CheckUpdate: func(context.Context, string) (doctor.ReleaseInfo, bool, error) {
+				return doctor.ReleaseInfo{TagName: "v2.0.0"}, false, nil
+			},
+		},
+		launchTrayDetached: func(string, []string) error { return nil },
+		fileExists:         func(string) bool { return false },
 		now: func() time.Time {
 			now = now.Add(25 * time.Millisecond)
 			return now
@@ -293,10 +308,25 @@ func TestHomeMenu(t *testing.T) {
 		}
 	})
 
-	t.Run("choice 3 shows status returns to menu then invalid retry and 0 exits cleanly", func(t *testing.T) {
+	t.Run("choice 3 launches tray detached without pausing", func(t *testing.T) {
+		d, stdout, _ := newTestDeps(t)
+		d.isInputTTY = func() bool { return true }
+		d.stdin = strings.NewReader("3\n")
+		var gotArgs []string
+		d.launchTrayDetached = func(_ string, args []string) error { gotArgs = args; return nil }
+		code, skipPause := runWithConfig(context.Background(), config{Concurrency: 32, Timeout: 4 * time.Second, MinPass: 9, NoColor: true, DataDir: d.baseDir}, d)
+		if code != 0 || !skipPause || !slices.Equal(gotArgs, []string{"--tray", "--data-dir", d.baseDir}) {
+			t.Fatalf("code=%d skipPause=%v gotArgs=%v", code, skipPause, gotArgs)
+		}
+		if !strings.Contains(stdout.String(), "Трей запущен рядом с часами") {
+			t.Fatalf("stdout=%q", stdout.String())
+		}
+	})
+
+	t.Run("choice 4 shows doctor returns to menu then invalid retry and 0 exits cleanly", func(t *testing.T) {
 		d, stdout, stderr := newTestDeps(t)
 		d.isInputTTY = func() bool { return true }
-		d.stdin = strings.NewReader("3\n\nbad\n0\n")
+		d.stdin = strings.NewReader("4\n\nbad\n0\n")
 
 		code, skipPause := runWithConfig(context.Background(), config{Concurrency: 32, Timeout: 4 * time.Second, MinPass: 9, NoColor: true}, d)
 		if code != 0 || !skipPause {
@@ -310,10 +340,10 @@ func TestHomeMenu(t *testing.T) {
 		}
 	})
 
-	t.Run("choice 3 cancelled on status wait returns cleanly", func(t *testing.T) {
+	t.Run("choice 4 cancelled on doctor wait returns cleanly", func(t *testing.T) {
 		d, _, _ := newTestDeps(t)
 		d.isInputTTY = func() bool { return true }
-		d.stdin = strings.NewReader("3\n")
+		d.stdin = strings.NewReader("4\n")
 
 		code, skipPause := runWithConfig(context.Background(), config{Concurrency: 32, Timeout: 4 * time.Second, MinPass: 9, NoColor: true}, d)
 		if code != 0 || !skipPause {
@@ -321,11 +351,11 @@ func TestHomeMenu(t *testing.T) {
 		}
 	})
 
-	t.Run("choice 4 restores as admin and elevates as non-admin", func(t *testing.T) {
+	t.Run("choice 5 restores as admin and elevates as non-admin", func(t *testing.T) {
 		d, stdout, _ := newTestDeps(t)
 		d.isInputTTY = func() bool { return true }
 		d.isAdmin = func() bool { return false }
-		d.stdin = strings.NewReader("4\n")
+		d.stdin = strings.NewReader("5\n")
 		var gotArgs []string
 		d.relaunchWithArgs = func(args []string) error { gotArgs = args; return nil }
 		if code := run(context.Background(), []string{"--restart-spotify"}, d); code != 0 {
@@ -337,7 +367,7 @@ func TestHomeMenu(t *testing.T) {
 
 		d2, stdout2, _ := newTestDeps(t)
 		d2.isInputTTY = func() bool { return true }
-		d2.stdin = strings.NewReader("4\n")
+		d2.stdin = strings.NewReader("5\n")
 		removed := false
 		d2.removeManaged = func(string, string, []string) error { removed = true; return nil }
 		if code := run(context.Background(), nil, d2); code != 0 || !removed || !strings.Contains(stdout2.String(), "Восстановление завершено") {
@@ -540,10 +570,10 @@ func TestRunVersionHelpAndElevation(t *testing.T) {
 		t.Fatalf("version exit code = %d, want 0", code)
 	}
 	assertNoANSI(t, "version", stdout.String())
-	if appVersion != "1.1.0" {
-		t.Fatalf("appVersion = %q, want 1.1.0", appVersion)
+	if appVersion != "2.0.0" {
+		t.Fatalf("appVersion = %q, want 2.0.0", appVersion)
 	}
-	if !strings.Contains(stdout.String(), appName) || !strings.Contains(stdout.String(), "v1.1.0") {
+	if !strings.Contains(stdout.String(), appName) || !strings.Contains(stdout.String(), "v2.0.0") {
 		t.Fatalf("unexpected version output: %q", stdout.String())
 	}
 
@@ -585,19 +615,24 @@ func TestRunCheckAutoAndInteractive(t *testing.T) {
 			t.Fatal("--check must not update hosts")
 			return nil
 		}
+		d.writeResults = func(string, time.Time, []storage.ResultEntry, int, int) error {
+			t.Fatal("--check must not write results.txt")
+			return nil
+		}
+		d.saveResultsJSON = func(string, storage.ResultsSnapshot) error {
+			t.Fatal("--check must not write results.json")
+			return nil
+		}
 		if code := run(context.Background(), []string{"--check", "--no-color"}, d); code != 0 {
 			t.Fatalf("exit code = %d, want 0", code)
 		}
 		out := stdout.String()
 		assertNoANSI(t, "check stdout", out)
 		assertNoANSI(t, "check stderr", stderr.String())
-		for _, want := range []string{"Источники", "Кандидаты", "Доступность", "Домены и обложки", "Отчёт", "results.txt", "🏆 Лучший", "не изменены"} {
+		for _, want := range []string{"Источники", "Кандидаты", "Доступность", "Домены и обложки", "🏆 Лучший", "не изменены"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("check output missing %q:\n%s", want, out)
 			}
-		}
-		if strings.Contains(out, d.baseDir) {
-			t.Errorf("expected compact results.txt without full baseDir %q:\n%s", d.baseDir, out)
 		}
 	})
 
@@ -673,7 +708,7 @@ func TestEmptyStatesAndErrors(t *testing.T) {
 			t.Fatalf("exit code = %d, want 1", code)
 		}
 		out := stdout.String()
-		for _, want := range []string{"Не найдено ни одного IP-кандидата", "--status", "--restore", "ips.txt"} {
+		for _, want := range []string{"Не найдено ни одного IP-кандидата", "--doctor", "--restore", "ips.txt"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("empty state missing %q:\n%s", want, out)
 			}
@@ -691,7 +726,7 @@ func TestEmptyStatesAndErrors(t *testing.T) {
 		if code := run(context.Background(), []string{"--check"}, d); code != 1 {
 			t.Fatalf("exit code = %d, want 1", code)
 		}
-		for _, want := range []string{"open.spotify.com", "--extra-cdn", "--status"} {
+		for _, want := range []string{"open.spotify.com", "--extra-cdn", "--doctor"} {
 			if !strings.Contains(stdout.String(), want) {
 				t.Errorf("empty state missing %q:\n%s", want, stdout.String())
 			}
@@ -703,7 +738,7 @@ func TestEmptyStatesAndErrors(t *testing.T) {
 		if code := run(context.Background(), []string{"--check", "--min-pass", "18"}, d); code != 0 {
 			t.Fatalf("check exit code = %d, want 0", code)
 		}
-		for _, want := range []string{"не найдены", "--min-pass", "--extra-cdn", "--status", "--restore"} {
+		for _, want := range []string{"не найдены", "--min-pass", "--extra-cdn", "--doctor", "--restore"} {
 			if !strings.Contains(stdout.String(), want) {
 				t.Errorf("check empty state missing %q:\n%s", want, stdout.String())
 			}

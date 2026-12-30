@@ -27,15 +27,15 @@ func TestUseInteractiveTUI(t *testing.T) {
 }
 
 func TestInteractiveHomeMenuTUI(t *testing.T) {
-	t.Run("choice 3 then invalid then 0", func(t *testing.T) {
+	t.Run("choice 4 then invalid then 0", func(t *testing.T) {
 		d, stdout, stderr := newTestDeps(t)
 		d.isInputTTY = func() bool { return true }
 		d.theme = ui.Theme{Color: true, Animate: true}
 		d.stdin = strings.NewReader("\n")
-		seq := []string{"3", "9", "0"}
+		seq := []string{"4", "9", "0"}
 		calls := 0
 		d.runMenu = func(_ context.Context, _ io.Reader, _ io.Writer, _ ui.Theme, name, ver, _ string, items []ui.MenuItem) (string, error) {
-			if name != appName || ver != "v"+appVersion || len(items) != 5 {
+			if name != appName || ver != "v"+appVersion || len(items) != 6 {
 				t.Fatalf("unexpected menu args: name=%q ver=%q items=%d", name, ver, len(items))
 			}
 			ch := seq[calls]
@@ -52,13 +52,13 @@ func TestInteractiveHomeMenuTUI(t *testing.T) {
 		}
 	})
 
-	t.Run("choice 3 cancelled on status wait", func(t *testing.T) {
+	t.Run("choice 4 cancelled on doctor wait", func(t *testing.T) {
 		d, _, _ := newTestDeps(t)
 		d.isInputTTY = func() bool { return true }
 		d.theme = ui.Theme{Color: true, Animate: true}
 		d.stdin = strings.NewReader("")
 		d.runMenu = func(context.Context, io.Reader, io.Writer, ui.Theme, string, string, string, []ui.MenuItem) (string, error) {
-			return "3", nil
+			return "4", nil
 		}
 		code, skipPause := runWithConfig(context.Background(), config{Concurrency: 32, Timeout: defaultTimeout, MinPass: defaultMinPass}, d)
 		if code != 0 || !skipPause {

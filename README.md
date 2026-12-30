@@ -18,11 +18,19 @@ Windows CLI that finds working proxy IPs for Spotify (including Liked Songs cove
 
 ---
 
-Spotify-ipfinder pulls candidate IPv4 addresses from 7 public GitHub hosts lists plus your local `ips.txt`, then tests Spotify's domains over HTTPS with geo-block checks. That includes `misc.scdn.co`, which serves the Liked Songs cover. Ping is the median of 3 TCP connections to the proxy server itself (usually around 80–150 ms, without HTML download time). Once you pick an address, it backs up your original `hosts` to `hosts.orig.backup` and writes only a `# BEGIN Spotify-ipfinder` / `# END Spotify-ipfinder` block.
+Spotify-ipfinder is a single-file native Go `.exe` for Windows (no Python, no `curl.exe`). It collects IPv4 candidates from 7 public GitHub hosts lists, your local `ips.txt`, and the active IP already in `hosts`, then checks Spotify's domains over HTTPS with geo-block response body verification, including `misc.scdn.co` for the Liked Songs cover. Ping is the median of 3 TCP connections to the proxy (typically 80–150 ms). Before changing anything, it saves an immutable `hosts.orig.backup` plus rotating timestamped copies in `backups/` (20 kept by default) and edits only a `# BEGIN Spotify-ipfinder` / `# END Spotify-ipfinder` block so existing `0.0.0.0` adblock rules stay intact.
+
+## What's inside
+
+- Arrow-key Bubble Tea terminal menu and a native Win32 system tray icon with a background 4-domain watchdog (`open.spotify.com`, `api.spotify.com`, `accounts.spotify.com`, `misc.scdn.co`). The watchdog checks for geo-blocks and dropped internet before switching IPs and never throws surprise UAC popups.
+- Live `--watch` dashboard showing a ping sparkline, next-check countdown, recent event log, and hotkeys (`r` full scan, `l` quick 4-domain test, `p` pause/resume, `s` restart Spotify, `q` quit).
+- `--doctor` diagnostics with IPv6 (`AAAA`) leak detection, `hosts` conflict scan, and a passive GitHub Releases update check.
+- Optional zero-UAC autostart via Windows Task Scheduler (`/RL HIGHEST`).
+- Persistent settings in `config.json` with automatic fallback to `%LOCALAPPDATA%\Spotify-ipfinder` when the exe folder is read-only. Read-only modes never write to disk.
 
 ## Install
 
-Download `Spotify-ipfinder.exe` from [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) and double-click it. It opens a simple menu with arrow-key navigation, asks for administrator rights only when applying or restoring `hosts`, and offers to restart Spotify afterward.
+Download `Spotify-ipfinder.exe` from [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) and double-click it. It opens the arrow-key menu, asks for administrator rights only when modifying `hosts` or Task Scheduler, and lets you start the tray icon and watchdog in the background with option `3`.
 
 Or install with Go (requires Go 1.27.5+):
 
@@ -34,7 +42,7 @@ go install github.com/Faboris1/Spotify-ipfinder/cmd/Spotify-ipfinder@latest
 <summary>Build from source</summary>
 
 ```powershell
-go build -trimpath -ldflags="-s -w -X main.appVersion=1.1.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
+go build -trimpath -ldflags="-s -w -X main.appVersion=2.0.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
 go test ./...
 ```
 
@@ -46,19 +54,34 @@ go test ./...
 .\Spotify-ipfinder.exe --check
 .\Spotify-ipfinder.exe --status
 .\Spotify-ipfinder.exe --auto --prune --restart-spotify
+.\Spotify-ipfinder.exe --watch
+.\Spotify-ipfinder.exe --doctor
+.\Spotify-ipfinder.exe --tray
+.\Spotify-ipfinder.exe --pick 203.0.113.10
+.\Spotify-ipfinder.exe --remove
+.\Spotify-ipfinder.exe --autostart install
 .\Spotify-ipfinder.exe --restore
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `--apply` | `false` | Probe IPs, pick one from the table, and update `hosts` (skips the menu) |
-| `--check` | `false` | Probe IPs only, without admin rights or edits to `hosts` and `ips.txt` |
+| `--check` | `false` | Probe IPs only, without admin rights or disk writes |
 | `--status` | `false` | Show `hosts`, cover, backup, `ips.txt`, and Spotify status (no admin rights) |
 | `--auto` | `false` | Pick the top-ranked working IP without prompting |
-| `--restart-spotify` | `false` | Restart Spotify after applying or restoring `hosts` |
+| `--restart-spotify` | `false` | Restart Spotify after updating or restoring `hosts` |
 | `--extra-cdn` | `false` | Include 4 extra image CDN domains (`seeded-session-images`, `lineup-images`, `thisis-images`, `charts-images.scdn.co`) |
 | `--prune` | `false` | Remove dead IPs from `ips.txt` when at least one working IP is found |
 | `--restore` | `false` | Restore `hosts.orig.backup`, or remove the managed block if no backup exists |
+| `--tray` | `false` | Run the system tray icon with the background watchdog |
+| `--watch` | `false` | Open the live terminal watchdog dashboard |
+| `--doctor` | `false` | Run read-only system, `hosts`, IPv6, and update diagnostics |
+| `--pick` | `""` | Test and apply a specific public IPv4 address |
+| `--remove` | `false` | Remove managed Spotify entries from `hosts` |
+| `--dry-run` | `false` | Do not write anything to disk or edit `hosts` |
+| `--data-dir` | `""` | Custom directory for `config.json`, `ips.txt`, `backups/`, and logs |
+| `--hosts-path` | `""` | Custom path to the `hosts` file |
+| `--autostart` | `""` | Manage Task Scheduler autostart: `install` or `uninstall` |
 | `--concurrency` | `32` | Parallel probes (`>= 1`) |
 | `--timeout` | `4s` | Per-request timeout (`> 0`) |
 | `--min-pass` | `9` | Minimum passed domains to count an IP as working (`>= 1`) |
@@ -67,7 +90,9 @@ go test ./...
 
 ## Restore hosts
 
-Run `.\Spotify-ipfinder.exe --restore` or pick option `4` in the menu. It restores `hosts.orig.backup` if present, or removes only the managed block while leaving other entries and `0.0.0.0` adblock lines untouched.
+Run `.\Spotify-ipfinder.exe --remove` to drop only the managed `# BEGIN Spotify-ipfinder` / `# END Spotify-ipfinder` block while keeping other entries and `0.0.0.0` adblock rules.
+
+To roll back completely, run `.\Spotify-ipfinder.exe --restore` or pick option `5` in the menu. It restores `hosts.orig.backup` if present, or removes only the managed block if no backup exists.
 
 ## Privacy
 

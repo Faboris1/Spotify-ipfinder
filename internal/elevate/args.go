@@ -1,6 +1,12 @@
 package elevate
 
-import "strings"
+import (
+	"errors"
+	"strings"
+)
+
+// ErrUACCancelled is returned when the user declines the Windows UAC prompt.
+var ErrUACCancelled = errors.New("uac cancelled")
 
 // FormatArgs quotes and escapes args according to Windows CommandLineToArgvW
 // rules so arguments containing spaces, tabs, quotes, or trailing backslashes

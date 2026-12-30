@@ -70,6 +70,12 @@ func filterUniquePublicIPv4(items []string) []string {
 }
 
 func openRegularIPsFile(path string) (*os.File, error) {
+	return openRegularFile(path, "ips file", maxIPsBytes)
+}
+
+// openRegularFile opens path for reading after verifying it is a regular,
+// non-symlink file no larger than limit bytes. label names the file kind in errors.
+func openRegularFile(path, label string, limit int64) (*os.File, error) {
 	linfo, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
@@ -91,9 +97,9 @@ func openRegularIPsFile(path string) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("file %s changed or is not regular during open", path)
 	}
-	if finfo.Size() > maxIPsBytes {
+	if finfo.Size() > limit {
 		_ = f.Close()
-		return nil, fmt.Errorf("ips file %s exceeds maximum allowed size (%d bytes)", path, maxIPsBytes)
+		return nil, fmt.Errorf("%s %s exceeds maximum allowed size (%d bytes)", label, path, limit)
 	}
 	return f, nil
 }

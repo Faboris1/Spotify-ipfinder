@@ -4,6 +4,7 @@ package domains
 import (
 	"net/http"
 	"slices"
+	"strings"
 )
 
 // DomainCheck describes a single HTTP(S) health probe against a Spotify or CDN host.
@@ -81,4 +82,67 @@ func AllManagedHosts(includeExtraCDN bool) []string {
 		hosts = append(hosts, c.Host)
 	}
 	return hosts
+}
+
+var lightDomainList = []DomainCheck{
+	{Host: "open.spotify.com", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200}, CheckGeoBlock: true},
+	{Host: "api.spotify.com", Path: "/v1/me", Method: http.MethodGet, ExpectedCodes: []int{401}},
+	{Host: "accounts.spotify.com", Path: "/login", Method: http.MethodGet, ExpectedCodes: []int{200, 307}, CheckGeoBlock: true},
+	{Host: "misc.scdn.co", Path: "/liked-songs/liked-songs-300.png", Method: http.MethodHead, ExpectedCodes: []int{200}},
+}
+
+var internetProbeURLList = []string{
+	"https://ya.ru/",
+	"https://www.microsoft.com/",
+	"https://www.cloudflare.com/",
+}
+
+var spotifyHostSuffixes = []string{"spotify.com", "scdn.co", "spotifycdn.com", "spotifycdn.net"}
+
+// LightCheckDomains returns a copy of the four lightweight checks used by the watchdog.
+func LightCheckDomains() []DomainCheck {
+	return cloneChecks(lightDomainList)
+}
+
+// InternetProbeURLs returns a copy of the neutral URLs used to detect general internet connectivity.
+func InternetProbeURLs() []string {
+	return slices.Clone(internetProbeURLList)
+}
+
+// IsSpotifyHostname reports whether host is a Spotify-owned hostname: one of the
+// spotify.com, scdn.co, spotifycdn.com or spotifycdn.net zones or a subdomain of them.
+// Matching is case-insensitive; surrounding spaces and a single trailing dot are
+// ignored. Hosts that are empty, contain whitespace, separators or other characters
+// outside RFC hostname syntax, or merely end with a zone name (evilspotify.com) are rejected.
+func IsSpotifyHostname(host string) bool {
+	h := strings.TrimSpace(host)
+	h = strings.TrimSuffix(h, ".")
+	h = strings.ToLower(h)
+	if !validHostnameSyntax(h) {
+		return false
+	}
+	for _, zone := range spotifyHostSuffixes {
+		if h == zone || strings.HasSuffix(h, "."+zone) {
+			return true
+		}
+	}
+	return false
+}
+
+func validHostnameSyntax(h string) bool {
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(h, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+				return false
+			}
+		}
+	}
+	return true
 }

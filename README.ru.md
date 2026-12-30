@@ -18,11 +18,19 @@
 
 ---
 
-Spotify-ipfinder берёт кандидатов IPv4 из 7 публичных списков hosts на GitHub и локального `ips.txt`, а затем проверяет домены Spotify по HTTPS с отсевом геоблокировок. В проверку входит и `misc.scdn.co`, чтобы работала обложка «Любимых треков». Пинг считается как медиана 3 TCP-подключений к самому прокси (обычно около 80–150 мс, без времени загрузки HTML по HTTPS). Перед первой записью исходный `hosts` сохраняется в `hosts.orig.backup`, а правки попадают только внутрь блока `# BEGIN Spotify-ipfinder` / `# END Spotify-ipfinder`.
+Spotify-ipfinder — нативный однофайловый `.exe` на Go для Windows (без Python и без `curl.exe`). Он собирает кандидатов IPv4 из 7 публичных списков hosts на GitHub, локального `ips.txt` и текущего адреса из `hosts`, а затем проверяет домены Spotify по HTTPS с проверкой тела ответа на геоблокировку, включая `misc.scdn.co` для обложки «Любимых треков». Пинг считается как медиана 3 TCP-подключений к прокси (обычно 80–150 мс). Перед первой правкой исходный `hosts` сохраняется в неизменяемый `hosts.orig.backup`, дополнительно ведётся ротация копий с меткой времени в `backups/` (по умолчанию 20 штук), а изменения вносятся только внутри блока `# BEGIN Spotify-ipfinder` / `# END Spotify-ipfinder`, сохраняя правила блокировки рекламы с `0.0.0.0`.
+
+## Возможности
+
+- Интерактивное меню Bubble Tea со стрелками и нативный значок в трее Win32 с фоновым сторожем на 4 домена (`open.spotify.com`, `api.spotify.com`, `accounts.spotify.com`, `misc.scdn.co`). Сторож учитывает геоблокировку и потерю интернета и не показывает неожиданные запросы UAC.
+- Живая панель `--watch` со спарклайном пинга, обратным отсчётом до проверки, журналом событий и горячими клавишами (`r` полное сканирование, `l` быстрый тест 4 доменов, `p` пауза/продолжить, `s` перезапуск Spotify, `q` выход).
+- Диагностика `--doctor` с поиском утечек IPv6 (`AAAA`), проверкой конфликтов в `hosts` и пассивной проверкой обновлений на GitHub Releases.
+- Необязательный автозапуск без UAC через Планировщик заданий Windows (`/RL HIGHEST`).
+- Настройки в `config.json` с автоматическим переходом на `%LOCALAPPDATA%\Spotify-ipfinder`, если папка с `.exe` недоступна для записи. Режимы только для чтения ничего не пишут на диск.
 
 ## Установка
 
-Скачайте `Spotify-ipfinder.exe` со страницы [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) и запустите двойным кликом. Откроется простое меню с управлением стрелками. Права администратора запрашиваются только при записи или откате `hosts`, после чего программа предлагает перезапустить Spotify.
+Скачайте `Spotify-ipfinder.exe` со страницы [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) и запустите двойным кликом. Откроется меню со стрелками. Права администратора запрашиваются только при изменении `hosts` или Планировщика заданий, а пункт `3` запускает трей и фоновый сторож.
 
 Или установите через Go (нужен Go 1.27.5+):
 
@@ -34,7 +42,7 @@ go install github.com/Faboris1/Spotify-ipfinder/cmd/Spotify-ipfinder@latest
 <summary>Сборка из исходников</summary>
 
 ```powershell
-go build -trimpath -ldflags="-s -w -X main.appVersion=1.1.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
+go build -trimpath -ldflags="-s -w -X main.appVersion=2.0.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
 go test ./...
 ```
 
@@ -46,19 +54,34 @@ go test ./...
 .\Spotify-ipfinder.exe --check
 .\Spotify-ipfinder.exe --status
 .\Spotify-ipfinder.exe --auto --prune --restart-spotify
+.\Spotify-ipfinder.exe --watch
+.\Spotify-ipfinder.exe --doctor
+.\Spotify-ipfinder.exe --tray
+.\Spotify-ipfinder.exe --pick 203.0.113.10
+.\Spotify-ipfinder.exe --remove
+.\Spotify-ipfinder.exe --autostart install
 .\Spotify-ipfinder.exe --restore
 ```
 
 | Флаг | По умолчанию | Описание |
 |---|---|---|
 | `--apply` | `false` | Проверить IP, выбрать адрес из таблицы и обновить `hosts` (без меню) |
-| `--check` | `false` | Только проверить IP, без прав администратора и правок `hosts` и `ips.txt` |
+| `--check` | `false` | Только проверить IP, без прав администратора и записи на диск |
 | `--status` | `false` | Показать статус `hosts`, обложек, бэкапа, `ips.txt` и Spotify (без прав администратора) |
 | `--auto` | `false` | Выбрать лучший рабочий IP без ручного выбора |
 | `--restart-spotify` | `false` | Перезапустить Spotify после обновления или отката `hosts` |
 | `--extra-cdn` | `false` | Добавить 4 CDN-домена обложек (`seeded-session-images`, `lineup-images`, `thisis-images`, `charts-images.scdn.co`) |
 | `--prune` | `false` | Удалить нерабочие IP из `ips.txt`, если найден хотя бы один рабочий |
 | `--restore` | `false` | Восстановить `hosts.orig.backup` или удалить только свой блок, если копии нет |
+| `--tray` | `false` | Запустить значок в системном трее с фоновым сторожем |
+| `--watch` | `false` | Открыть живую панель мониторинга сторожа в терминале |
+| `--doctor` | `false` | Выполнить диагностику системы, `hosts`, IPv6 и обновлений (только чтение) |
+| `--pick` | `""` | Проверить и применить конкретный публичный IPv4-адрес |
+| `--remove` | `false` | Удалить управляемые записи Spotify из `hosts` |
+| `--dry-run` | `false` | Ничего не записывать на диск и не изменять `hosts` |
+| `--data-dir` | `""` | Свой каталог для `config.json`, `ips.txt`, `backups/` и логов |
+| `--hosts-path` | `""` | Явный путь к файлу `hosts` |
+| `--autostart` | `""` | Управление автозапуском в Планировщике заданий: `install` или `uninstall` |
 | `--concurrency` | `32` | Число параллельных проверок (`>= 1`) |
 | `--timeout` | `4s` | Таймаут одного запроса (`> 0`) |
 | `--min-pass` | `9` | Минимум прошедших доменов для статуса рабочего IP (`>= 1`) |
@@ -67,7 +90,9 @@ go test ./...
 
 ## Восстановление hosts
 
-Запустите `.\Spotify-ipfinder.exe --restore` или выберите пункт `4` в меню. Утилита вернёт `hosts.orig.backup`, если файл есть, либо удалит только свой блок, не трогая остальные записи и строки блокировки рекламы с `0.0.0.0`.
+Запустите `.\Spotify-ipfinder.exe --remove`, чтобы убрать только управляемый блок `# BEGIN Spotify-ipfinder` / `# END Spotify-ipfinder`, не трогая остальные записи и правила блокировки рекламы с `0.0.0.0`.
+
+Для полного отката выполните `.\Spotify-ipfinder.exe --restore` или выберите пункт `5` в меню. Утилита вернёт `hosts.orig.backup`, если файл есть, либо удалит только свой блок.
 
 ## Приватность
 

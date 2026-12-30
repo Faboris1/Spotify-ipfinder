@@ -201,3 +201,94 @@ func TestAllManagedHostsValidRFC(t *testing.T) {
 		}
 	}
 }
+
+func TestLightCheckDomains(t *testing.T) {
+	got := LightCheckDomains()
+	want := []struct {
+		host, path, method string
+		codes              []int
+		geo                bool
+	}{
+		{"open.spotify.com", "/", http.MethodGet, []int{200}, true},
+		{"api.spotify.com", "/v1/me", http.MethodGet, []int{401}, false},
+		{"accounts.spotify.com", "/login", http.MethodGet, []int{200, 307}, true},
+		{"misc.scdn.co", "/liked-songs/liked-songs-300.png", http.MethodHead, []int{200}, false},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("len = %d; want %d", len(got), len(want))
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.Host != w.host || g.Path != w.path || g.Method != w.method || g.CheckGeoBlock != w.geo || g.Optional || !slices.Equal(g.ExpectedCodes, w.codes) {
+			t.Errorf("[%d] = %+v; want %+v", i, g, w)
+		}
+	}
+
+	got[0].Host = "mutated.example"
+	got[2].ExpectedCodes[0] = 999
+	again := LightCheckDomains()
+	if again[0].Host != "open.spotify.com" || again[2].ExpectedCodes[0] != 200 {
+		t.Error("mutating LightCheckDomains result affected subsequent call")
+	}
+}
+
+func TestInternetProbeURLs(t *testing.T) {
+	want := []string{"https://ya.ru/", "https://www.microsoft.com/", "https://www.cloudflare.com/"}
+	got := InternetProbeURLs()
+	if !slices.Equal(got, want) {
+		t.Fatalf("InternetProbeURLs() = %v; want %v", got, want)
+	}
+	got[0] = "mutated"
+	if InternetProbeURLs()[0] != want[0] {
+		t.Error("mutating InternetProbeURLs result affected subsequent call")
+	}
+}
+
+func TestIsSpotifyHostname(t *testing.T) {
+	tests := []struct {
+		host string
+		want bool
+	}{
+		{"spotify.com", true},
+		{"open.spotify.com", true},
+		{"OPEN.Spotify.COM", true},
+		{"  api.spotify.com  ", true},
+		{"api.spotify.com.", true},
+		{"scdn.co", true},
+		{"i.scdn.co", true},
+		{"spotifycdn.com", true},
+		{"audio.spotifycdn.net", true},
+		{"gew1-spclient.spotify.com", true},
+		{"a.b.c.scdn.co", true},
+		{"", false},
+		{" ", false},
+		{".", false},
+		{"..", false},
+		{"api.spotify.com..", false},
+		{".spotify.com", false},
+		{"evilspotify.com", false},
+		{"notscdn.co", false},
+		{"spotify.com.evil.com", false},
+		{"spotify.org", false},
+		{"open.spotify.com/", false},
+		{"open.spotify.com/path", false},
+		{"open.spotify.com\\x", false},
+		{"open.spotify.com#frag", false},
+		{"open.spotify.com:443", false},
+		{"user@open.spotify.com", false},
+		{"open spotify.com", false},
+		{"open.spotify.com\n", true},
+		{"op\ten.spotify.com", false},
+		{"-bad.spotify.com", false},
+		{"bad-.spotify.com", false},
+		{"exa$mple.spotify.com", false},
+		{"пример.spotify.com", false},
+		{strings.Repeat("a", 64) + ".spotify.com", false},
+		{strings.Repeat("a.", 130) + "spotify.com", false},
+	}
+	for _, tt := range tests {
+		if got := IsSpotifyHostname(tt.host); got != tt.want {
+			t.Errorf("IsSpotifyHostname(%q) = %v; want %v", tt.host, got, tt.want)
+		}
+	}
+}

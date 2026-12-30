@@ -59,49 +59,10 @@ func ipconfigPath(systemRoot string) string {
 
 // Update validates ip and passedDomains, backs up hostsPath, removes previous
 // managed blocks and non-adblock managed entries, verifies preserved lines,
-// and atomically appends a fresh managed block.
+// and atomically appends a fresh managed block. It always rewrites hosts.
 func Update(hostsPath, backupDir, ip string, passedDomains []string, managedHosts []string) error {
-	cleanIP, err := validateIPv4(ip)
-	if err != nil {
-		return err
-	}
-	cleanDomains, err := validateDomains(passedDomains)
-	if err != nil {
-		return err
-	}
-	raw, perm, err := readHostsFile(hostsPath)
-	if err != nil {
-		return err
-	}
-	if err := ensureBackups(backupDir, raw); err != nil {
-		return err
-	}
-
-	body, hasBOM := stripBOM(string(raw))
-	eol := detectEOL(body)
-	kept, expected := stripManagedContent(body, managedHosts)
-	kept = trimTrailingBlankLines(kept)
-
-	outLines := make([]string, 0, len(kept)+len(cleanDomains)+4)
-	outLines = append(outLines, kept...)
-	if len(outLines) > 0 {
-		outLines = append(outLines, "")
-	}
-	outLines = append(outLines, BeginMarker)
-	for _, domain := range cleanDomains {
-		outLines = append(outLines, cleanIP+" "+domain)
-	}
-	outLines = append(outLines, EndMarker)
-
-	if err := verifyPreserved(expected, outLines); err != nil {
-		return err
-	}
-
-	out := strings.Join(outLines, eol) + eol
-	if hasBOM {
-		out = utf8BOM + out
-	}
-	return atomicWriteFile(hostsPath, []byte(out), perm)
+	_, err := UpdateWithOptions(hostsPath, backupDir, ip, passedDomains, managedHosts, defaultKeepBackups, true)
+	return err
 }
 
 // RemoveManaged backs up hostsPath, strips managed marker blocks and exact
@@ -196,7 +157,9 @@ func validateBackupContent(data []byte) error {
 type cmdRunner func(ctx context.Context, path string, args ...string) ([]byte, error)
 
 func defaultRunIPConfig(ctx context.Context, path string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, path, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, path, args...)
+	hideConsoleCmd(cmd)
+	return cmd.CombinedOutput()
 }
 
 // FlushDNS flushes the OS DNS resolver cache on Windows.

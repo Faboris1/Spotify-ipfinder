@@ -1,0 +1,282 @@
+// Package config defines the persisted application settings and the data directory layout.
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"time"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/sources"
+)
+
+const (
+	maxConfigBytes = 1 << 20
+	appDirName     = "Spotify-ipfinder"
+	currentVersion = 1
+)
+
+// WatchdogConfig controls the background connectivity watchdog.
+type WatchdogConfig struct {
+	Enabled               bool `json:"enabled"`
+	IntervalSec           int  `json:"interval_sec"`
+	FailThreshold         int  `json:"fail_threshold"`
+	RetryOnFailSec        int  `json:"retry_on_fail_sec"`
+	OfflineRetrySec       int  `json:"offline_retry_sec"`
+	CooldownSec           int  `json:"cooldown_sec"`
+	FailedScanCooldownSec int  `json:"failed_scan_cooldown_sec"`
+	AutoApplyHosts        bool `json:"auto_apply_hosts"`
+	AutoPromptUAC         bool `json:"auto_prompt_uac"`
+	AutoRestartSpotify    bool `json:"auto_restart_spotify"`
+}
+
+// Config holds all user-tunable settings.
+type Config struct {
+	Version              int            `json:"version"`
+	MinPassedDomains     int            `json:"min_passed_domains"`
+	Concurrency          int            `json:"concurrency"`
+	TimeoutSec           int            `json:"timeout_sec"`
+	ExtraCDN             bool           `json:"extra_cdn"`
+	PruneDead            bool           `json:"prune_dead"`
+	KeepBackups          int            `json:"keep_backups"`
+	FlushDNSOnChange     bool           `json:"flush_dns_on_change"`
+	NotificationsEnabled bool           `json:"notifications_enabled"`
+	ListURLs             []string       `json:"list_urls"`
+	Watchdog             WatchdogConfig `json:"watchdog"`
+}
+
+// Default returns the built-in configuration.
+func Default() Config {
+	return Config{
+		Version:              currentVersion,
+		MinPassedDomains:     9,
+		Concurrency:          32,
+		TimeoutSec:           4,
+		KeepBackups:          20,
+		FlushDNSOnChange:     true,
+		NotificationsEnabled: true,
+		ListURLs:             sources.DefaultURLs(),
+		Watchdog: WatchdogConfig{
+			Enabled:               true,
+			IntervalSec:           60,
+			FailThreshold:         3,
+			RetryOnFailSec:        15,
+			OfflineRetrySec:       30,
+			CooldownSec:           900,
+			FailedScanCooldownSec: 600,
+			AutoApplyHosts:        true,
+		},
+	}
+}
+
+// Normalize returns a copy of c with out-of-range values clamped to safe bounds.
+// An empty ListURLs falls back to the default source list.
+func (c Config) Normalize() Config {
+	c.Version = max(c.Version, currentVersion)
+	c.MinPassedDomains = max(c.MinPassedDomains, 1)
+	c.Concurrency = clamp(c.Concurrency, 1, 128)
+	c.TimeoutSec = clamp(c.TimeoutSec, 1, 30)
+	c.KeepBackups = clamp(c.KeepBackups, 1, 100)
+	if len(c.ListURLs) == 0 {
+		c.ListURLs = sources.DefaultURLs()
+	} else {
+		c.ListURLs = slices.Clone(c.ListURLs)
+	}
+	w := &c.Watchdog
+	w.IntervalSec = max(w.IntervalSec, 5)
+	w.FailThreshold = max(w.FailThreshold, 1)
+	w.RetryOnFailSec = max(w.RetryOnFailSec, 5)
+	w.OfflineRetrySec = max(w.OfflineRetrySec, 10)
+	w.CooldownSec = max(w.CooldownSec, 0)
+	w.FailedScanCooldownSec = max(w.FailedScanCooldownSec, 0)
+	return c
+}
+
+func clamp(v, lo, hi int) int {
+	return min(max(v, lo), hi)
+}
+
+// ResolveDataDir picks the directory for config, state and results. An explicit
+// path always wins. Otherwise the executable's directory is used; when allowWrites is
+// true and that directory is not writable, it falls back to %LOCALAPPDATA%\Spotify-ipfinder
+// (or the user config dir) and finally to the system temp dir.
+func ResolveDataDir(explicit string, allowWrites bool) string {
+	return resolveDataDir(explicit, allowWrites, executableDir)
+}
+
+func resolveDataDir(explicit string, allowWrites bool, exeDir func() (string, error)) string {
+	if explicit != "" {
+		return filepath.Clean(explicit)
+	}
+	dir, err := exeDir()
+	if err == nil && (!allowWrites || isDirWritable(dir)) {
+		return dir
+	}
+	return fallbackDataDir()
+}
+
+func executableDir() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return filepath.Dir(exe), nil
+}
+
+func fallbackDataDir() string {
+	if base := os.Getenv("LOCALAPPDATA"); base != "" {
+		return filepath.Join(base, appDirName)
+	}
+	if base, err := os.UserConfigDir(); err == nil && base != "" {
+		return filepath.Join(base, appDirName)
+	}
+	return filepath.Join(os.TempDir(), appDirName)
+}
+
+// isDirWritable verifies writability by creating and removing a real temp file.
+func isDirWritable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".write-test-*.tmp")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	closeErr := f.Close()
+	removeErr := os.Remove(name)
+	return closeErr == nil && removeErr == nil
+}
+
+// Load reads the config at path, layering it over Default() and normalizing the result.
+// A missing file yields Default(); it is written to disk only when createIfMissing is true.
+// Symlinks, non-regular files and files over 1 MB are refused.
+func Load(path string, createIfMissing bool) (Config, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		cfg := Default().Normalize()
+		if createIfMissing {
+			if err := Save(path, cfg); err != nil {
+				return cfg, err
+			}
+		}
+		return cfg, nil
+	}
+	if err != nil {
+		return Default().Normalize(), fmt.Errorf("stat config %s: %w", path, err)
+	}
+	if err := checkRegular(path, info); err != nil {
+		return Default().Normalize(), err
+	}
+	return readConfig(path)
+}
+
+func checkRegular(path string, info os.FileInfo) error {
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular or symlink config %s", path)
+	}
+	if info.Size() > maxConfigBytes {
+		return fmt.Errorf("config %s exceeds maximum allowed size (%d bytes)", path, maxConfigBytes)
+	}
+	return nil
+}
+
+func readConfig(path string) (Config, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Default().Normalize(), fmt.Errorf("open config %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err != nil {
+		return Default().Normalize(), fmt.Errorf("read config %s: %w", path, err)
+	}
+	if len(data) > maxConfigBytes {
+		return Default().Normalize(), fmt.Errorf("config %s exceeds maximum allowed size (%d bytes)", path, maxConfigBytes)
+	}
+
+	cfg := Default()
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Default().Normalize(), fmt.Errorf("parse config %s: %w", path, err)
+	}
+	return cfg.Normalize(), nil
+}
+
+// Save atomically writes the normalized cfg to path as indented JSON. Existing symlinks
+// and non-regular files at path are refused.
+func Save(path string, cfg Config) error {
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing to replace non-regular or symlink config %s", path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat config %s: %w", path, err)
+	}
+
+	data, err := json.MarshalIndent(cfg.Normalize(), "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode config: %w", err)
+	}
+	data = append(data, '\n')
+	return atomicWrite(path, data)
+}
+
+// renameFile is swapped in tests to simulate rename failures.
+var renameFile = os.Rename
+
+func atomicWrite(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create directory %s: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file in %s: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	fail := func(op string, err error) error {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("%s temp file %s: %w", op, tmpPath, err)
+	}
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fail("write", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fail("sync", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fail("close", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(tmpPath, 0o644); err != nil {
+			return fail("chmod", err)
+		}
+	}
+	if err := renameWithRetry(tmpPath, path); err != nil {
+		return fail("rename", err)
+	}
+	return nil
+}
+
+func renameWithRetry(src, dst string) error {
+	const attempts = 4
+	var err error
+	for i := range attempts {
+		if err = renameFile(src, dst); err == nil {
+			return nil
+		}
+		if i < attempts-1 {
+			time.Sleep(time.Duration(25*(i+1)) * time.Millisecond)
+		}
+	}
+	return err
+}

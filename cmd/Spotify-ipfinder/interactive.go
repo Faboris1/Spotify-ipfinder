@@ -153,10 +153,26 @@ func homeMenuItems() []ui.MenuItem {
 	return []ui.MenuItem{
 		{Key: "1", Title: "Найти и применить лучший IP", Hint: "Enter по умолчанию", Primary: true},
 		{Key: "2", Title: "Только проверить IP", Hint: "без изменения hosts"},
-		{Key: "3", Title: "Статус и диагностика", Hint: "hosts, бэкап и Spotify"},
-		{Key: "4", Title: "Восстановить оригинальный hosts", Hint: "откат изменений"},
+		{Key: "3", Title: "Запустить в трее с автосторожем", Hint: "фоновый контроль"},
+		{Key: "4", Title: "Диагностика и статус", Hint: "hosts, IPv6, обновления"},
+		{Key: "5", Title: "Восстановить оригинальный hosts", Hint: "откат изменений"},
 		{Key: "0", Title: "Выход"},
 	}
+}
+
+func launchTrayFromMenu(cfg config, d deps) (int, bool) {
+	exe, err := resolveExecutablePath()
+	if err != nil {
+		ui.RenderStepErr(d.stderr, d.theme, err.Error())
+		return 1, false
+	}
+	args := append([]string{"--tray"}, forwardDataDirArgs(cfg)...)
+	if err := d.launchTrayDetached(exe, args); err != nil {
+		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Не удалось запустить трей: %v", err))
+		return 1, false
+	}
+	fmt.Fprintln(d.stdout, "\n  ✅ Трей запущен рядом с часами")
+	return 0, true
 }
 
 func dispatchMenuChoice(ctx context.Context, cfg config, choice string, br *bufio.Reader, d deps) (handled bool, code int, skipPause bool) {
@@ -176,7 +192,10 @@ func dispatchMenuChoice(ctx context.Context, cfg config, choice string, br *bufi
 		next := cfg
 		next.Check = true
 		return true, runApplyAction(ctx, next, nextDeps.now(), nextDeps), false
-	case "4":
+	case "3":
+		c, skip := launchTrayFromMenu(cfg, nextDeps)
+		return true, c, skip
+	case "5":
 		next := cfg
 		next.Restore = true
 		if stop, c := elevateWith("восстановления hosts", func() error {
@@ -193,9 +212,9 @@ func dispatchMenuChoice(ctx context.Context, cfg config, choice string, br *bufi
 	}
 }
 
-func showStatusAndWait(ctx context.Context, br *bufio.Reader, d deps) bool {
+func showDoctorAndWait(ctx context.Context, cfg config, br *bufio.Reader, d deps) bool {
 	fmt.Fprintln(d.stdout)
-	ui.RenderStatus(d.stdout, d.theme, buildStatusInfo(d))
+	_ = runDoctor(ctx, cfg, d)
 	fmt.Fprintln(d.stdout)
 	ui.RenderPrompt(d.stdout, d.theme, "Нажмите Enter, чтобы вернуться в меню:")
 	_, err := readLineCtx(ctx, br)
@@ -222,8 +241,8 @@ func runHomeMenuTUI(ctx context.Context, cfg config, d deps) (int, bool) {
 			ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка чтения ввода: %v", err))
 			return 1, false
 		}
-		if choice == "3" {
-			if !showStatusAndWait(ctx, br, d) {
+		if choice == "4" {
+			if !showDoctorAndWait(ctx, cfg, br, d) {
 				return 0, true
 			}
 			continue
@@ -231,7 +250,7 @@ func runHomeMenuTUI(ctx context.Context, cfg config, d deps) (int, bool) {
 		if handled, code, skipPause := dispatchMenuChoice(ctx, cfg, choice, br, d); handled {
 			return code, skipPause
 		}
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Неверный выбор %q: введите 1–4 или 0.", choice))
+		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Неверный выбор %q: введите 1–5 или 0.", choice))
 	}
 }
 
@@ -243,7 +262,7 @@ func runHomeMenuPlain(ctx context.Context, cfg config, d deps) (int, bool) {
 		ui.RenderHeader(d.stdout, d.theme, appName, "v"+appVersion, formatHeaderStatus(info))
 		ui.RenderMenu(d.stdout, d.theme, items)
 		fmt.Fprintln(d.stdout)
-		ui.RenderPrompt(d.stdout, d.theme, "Выберите действие [1–4, 0] (Enter = 1):")
+		ui.RenderPrompt(d.stdout, d.theme, "Выберите действие [1–5, 0] (Enter = 1):")
 		line, err := readLineCtx(ctx, br)
 		if err != nil && !errors.Is(err, io.EOF) {
 			ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка чтения ввода: %v", err))
@@ -253,8 +272,8 @@ func runHomeMenuPlain(ctx context.Context, cfg config, d deps) (int, bool) {
 		if choice == "" && errors.Is(err, io.EOF) {
 			return 0, true
 		}
-		if choice == "3" {
-			if !showStatusAndWait(ctx, br, d) {
+		if choice == "4" {
+			if !showDoctorAndWait(ctx, cfg, br, d) {
 				return 0, true
 			}
 			continue
@@ -262,7 +281,7 @@ func runHomeMenuPlain(ctx context.Context, cfg config, d deps) (int, bool) {
 		if handled, code, skipPause := dispatchMenuChoice(ctx, cfg, choice, br, d); handled {
 			return code, skipPause
 		}
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Неверный выбор %q: введите 1–4 или 0.", choice))
+		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Неверный выбор %q: введите 1–5 или 0.", choice))
 		if errors.Is(err, io.EOF) {
 			return 1, false
 		}
@@ -270,7 +289,7 @@ func runHomeMenuPlain(ctx context.Context, cfg config, d deps) (int, bool) {
 }
 
 func maybePauseOnExit(d deps, cfg config) {
-	if d.isStandalone == nil || !d.isStandalone() || cfg.Version || cfg.Auto {
+	if d.isStandalone == nil || !d.isStandalone() || cfg.Version || cfg.Auto || cfg.Tray || cfg.Watch {
 		return
 	}
 	fmt.Fprint(d.stdout, "\n  Нажмите Enter для выхода...")

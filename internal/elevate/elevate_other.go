@@ -5,6 +5,7 @@ package elevate
 import (
 	"errors"
 	"os"
+	"time"
 )
 
 // IsAdmin reports whether the current process is running as root.
@@ -20,4 +21,9 @@ func RelaunchElevated() error {
 // RelaunchElevatedWithArgs is only supported on Windows.
 func RelaunchElevatedWithArgs(_ []string) error {
 	return errors.New("UAC elevation is only supported on Windows")
+}
+
+// RunElevatedWait is only supported on Windows.
+func RunElevatedWait(_ []string, _ time.Duration) (int, error) {
+	return -1, errors.New("UAC elevation is only supported on Windows")
 }

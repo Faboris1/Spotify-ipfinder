@@ -158,10 +158,8 @@ func formatShellExecuteError(code uintptr, callErr error) error {
 }
 
 func relaunchWith(execFn shellExecFunc, exeFn func() (string, error), getwdFn func() (string, error), args []string) error {
-	for i, arg := range args {
-		if strings.IndexByte(arg, 0) >= 0 {
-			return fmt.Errorf("argument %d contains NUL byte", i)
-		}
+	if err := checkNoNUL(args); err != nil {
+		return err
 	}
 	exe, err := exeFn()
 	if err != nil {
@@ -177,6 +175,15 @@ func relaunchWith(execFn shellExecFunc, exeFn func() (string, error), getwdFn fu
 	// ShellExecuteW returns a value > 32 on success.
 	if ret <= 32 {
 		return formatShellExecuteError(ret, callErr)
+	}
+	return nil
+}
+
+func checkNoNUL(args []string) error {
+	for i, arg := range args {
+		if strings.IndexByte(arg, 0) >= 0 {
+			return fmt.Errorf("argument %d contains NUL byte", i)
+		}
 	}
 	return nil
 }

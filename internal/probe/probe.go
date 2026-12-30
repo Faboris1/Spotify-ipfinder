@@ -431,7 +431,7 @@ func (p *Prober) newClient(ip, host string) (*http.Client, *http.Transport) {
 		Timeout:   p.opts.Timeout,
 		KeepAlive: -1,
 	}
-	targetAddr := net.JoinHostPort(ip, p.opts.Port)
+	targetAddr := dialTarget(ip, host, p.opts.Port)
 	transport := &http.Transport{
 		Proxy: nil, // Explicitly bypass HTTP_PROXY/HTTPS_PROXY/ALL_PROXY.
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -454,6 +454,15 @@ func (p *Prober) newClient(ip, host string) (*http.Client, *http.Transport) {
 		},
 	}
 	return client, transport
+}
+
+// dialTarget returns the TCP address to dial: ip:port when ip is set, otherwise
+// host:port so the system resolver picks the address.
+func dialTarget(ip, host, port string) string {
+	if ip == "" {
+		return net.JoinHostPort(host, port)
+	}
+	return net.JoinHostPort(ip, port)
 }
 
 func isGeoBlocked(location string, body []byte) bool {
