@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -299,10 +300,10 @@ func TestFetchOnlineIPs(t *testing.T) {
 	})
 
 	t.Run("caps urls at 32 validates strict urls and sanitizes warnings", func(t *testing.T) {
-		var calls int
+		var calls atomic.Int64
 		client := &http.Client{
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				calls++
+				calls.Add(1)
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Body:       io.NopCloser(strings.NewReader("")),
@@ -315,8 +316,8 @@ func TestFetchOnlineIPs(t *testing.T) {
 			many[i] = "https://example.test/list"
 		}
 		_, warnings := FetchOnlineIPs(context.Background(), many, client, 4)
-		if calls != maxSourceURLs {
-			t.Errorf("calls = %d; want %d", calls, maxSourceURLs)
+		if got := calls.Load(); got != maxSourceURLs {
+			t.Errorf("calls = %d; want %d", got, maxSourceURLs)
 		}
 		if len(warnings) != 1 || !strings.Contains(warnings[0], "truncated") {
 			t.Errorf("warnings = %v; want truncation warning", warnings)
