@@ -154,28 +154,51 @@ func TestUTF16PtrToBoundedString(t *testing.T) {
 	}
 }
 
+func expectedSDDLTrustees(sid string) []string {
+	trustees := []string{sid}
+	switch {
+	case strings.HasSuffix(sid, "-500"):
+		trustees = append(trustees, "LA")
+	case strings.HasSuffix(sid, "-501"):
+		trustees = append(trustees, "LG")
+	case sid == "S-1-5-18":
+		trustees = append(trustees, "SY")
+	case sid == "S-1-5-19":
+		trustees = append(trustees, "LS")
+	case sid == "S-1-5-20":
+		trustees = append(trustees, "NS")
+	}
+	return trustees
+}
+
 func assertHelperDirSDDL(t *testing.T, dir, sid string) {
 	t.Helper()
 	sddl := readDirDACLSDDL(t, dir)
 	if !strings.HasPrefix(sddl, "D:P") {
 		t.Fatalf("DACL is not protected (missing D:P prefix): %q", sddl)
 	}
-	if strings.Contains(sddl, ";;;OW)") {
-		t.Fatalf("DACL must not contain OWNER RIGHTS (OW): %q", sddl)
+	for _, forbidden := range []string{"OW", "WD", "BU"} {
+		if strings.Contains(sddl, ";;;"+forbidden+")") {
+			t.Fatalf("DACL must not contain forbidden trustee %s: %q", forbidden, sddl)
+		}
 	}
-	wantACEs := []string{
+	for _, wantACE := range []string{
 		"(A;;FA;;;SY)",
 		"(A;OICIIO;GA;;;SY)",
 		"(A;;FA;;;BA)",
 		"(A;OICIIO;GA;;;BA)",
-		"(A;;FA;;;" + sid + ")",
-		"(A;OICIIO;GA;;;" + sid + ")",
-	}
-	for _, wantACE := range wantACEs {
+	} {
 		if !strings.Contains(sddl, wantACE) {
 			t.Errorf("DACL SDDL %q missing ACE %q", sddl, wantACE)
 		}
 	}
+	trustees := expectedSDDLTrustees(sid)
+	for _, tr := range trustees {
+		if strings.Contains(sddl, "(A;;FA;;;"+tr+")") && strings.Contains(sddl, "(A;OICIIO;GA;;;"+tr+")") {
+			return
+		}
+	}
+	t.Errorf("DACL SDDL %q missing FA+GA ACEs for user SID %q (accepted: %v)", sddl, sid, trustees)
 }
 
 func TestRestrictHelperDirAndRoundTrip(t *testing.T) {
