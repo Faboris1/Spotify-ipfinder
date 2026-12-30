@@ -1,0 +1,173 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-lint:
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Check formatting (gofmt)
+        shell: bash
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files found (run 'gofmt -w .'):" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests with coverage (>=80% per package)
+        shell: bash
+        env:
+          RUNNER_OS: ${{ runner.os }}
+        run: |
+          set -euo pipefail
+          race_flag=""
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            race_flag="-race"
+          fi
+          out="${RUNNER_TEMP}/go-test.out"
+          go test ${race_flag} -count=1 -timeout=60s -cover ./... | tee "$out"
+          awk '
+            /coverage: [0-9.]+% of statements/ {
+              pkg = $2
+              for (i = 1; i <= NF; i++) {
+                if ($i == "coverage:") {
+                  pct = $(i + 1)
+                  sub(/%$/, "", pct)
+                  seen++
+                  if (pct + 0 < 80.0) {
+                    printf "FAIL: %s coverage %.1f%% < 80.0%%\n", pkg, pct + 0 > "/dev/stderr"
+                    fail = 1
+                  }
+                }
+              }
+            }
+            END {
+              if (seen == 0) {
+                print "FAIL: no package coverage lines found in go test output" > "/dev/stderr"
+                exit 1
+              }
+              if (fail) exit 1
+              printf "OK: %d packages meet >=80.0%% coverage floor\n", seen
+            }
+          ' "$out"
+
+      - name: Build binary
+        shell: bash
+        env:
+          RUNNER_OS: ${{ runner.os }}
+        run: |
+          out="${RUNNER_TEMP}/Spotify-ipfinder"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            out="${out}.exe"
+          fi
+          go build -o "$out" ./cmd/Spotify-ipfinder
+          rm -f "$out"
+
+      - name: Verify stdlib-only go.mod
+        shell: bash
+        run: |
+          if grep -Eq '^[[:space:]]*(require|replace)([[:space:]]|\(|$)' go.mod; then
+            echo "go.mod must not declare external dependencies or replace directives (stdlib only):" >&2
+            grep -En '^[[:space:]]*(require|replace)([[:space:]]|\(|$)' go.mod >&2
+            exit 1
+          fi
+
+      - name: Validate preview PNG and LICENSE
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          import sys
+
+          png_path = Path("assets/preview.png")
+          if not png_path.is_file():
+              sys.exit("Missing assets/preview.png")
+          magic = png_path.read_bytes()[:8]
+          expected = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+          if magic != expected:
+              sys.exit(f"assets/preview.png must be a valid PNG (got magic bytes: {magic.hex(' ')})")
+
+          license_text = Path("LICENSE").read_text(encoding="utf-8")
+          end_marker = "END OF TERMS AND CONDITIONS"
+          tail = license_text.split(end_marker, 1)[1] if end_marker in license_text else license_text
+          for marker in ("APPENDIX:", "How to apply the Apache License", "boilerplate", "[yyyy]", "[name of copyright owner]"):
+              if marker.lower() in tail.lower():
+                  sys.exit(f"LICENSE must not contain template text matching {marker!r}")
+          if "boilerplate" in license_text.lower() or "APPENDIX:" in license_text:
+              sys.exit("LICENSE must not contain Apache template APPENDIX/boilerplate text")
+
+          print("Validated assets/preview.png PNG signature and LICENSE text.")
+          EOF
+
+  pr-commits:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Validate PR title (Conventional Commits)
+        uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate commit messages in PR
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._-]+\))?!?: .+'
+          failed=0
+          while IFS= read -r line; do
+            sha="${line%% *}"
+            subject="${line#* }"
+            if [[ "$subject" =~ ^Merge\  ]]; then
+              echo "OK (merge): $sha $subject"
+              continue
+            fi
+            if [[ "$subject" =~ $pattern ]]; then
+              echo "OK: $sha $subject"
+            else
+              echo "INVALID commit message: $sha $subject" >&2
+              echo "Expected Conventional Commit format, e.g. 'fix: handle empty ips.txt'" >&2
+              failed=1
+            fi
+          done < <(git log --format='%h %s' "${BASE_SHA}..${HEAD_SHA}")
+          exit "$failed"

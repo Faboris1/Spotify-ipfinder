@@ -1,0 +1,6 @@
+*.exe
+*.backup
+results.txt
+coverage.out
+*.test
+dist/

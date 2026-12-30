@@ -1,0 +1,34 @@
+name: Bug report
+description: Report a bug in Spotify-ipfinder
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11 24H2 (Build 26100)"
+    validations:
+      required: true
+  - type: input
+    id: app_version
+    attributes:
+      label: Spotify-ipfinder version
+      description: Output of `Spotify-ipfinder.exe --version`
+      placeholder: "Spotify-ipfinder v1.0.0"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug and steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console output / logs
+      description: Paste relevant output or error messages.
+      render: shell
+    validations:
+      required: false
