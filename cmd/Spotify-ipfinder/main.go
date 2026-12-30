@@ -20,6 +20,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/doctor"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
+	"github.com/Faboris1/Spotify-ipfinder/internal/flyout"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
@@ -31,7 +32,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
 )
 
-var appVersion = "2.2.0"
+var appVersion = "2.2.1"
 
 var errEmptyState = errors.New("empty state")
 
@@ -619,6 +620,7 @@ func shouldHideConsole(args []string) bool {
 }
 
 func main() {
+	flyout.EnableDPIAwareness()
 	if shouldHideConsole(os.Args[1:]) {
 		tray.HideConsoleWindow()
 	}

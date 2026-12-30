@@ -150,19 +150,6 @@ func RenderSnapshotImage(snap Snapshot, tab Tab, dpi int, now time.Time) (*image
 	return buf.toRGBA(), nil
 }
 
-func paintFlyoutToDC(hdcDest uintptr, w, h int, scale float64, s *State, now time.Time) error {
-	buf, err := newDIBBuffer(w, h)
-	if err != nil {
-		return err
-	}
-	defer buf.close()
-	if err := paintStateToDC(buf.hdcMem, scale, s, now); err != nil {
-		return err
-	}
-	procBitBlt.Call(hdcDest, 0, 0, uintptr(w), uintptr(h), buf.hdcMem, 0, 0, srcCopy)
-	return nil
-}
-
 func paintStateToDC(hdc uintptr, scale float64, s *State, now time.Time) error {
 	gp, err := newGPGraphics(hdc, scale)
 	if err != nil {
@@ -235,7 +222,7 @@ func paintVersionPill(gp *gpGraphics, s *State, lay Layout) {
 	}
 	ver := s.Snap.Version
 	if ver == "" {
-		ver = "2.2.0"
+		ver = "2.2.1"
 	}
 	if ver[0] != 'v' && ver[0] != 'V' {
 		ver = "v" + ver

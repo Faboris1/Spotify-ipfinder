@@ -4,43 +4,113 @@ package flyout
 
 import "math"
 
+// iconGrid maps a strict 24x24 Lucide/Spotify coordinate grid onto logical pixels.
+type iconGrid struct {
+	gp   *gpGraphics
+	x0   float32
+	y0   float32
+	unit float32 // size / 24.0
+	sw   float32 // optical stroke width = max(1.25, 1.9 * size / 24.0)
+}
+
+func newIconGrid(gp *gpGraphics, cx, cy, size float32) iconGrid {
+	u := size / 24.0
+	sw := 1.9 * u
+	if sw < 1.25 {
+		sw = 1.25
+	}
+	return iconGrid{
+		gp:   gp,
+		x0:   cx - size/2,
+		y0:   cy - size/2,
+		unit: u,
+		sw:   sw,
+	}
+}
+
+func (g iconGrid) pt(x, y float32) Point {
+	return Point{X: g.x0 + x*g.unit, Y: g.y0 + y*g.unit}
+}
+
+func (g iconGrid) line(x1, y1, x2, y2 float32, argb uint32) {
+	p1, p2 := g.pt(x1, y1), g.pt(x2, y2)
+	g.gp.drawLine(p1.X, p1.Y, p2.X, p2.Y, argb, g.sw, false)
+}
+
+func (g iconGrid) poly(coords [][2]float32, argb uint32, closed bool) {
+	pts := make([]Point, len(coords))
+	for i, c := range coords {
+		pts[i] = g.pt(c[0], c[1])
+	}
+	g.gp.drawPolyline(pts, argb, g.sw, closed)
+}
+
+func (g iconGrid) fillPoly(coords [][2]float32, argb uint32) {
+	pts := make([]Point, len(coords))
+	for i, c := range coords {
+		pts[i] = g.pt(c[0], c[1])
+	}
+	g.gp.fillPolygon(pts, argb)
+}
+
+func (g iconGrid) circle(cx, cy, r float32, argb uint32) {
+	c := g.pt(cx, cy)
+	rr := r * g.unit
+	g.gp.strokeEllipse(c.X, c.Y, rr, rr, argb, g.sw)
+}
+
+func (g iconGrid) circleStroke(cx, cy, r, sw float32, argb uint32) {
+	c := g.pt(cx, cy)
+	rr := r * g.unit
+	g.gp.strokeEllipse(c.X, c.Y, rr, rr, argb, sw)
+}
+
+func (g iconGrid) fillCircle(cx, cy, r float32, argb uint32) {
+	c := g.pt(cx, cy)
+	rr := r * g.unit
+	g.gp.fillEllipse(c.X, c.Y, rr, rr, argb)
+}
+
+func (g iconGrid) arc(cx, cy, r, startDeg, sweepDeg float32, argb uint32) {
+	c := g.pt(cx, cy)
+	rr := r * g.unit
+	g.gp.drawArc(c.X, c.Y, rr, rr, startDeg, sweepDeg, argb, g.sw)
+}
+
 func drawIconStatusEmblem(gp *gpGraphics, r Rect, accentARGB uint32) {
 	cx := r.X + r.W/2
 	cy := r.Y + r.H/2
-	gp.fillEllipse(cx, cy, r.W/2, r.H/2, ColorBgCanvas)
-	gp.strokeEllipse(cx, cy, 11.5, 11.5, accentARGB, 2.5)
-	gp.fillEllipse(cx, cy, 4.8, 4.8, accentARGB)
+	s := min32(r.W, r.H)
+	gp.fillEllipse(cx, cy, s*0.50, s*0.50, ColorBgCanvas)
+	gp.strokeEllipse(cx, cy, s*0.405, s*0.405, accentARGB, s*0.095)
+	gp.fillEllipse(cx, cy, s*0.175, s*0.175, accentARGB)
 }
 
 func drawIconEQ(gp *gpGraphics, cx, cy, size float32, argb uint32, bars [3]float64) {
-	scale := size / 14.0
-	barW := 3.0 * scale
-	gap := 2.0 * scale
-	totalW := barW*3 + gap*2
-	startX := cx - totalW/2
-	maxH := size * 0.92
-	minH := 3.0 * scale
+	g := newIconGrid(gp, cx, cy, size)
+	const barW = float32(4.2)
+	const minH = float32(4.4)
+	const maxH = float32(20.0)
+	centers := [3]float32{5.5, 12.0, 18.5}
+	w := barW * g.unit
 	for i := 0; i < 3; i++ {
-		bh := minH + float32(Clamp01(bars[i]))*(maxH-minH)
-		bx := startX + float32(i)*(barW+gap)
-		by := cy - bh/2
-		gp.fillRoundRect(Rect{bx, by, barW, bh}, barW/2, argb)
+		h := (minH + float32(Clamp01(bars[i]))*(maxH-minH)) * g.unit
+		c := g.pt(centers[i], 12.0)
+		gp.fillRoundRect(Rect{c.X - w/2, c.Y - h/2, w, h}, w/2, argb)
 	}
 }
 
 func drawIconClose(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	h := size * 0.36
-	gp.drawLine(cx-h, cy-h, cx+h, cy+h, argb, 1.6, false)
-	gp.drawLine(cx+h, cy-h, cx-h, cy+h, argb, 1.6, false)
+	g := newIconGrid(gp, cx, cy, size)
+	g.line(6.5, 6.5, 17.5, 17.5, argb)
+	g.line(17.5, 6.5, 6.5, 17.5, argb)
 }
 
 func drawIconScanRadar(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	rOuter := size * 0.44
-	rInner := size * 0.24
-	gp.drawArc(cx, cy, rOuter, rOuter, -45, 270, argb, 1.6)
-	gp.drawArc(cx, cy, rInner, rInner, -45, 270, argb, 1.5)
-	gp.drawLine(cx, cy, cx+rOuter*0.72, cy-rOuter*0.72, argb, 1.6, false)
-	gp.fillEllipse(cx, cy, size*0.09, size*0.09, argb)
+	// Lucide Search: clean magnifying glass with handle meeting perimeter at 45 deg.
+	g := newIconGrid(gp, cx, cy, size)
+	g.circle(10.5, 10.5, 6.5, argb)
+	g.line(15.1, 15.1, 20.5, 20.5, argb)
 }
 
 func drawIconCheckmark(gp *gpGraphics, cx, cy, size float32, argb uint32, progress float64) {
@@ -48,197 +118,189 @@ func drawIconCheckmark(gp *gpGraphics, cx, cy, size float32, argb uint32, progre
 	if p <= 0 {
 		return
 	}
-	p0 := Point{cx - size*0.34, cy + size*0.02}
-	p1 := Point{cx - size*0.08, cy + size*0.28}
-	p2 := Point{cx + size*0.36, cy - size*0.26}
-	const split = 0.38
+	g := newIconGrid(gp, cx, cy, size)
+	sw := 2.2 * g.unit
+	if sw < 1.4 {
+		sw = 1.4
+	}
+	p0 := g.pt(4.5, 12.5)
+	p1 := g.pt(9.5, 17.5)
+	p2 := g.pt(19.5, 6.8)
+	const split = 0.33
 	if p <= split {
 		t := float32(p / split)
 		mid := Point{p0.X + (p1.X-p0.X)*t, p0.Y + (p1.Y-p0.Y)*t}
-		gp.drawPolyline([]Point{p0, mid}, argb, 2.0, false)
+		gp.drawPolyline([]Point{p0, mid}, argb, sw, false)
 		return
 	}
 	t := float32((p - split) / (1 - split))
 	end := Point{p1.X + (p2.X-p1.X)*t, p1.Y + (p2.Y-p1.Y)*t}
-	gp.drawPolyline([]Point{p0, p1, end}, argb, 2.0, false)
+	gp.drawPolyline([]Point{p0, p1, end}, argb, sw, false)
 }
 
 func drawIconErrorCross(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	r := size * 0.44
-	d := size * 0.20
-	gp.strokeEllipse(cx, cy, r, r, argb, 1.6)
-	gp.drawLine(cx-d, cy-d, cx+d, cy+d, argb, 1.6, false)
-	gp.drawLine(cx+d, cy-d, cx-d, cy+d, argb, 1.6, false)
+	g := newIconGrid(gp, cx, cy, size)
+	g.circle(12, 12, 9.0, argb)
+	g.line(9.0, 9.0, 15.0, 15.0, argb)
+	g.line(15.0, 9.0, 9.0, 15.0, argb)
 }
 
 func drawIconPulseBolt(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	s := size * 0.48
-	pts := []Point{
-		{cx - s, cy + s*0.05},
-		{cx - s*0.42, cy + s*0.05},
-		{cx - s*0.18, cy - s*0.72},
-		{cx + s*0.14, cy + s*0.72},
-		{cx + s*0.38, cy + s*0.05},
-		{cx + s, cy + s*0.05},
-	}
-	gp.drawPolyline(pts, argb, 1.6, false)
+	// Lucide Activity.
+	g := newIconGrid(gp, cx, cy, size)
+	g.poly([][2]float32{
+		{2.5, 12}, {6.5, 12}, {9.5, 4.5}, {14.5, 19.5}, {17.5, 12}, {21.5, 12},
+	}, argb, false)
 }
 
 func drawIconRefresh(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	r := size * 0.40
-	gp.drawArc(cx, cy, r, r, -50, 295, argb, 1.6)
-	tipX := cx + r*float32(math.Cos(-50*math.Pi/180))
-	tipY := cy + r*float32(math.Sin(-50*math.Pi/180))
-	gp.drawLine(tipX, tipY, tipX-size*0.24, tipY-size*0.04, argb, 1.6, false)
-	gp.drawLine(tipX, tipY, tipX-size*0.04, tipY-size*0.24, argb, 1.6, false)
+	// Lucide RotateCw: arc 15..315 deg CW, tangent tail into flush 90 deg arrowhead.
+	g := newIconGrid(gp, cx, cy, size)
+	const r = float32(8.2)
+	const endRad = -45.0 * math.Pi / 180.0
+	endX := 12.0 + r*float32(math.Cos(endRad))
+	endY := 12.0 + r*float32(math.Sin(endRad))
+	tipX := endX + 1.4
+	tipY := endY + 1.4
+	g.arc(12, 12, r, 15, 300, argb)
+	g.line(endX, endY, tipX, tipY, argb)
+	g.poly([][2]float32{{tipX, tipY - 4.6}, {tipX, tipY}, {tipX - 4.6, tipY}}, argb, false)
+}
+
+func drawIconUndoRestore(gp *gpGraphics, cx, cy, size float32, argb uint32) {
+	// Lucide RotateCcw: exact horizontal mirror of RotateCw (arc 225..165 deg CW).
+	g := newIconGrid(gp, cx, cy, size)
+	const r = float32(8.2)
+	const endRad = -135.0 * math.Pi / 180.0
+	endX := 12.0 + r*float32(math.Cos(endRad))
+	endY := 12.0 + r*float32(math.Sin(endRad))
+	tipX := endX - 1.4
+	tipY := endY + 1.4
+	g.arc(12, 12, r, 225, 300, argb)
+	g.line(endX, endY, tipX, tipY, argb)
+	g.poly([][2]float32{{tipX, tipY - 4.6}, {tipX, tipY}, {tipX + 4.6, tipY}}, argb, false)
 }
 
 func drawIconPlayTriangle(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	// +1px optical horizontal offset centers the triangle mass visually.
-	ox := cx + 1.0
-	h := size * 0.46
-	w := size * 0.42
-	pts := []Point{
-		{ox - w*0.75, cy - h},
-		{ox + w*1.05, cy},
-		{ox - w*0.75, cy + h},
-	}
-	gp.fillPolygon(pts, argb)
+	// +0.8 optical right offset balances triangular visual mass.
+	g := newIconGrid(gp, cx, cy, size)
+	g.fillPoly([][2]float32{{8.0, 5.5}, {19.0, 12.0}, {8.0, 18.5}}, argb)
 }
 
 func drawIconCrownStar(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	s := size * 0.46
-	pts := []Point{
-		{cx - s, cy + s*0.62},
-		{cx - s*0.92, cy - s*0.35},
-		{cx - s*0.38, cy + s*0.12},
-		{cx, cy - s*0.65},
-		{cx + s*0.38, cy + s*0.12},
-		{cx + s*0.92, cy - s*0.35},
-		{cx + s, cy + s*0.62},
-	}
-	gp.drawPolyline(pts, argb, 1.5, true)
+	g := newIconGrid(gp, cx, cy, size)
+	g.poly([][2]float32{
+		{3.5, 18.5}, {4.5, 8.5}, {8.8, 12.5}, {12, 5.5},
+		{15.2, 12.5}, {19.5, 8.5}, {20.5, 18.5},
+	}, argb, true)
 }
 
 func drawIconCheckCircle(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	r := size * 0.44
-	gp.strokeEllipse(cx, cy, r, r, argb, 1.4)
-	drawIconCheckmark(gp, cx, cy, size*0.62, argb, 1)
+	g := newIconGrid(gp, cx, cy, size)
+	g.circle(12, 12, 9.0, argb)
+	g.poly([][2]float32{{8.2, 12.2}, {10.8, 14.8}, {16.0, 9.4}}, argb, false)
 }
 
 func drawIconMinusCircle(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	r := size * 0.44
-	d := size * 0.22
-	gp.strokeEllipse(cx, cy, r, r, argb, 1.4)
-	gp.drawLine(cx-d, cy, cx+d, cy, argb, 1.4, false)
+	g := newIconGrid(gp, cx, cy, size)
+	g.circle(12, 12, 9.0, argb)
+	g.line(8.0, 12, 16.0, 12, argb)
 }
 
 func drawIconAlertTriangle(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	s := size * 0.46
-	pts := []Point{
-		{cx, cy - s*0.88},
-		{cx + s, cy + s*0.78},
-		{cx - s, cy + s*0.78},
+	// Lucide TriangleAlert.
+	g := newIconGrid(gp, cx, cy, size)
+	g.poly([][2]float32{{12, 3.2}, {21.2, 19.6}, {2.8, 19.6}}, argb, true)
+	g.line(12, 9.2, 12, 13.6, argb)
+	dotR := 1.25 * g.unit
+	if dotR < 0.9 {
+		dotR = 0.9
 	}
-	gp.drawPolyline(pts, argb, 1.5, true)
-	gp.drawLine(cx, cy-s*0.28, cx, cy+s*0.22, argb, 1.5, false)
-	gp.fillEllipse(cx, cy+s*0.48, 0.9, 0.9, argb)
+	c := g.pt(12, 16.6)
+	gp.fillEllipse(c.X, c.Y, dotR, dotR, argb)
 }
 
 func drawIconShield(gp *gpGraphics, cx, cy, size float32, argb uint32, checked bool) {
-	s := size * 0.45
-	pts := []Point{
-		{cx, cy - s},
-		{cx + s*0.86, cy - s*0.62},
-		{cx + s*0.76, cy + s*0.18},
-		{cx, cy + s},
-		{cx - s*0.76, cy + s*0.18},
-		{cx - s*0.86, cy - s*0.62},
-	}
-	gp.drawPolyline(pts, argb, 1.5, true)
+	// Lucide Shield / ShieldCheck.
+	g := newIconGrid(gp, cx, cy, size)
+	g.poly([][2]float32{
+		{12, 2.5}, {19.5, 5.5}, {19.5, 11.5}, {17.5, 16.5},
+		{12, 21.5}, {6.5, 16.5}, {4.5, 11.5}, {4.5, 5.5},
+	}, argb, true)
 	if checked {
-		drawIconCheckmark(gp, cx, cy+s*0.02, size*0.50, argb, 1)
+		g.poly([][2]float32{{8.8, 12.0}, {11.0, 14.2}, {15.4, 9.6}}, argb, false)
 	}
 }
 
 func drawIconTrash(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	s := size * 0.42
-	gp.drawLine(cx-s, cy-s*0.55, cx+s, cy-s*0.55, argb, 1.5, false)
-	gp.drawLine(cx-s*0.38, cy-s*0.9, cx+s*0.38, cy-s*0.9, argb, 1.5, false)
-	pts := []Point{
-		{cx - s*0.72, cy - s*0.52},
-		{cx - s*0.58, cy + s*0.95},
-		{cx + s*0.58, cy + s*0.95},
-		{cx + s*0.72, cy - s*0.52},
-	}
-	gp.drawPolyline(pts, argb, 1.5, false)
-}
-
-func drawIconUndoRestore(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	r := size * 0.40
-	gp.drawArc(cx, cy, r, r, -135, 270, argb, 1.6)
-	tipX := cx + r*float32(math.Cos(-135*math.Pi/180))
-	tipY := cy + r*float32(math.Sin(-135*math.Pi/180))
-	gp.drawLine(tipX, tipY, tipX+size*0.24, tipY+size*0.02, argb, 1.6, false)
-	gp.drawLine(tipX, tipY, tipX+size*0.02, tipY-size*0.24, argb, 1.6, false)
+	// Lucide Trash2.
+	g := newIconGrid(gp, cx, cy, size)
+	g.line(3.5, 6, 20.5, 6, argb)
+	g.poly([][2]float32{{8.5, 6}, {8.5, 3.5}, {15.5, 3.5}, {15.5, 6}}, argb, false)
+	g.poly([][2]float32{{5.5, 6}, {6.5, 20.5}, {17.5, 20.5}, {18.5, 6}}, argb, false)
+	g.line(10, 10.5, 10, 16.5, argb)
+	g.line(14, 10.5, 14, 16.5, argb)
 }
 
 func drawIconFolder(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	s := size * 0.45
-	pts := []Point{
-		{cx - s, cy - s*0.68},
-		{cx - s*0.24, cy - s*0.68},
-		{cx - s*0.02, cy - s*0.36},
-		{cx + s, cy - s*0.36},
-		{cx + s, cy + s*0.72},
-		{cx - s, cy + s*0.72},
-	}
-	gp.drawPolyline(pts, argb, 1.5, true)
+	// Lucide Folder.
+	g := newIconGrid(gp, cx, cy, size)
+	g.poly([][2]float32{
+		{3, 5.5}, {9.5, 5.5}, {11.5, 8}, {21, 8}, {21, 19.5}, {3, 19.5},
+	}, argb, true)
 }
 
 func drawIconFileLog(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	s := size * 0.42
-	pts := []Point{
-		{cx - s*0.75, cy - s},
-		{cx + s*0.25, cy - s},
-		{cx + s*0.75, cy - s*0.5},
-		{cx + s*0.75, cy + s},
-		{cx - s*0.75, cy + s},
-	}
-	gp.drawPolyline(pts, argb, 1.5, true)
-	gp.drawLine(cx-s*0.42, cy-s*0.1, cx+s*0.42, cy-s*0.1, argb, 1.3, false)
-	gp.drawLine(cx-s*0.42, cy+s*0.35, cx+s*0.42, cy+s*0.35, argb, 1.3, false)
+	// Lucide FileText.
+	g := newIconGrid(gp, cx, cy, size)
+	g.poly([][2]float32{
+		{5.5, 2.5}, {14, 2.5}, {18.5, 7}, {18.5, 21.5}, {5.5, 21.5},
+	}, argb, true)
+	g.poly([][2]float32{{14, 2.5}, {14, 7}, {18.5, 7}}, argb, false)
+	g.line(8.5, 12.5, 15.5, 12.5, argb)
+	g.line(8.5, 16.5, 13.5, 16.5, argb)
 }
 
 func drawIconUpdateArrow(gp *gpGraphics, cx, cy, size float32, argb uint32, hasUpdate bool) {
-	s := size * 0.42
-	gp.drawLine(cx, cy+s*0.62, cx, cy-s*0.72, argb, 1.5, false)
-	gp.drawLine(cx-s*0.48, cy-s*0.20, cx, cy-s*0.72, argb, 1.5, false)
-	gp.drawLine(cx+s*0.48, cy-s*0.20, cx, cy-s*0.72, argb, 1.5, false)
-	gp.drawLine(cx-s*0.78, cy+s*0.86, cx+s*0.78, cy+s*0.86, argb, 1.5, false)
+	// Lucide Upload with haloed amber notification badge.
+	g := newIconGrid(gp, cx, cy, size)
+	g.line(12, 15.5, 12, 4.5, argb)
+	g.poly([][2]float32{{7.5, 9}, {12, 4.5}, {16.5, 9}}, argb, false)
+	g.poly([][2]float32{{4.5, 15.5}, {4.5, 19.5}, {19.5, 19.5}, {19.5, 15.5}}, argb, false)
 	if hasUpdate {
-		gp.fillEllipse(cx+s*0.95, cy-s*0.82, 2.5, 2.5, ColorWarnAmber)
+		g.fillCircle(20.5, 4.0, 4.2, ColorBgCard)
+		g.fillCircle(20.5, 4.0, 3.0, ColorWarnAmber)
 	}
 }
 
 func drawIconPowerQuit(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	r := size * 0.39
-	gp.drawArc(cx, cy+size*0.04, r, r, -55, 290, argb, 1.6)
-	gp.drawLine(cx, cy-size*0.46, cx, cy-size*0.02, argb, 1.6, false)
+	// Lucide Power.
+	g := newIconGrid(gp, cx, cy, size)
+	g.arc(12, 12.5, 7.8, -55, 290, argb)
+	g.line(12, 3.2, 12, 11.2, argb)
 }
 
 func drawIconExternalArrow(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	s := size * 0.40
-	gp.drawLine(cx-s, cy+s, cx+s, cy-s, argb, 1.4, false)
-	gp.drawLine(cx-s*0.15, cy-s, cx+s, cy-s, argb, 1.4, false)
-	gp.drawLine(cx+s, cy-s, cx+s, cy+s*0.15, argb, 1.4, false)
+	// Lucide ArrowUpRight.
+	g := newIconGrid(gp, cx, cy, size)
+	g.line(7, 17, 17, 7, argb)
+	g.poly([][2]float32{{8.5, 7}, {17, 7}, {17, 15.5}}, argb, false)
 }
 
 func drawIconSignalEmpty(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-	gp.strokeEllipse(cx, cy, size*0.44, size*0.44, ColorBorderSubtle, 2.0)
-	gp.drawArc(cx, cy, size*0.30, size*0.30, -145, 110, argb, 2.0)
-	gp.drawArc(cx, cy, size*0.30, size*0.30, 35, 110, argb, 2.0)
-	gp.drawArc(cx, cy, size*0.17, size*0.17, -145, 110, argb, 2.0)
-	gp.drawArc(cx, cy, size*0.17, size*0.17, 35, 110, argb, 2.0)
-	gp.fillEllipse(cx, cy, 3.0, 3.0, argb)
+	// Lucide Radio: symmetric left/right broadcast waves inside subtle outer ring.
+	g := newIconGrid(gp, cx, cy, size)
+	g.circleStroke(12, 12, 11.0, max32(1.25, g.sw*0.55), ColorBorderSubtle)
+	g.arc(12, 12, 8.2, 140, 80, argb)
+	g.arc(12, 12, 8.2, -40, 80, argb)
+	g.arc(12, 12, 4.8, 140, 80, argb)
+	g.arc(12, 12, 4.8, -40, 80, argb)
+	g.fillCircle(12, 12, 1.6, argb)
+}
+
+func max32(a, b float32) float32 {
+	if a > b {
+		return a
+	}
+	return b
 }

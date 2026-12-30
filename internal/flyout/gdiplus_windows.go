@@ -18,6 +18,8 @@ var (
 	procGdipCreateFromHDC             = modGdiplus.NewProc("GdipCreateFromHDC")
 	procGdipDeleteGraphics            = modGdiplus.NewProc("GdipDeleteGraphics")
 	procGdipSetSmoothingMode          = modGdiplus.NewProc("GdipSetSmoothingMode")
+	procGdipSetPixelOffsetMode        = modGdiplus.NewProc("GdipSetPixelOffsetMode")
+	procGdipSetCompositingQuality     = modGdiplus.NewProc("GdipSetCompositingQuality")
 	procGdipSetTextRenderingHint      = modGdiplus.NewProc("GdipSetTextRenderingHint")
 	procGdipSetClipRect               = modGdiplus.NewProc("GdipSetClipRect")
 	procGdipResetClip                 = modGdiplus.NewProc("GdipResetClip")
@@ -71,6 +73,8 @@ var (
 const (
 	gpUnitPixel                     = 2
 	gpSmoothingAntiAlias            = 4
+	gpPixelOffsetModeHighQuality    = 4
+	gpCompositingQualityHighQuality = 2
 	gpTextRenderingClearTypeGridFit = 5
 	gpFillModeAlternate             = 0
 	gpWrapModeTileFlipXY            = 3
@@ -214,6 +218,8 @@ func newGPGraphics(hdc uintptr, scale float64) (*gpGraphics, error) {
 		return nil, fmt.Errorf("GdipCreateFromHDC failed: status %d", r)
 	}
 	procGdipSetSmoothingMode.Call(g, gpSmoothingAntiAlias)
+	procGdipSetPixelOffsetMode.Call(g, gpPixelOffsetModeHighQuality)
+	procGdipSetCompositingQuality.Call(g, gpCompositingQualityHighQuality)
 	procGdipSetTextRenderingHint.Call(g, gpTextRenderingClearTypeGridFit)
 	return &gpGraphics{
 		hdc:      hdc,

@@ -86,7 +86,7 @@ func paintHeroMetaRow(gp *gpGraphics, s *State, card Rect) {
 	admW := gp.measureTextWidth(admText, FontSizeTimestamp, 400)
 	admRight := card.X + 324
 	gp.drawText(admText, Rect{admRight - admW - 4, r3Y, admW + 4, 16}, FontSizeTimestamp, 400, admCol, gpStringAlignFar)
-	drawIconShield(gp, admRight-admW-10, r3Y+8, 12, admCol, s.Snap.IsAdmin)
+	drawIconShield(gp, admRight-admW-12, r3Y+8, 12, admCol, s.Snap.IsAdmin)
 }
 
 func paintSparkline(gp *gpGraphics, snap Snapshot, box Rect) {
@@ -137,7 +137,7 @@ func paintPendingCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	gp.fillRoundRect(card, RadiusCard, ColorBgPendingTint)
 	gp.strokeRoundRect(card, RadiusCard, ColorPendingBorder, 1.0)
 
-	drawIconAlertTriangle(gp, card.X+20, card.Y+20, 14, ColorWarnAmber)
+	drawIconAlertTriangle(gp, card.X+20, card.Y+19, 14, ColorWarnAmber)
 	gp.drawText(i18n.T("flyout.pending.title"), Rect{card.X + 34, card.Y + 10, 186, 18}, FontSizeBody, 700, ColorWarnAmber, gpStringAlignNear)
 
 	var meta string
@@ -235,8 +235,8 @@ func paintActivityCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	if hover > 0.01 {
 		gp.fillRoundRect(logBtn, RadiusInner, LerpARGB(ColorBgCard, ColorBgElevated, hover))
 	}
-	gp.drawText(i18n.T("flyout.activity.open_log"), Rect{logBtn.X, logBtn.Y, logBtn.W - 16, logBtn.H}, FontSizeTimestamp, 600, logCol, gpStringAlignFar)
-	drawIconExternalArrow(gp, logBtn.X+logBtn.W-8, logBtn.Y+logBtn.H/2, 9, logCol)
+	gp.drawText(i18n.T("flyout.activity.open_log"), Rect{logBtn.X, logBtn.Y, logBtn.W - 15, logBtn.H}, FontSizeTimestamp, 600, logCol, gpStringAlignFar)
+	drawIconExternalArrow(gp, logBtn.X+logBtn.W-7, logBtn.Y+logBtn.H/2, 11, logCol)
 	drawFocusIfFocused(gp, s, ControlOpenLog, logBtn, RadiusInner, false)
 
 	events := s.Snap.Events
@@ -361,11 +361,11 @@ func paintServerRowLead(gp *gpGraphics, s *State, row ServerRowLayout, c1 Rect, 
 	cx, cy := c1.X+c1.W/2, c1.Y+c1.H/2
 	switch {
 	case row.Server.Active && s.Snap.State == "scanning":
-		drawIconEQ(gp, c1.X+22, cy, 14, ColorBrandGreenHover, s.Anim.EQBars())
+		drawIconEQ(gp, c1.X+19.5, cy, 14, ColorBrandGreenHover, s.Anim.EQBars())
 	case row.Server.Active:
-		emX := c1.X + 22
-		gp.fillEllipse(emX, cy, 3.8, 3.8, ColorBrandGreen)
-		gp.strokeEllipse(emX, cy, 7.5, 7.5, ColorBrandGreen, 1.8)
+		emX := c1.X + 19.5
+		gp.fillEllipse(emX, cy, 3.15, 3.15, ColorBrandGreen)
+		gp.strokeEllipse(emX, cy, 7.29, 7.29, ColorBrandGreen, 1.71)
 	case hover > 0.45:
 		drawIconPlayTriangle(gp, cx, cy, 12, ColorTextPrimary)
 	case row.Index == 0:
@@ -548,13 +548,13 @@ func paintUtilityBar(gp *gpGraphics, s *State, lay Layout, dx float32) {
 		cx, cy := r.X+r.W/2, r.Y+13
 		switch it.kind {
 		case 0:
-			drawIconFolder(gp, cx, cy, 13, fg)
+			drawIconFolder(gp, cx, cy, 14, fg)
 		case 1:
-			drawIconFileLog(gp, cx, cy, 13, fg)
+			drawIconFileLog(gp, cx, cy, 14, fg)
 		case 2:
-			drawIconUpdateArrow(gp, cx, cy, 13, fg, hasUpd)
+			drawIconUpdateArrow(gp, cx, cy, 14, fg, hasUpd)
 		case 3:
-			drawIconPowerQuit(gp, cx, cy, 13, fg)
+			drawIconPowerQuit(gp, cx, cy, 14, fg)
 		}
 		gp.drawText(it.label, Rect{r.X + 2, r.Y + 21, r.W - 4, 16}, FontSizeTimestamp, 600, fg, gpStringAlignCenter)
 		drawFocusIfFocused(gp, s, it.id, r, RadiusInner, false)

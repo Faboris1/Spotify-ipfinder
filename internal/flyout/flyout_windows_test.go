@@ -414,3 +414,150 @@ func TestEmptySparklineGapAndScrollScrims(t *testing.T) {
 	}
 	i18n.Set(i18n.LangEN)
 }
+
+func rectCenterLParam(r Rect, scale float64) uintptr {
+	px := int16(math.Round(float64(r.X+r.W/2) * scale))
+	py := int16(math.Round(float64(r.Y+r.H/2) * scale))
+	return uintptr(uint16(px)) | (uintptr(uint16(py)) << 16)
+}
+
+func TestClickCaptureDoesNotSwallowLButtonUp(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	snap := sampleRichSnapshot()
+	var langToggled, watchdogToggled int
+	w, err := New(0, Callbacks{
+		Snapshot:       func() Snapshot { return snap },
+		ToggleLanguage: func() { langToggled++ },
+		ToggleWatchdog: func() { watchdogToggled++ },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+
+	w.Show(1600, 1000)
+
+	clickWithCaptureRelease := func(r Rect, label string) {
+		t.Helper()
+		lp := rectCenterLParam(r, w.scale)
+		w.handleMessage(wmLButtonDown, 0, lp)
+		if w.state.Pressed == ControlNone {
+			t.Fatalf("%s: expected Pressed != ControlNone after wmLButtonDown", label)
+		}
+		// Simulate Win32 synchronous WM_CAPTURECHANGED fired inside ReleaseCapture().
+		w.inReleaseCapture = true
+		w.handleMessage(wmCaptureChanged, 0, 0)
+		w.inReleaseCapture = false
+		if w.state.Pressed == ControlNone {
+			t.Fatalf("%s: internal ReleaseCapture WM_CAPTURECHANGED swallowed Pressed", label)
+		}
+		w.handleMessage(wmLButtonUp, 0, lp)
+	}
+
+	lay := w.state.Layout()
+	clickWithCaptureRelease(lay.TabRects[TabServers], "TabServers")
+	if w.state.ActiveTab != TabServers {
+		t.Fatalf("expected TabServers after click, got %v", w.state.ActiveTab)
+	}
+
+	lay = w.state.Layout()
+	clickWithCaptureRelease(lay.TabRects[TabSettings], "TabSettings")
+	if w.state.ActiveTab != TabSettings {
+		t.Fatalf("expected TabSettings after click, got %v", w.state.ActiveTab)
+	}
+
+	lay = w.state.Layout()
+	clickWithCaptureRelease(lay.LangPill, "LangPill")
+	if langToggled != 1 {
+		t.Fatalf("expected ToggleLanguage called once, got %d", langToggled)
+	}
+
+	lay = w.state.Layout()
+	clickWithCaptureRelease(lay.ToggleSwitches[0], "WatchdogSwitch")
+	if watchdogToggled != 1 {
+		t.Fatalf("expected ToggleWatchdog called once, got %d", watchdogToggled)
+	}
+
+	// External WM_CAPTURECHANGED (inReleaseCapture=false) MUST still clear Pressed.
+	lp := rectCenterLParam(lay.ToggleSwitches[0], w.scale)
+	w.handleMessage(wmLButtonDown, 0, lp)
+	if w.state.Pressed != ControlToggleWatchdog {
+		t.Fatalf("expected ControlToggleWatchdog pressed, got %v", w.state.Pressed)
+	}
+	w.handleMessage(wmCaptureChanged, 0, 0)
+	if w.state.Pressed != ControlNone {
+		t.Fatalf("external WM_CAPTURECHANGED must clear Pressed, got %v", w.state.Pressed)
+	}
+	w.handleMessage(wmLButtonUp, 0, lp)
+	if watchdogToggled != 1 {
+		t.Fatalf("external capture loss must prevent ToggleWatchdog firing, got %d", watchdogToggled)
+	}
+}
+
+func TestDPIAwarenessAndBackbufLifecycle(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	EnableDPIAwareness()
+	EnableDPIAwareness()
+
+	if dpi := queryWindowDPI(0); dpi != 96 {
+		t.Fatalf("queryWindowDPI(0) = %d, want 96", dpi)
+	}
+	if dpi := queryMonitorDPI(100, 100, 0); dpi < 96 {
+		t.Fatalf("queryMonitorDPI(100, 100, 0) = %d, want >= 96", dpi)
+	}
+
+	snap := sampleRichSnapshot()
+	w, err := New(0, Callbacks{Snapshot: func() Snapshot { return snap }})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+
+	if dpi := queryMonitorDPI(100, 100, w.hwnd); dpi < 96 {
+		t.Fatalf("queryMonitorDPI(100, 100, hwnd) = %d, want >= 96", dpi)
+	}
+	if w.appliedAlpha != -1 {
+		t.Fatalf("initial appliedAlpha = %d, want -1", w.appliedAlpha)
+	}
+
+	w.Show(1600, 1000)
+	firstBuf, err := w.ensureBackbuf()
+	if err != nil || firstBuf == nil {
+		t.Fatalf("ensureBackbuf: buf=%v err=%v", firstBuf, err)
+	}
+	reusedBuf, err := w.ensureBackbuf()
+	if err != nil || reusedBuf != firstBuf {
+		t.Fatalf("expected cached backbuf reuse: got %p want %p (err=%v)", reusedBuf, firstBuf, err)
+	}
+	prevW := w.winW
+	w.handleMessage(wmDpiChanged, 144, 0)
+	if w.winW != prevW {
+		resizedBuf, err := w.ensureBackbuf()
+		if err != nil || resizedBuf == firstBuf {
+			t.Fatalf("expected resized backbuf after DPI change: err=%v", err)
+		}
+	}
+
+	w.finishHide()
+	if w.backbuf != nil {
+		t.Fatal("expected backbuf freed on finishHide()")
+	}
+	if w.appliedAlpha != -1 {
+		t.Fatalf("expected appliedAlpha reset to -1 on finishHide(), got %d", w.appliedAlpha)
+	}
+	if w.appliedW != 0 || w.appliedH != 0 {
+		t.Fatalf("expected appliedW/H reset to 0 on finishHide(), got %dx%d", w.appliedW, w.appliedH)
+	}
+
+	if _, err := w.ensureBackbuf(); err != nil {
+		t.Fatalf("ensureBackbuf before Close: %v", err)
+	}
+	w.Close()
+	if w.backbuf != nil {
+		t.Fatal("expected backbuf freed on Close()")
+	}
+}

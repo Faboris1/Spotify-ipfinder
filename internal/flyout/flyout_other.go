@@ -2,6 +2,9 @@
 
 package flyout
 
+// EnableDPIAwareness is a no-op on non-Windows platforms.
+func EnableDPIAwareness() {}
+
 // Window is a no-op stub on non-Windows platforms.
 type Window struct{}
 
