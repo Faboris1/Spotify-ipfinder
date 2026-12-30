@@ -22,7 +22,7 @@ Spotify-ipfinder берёт кандидатов IPv4 из 7 публичных 
 
 ## Установка
 
-Скачайте `Spotify-ipfinder.exe` со страницы [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) и запустите двойным кликом. Откроется простое меню. Права администратора запрашиваются только при записи или откате `hosts`, после чего программа предлагает перезапустить Spotify.
+Скачайте `Spotify-ipfinder.exe` со страницы [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) и запустите двойным кликом. Откроется простое меню с управлением стрелками. Права администратора запрашиваются только при записи или откате `hosts`, после чего программа предлагает перезапустить Spotify.
 
 Или установите через Go (нужен Go 1.27.5+):
 
@@ -34,7 +34,7 @@ go install github.com/Faboris1/Spotify-ipfinder/cmd/Spotify-ipfinder@latest
 <summary>Сборка из исходников</summary>
 
 ```powershell
-go build -trimpath -ldflags="-s -w -X main.appVersion=1.0.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
+go build -trimpath -ldflags="-s -w -X main.appVersion=1.1.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
 go test ./...
 ```
 

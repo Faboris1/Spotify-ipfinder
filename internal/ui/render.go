@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/charmbracelet/lipgloss"
 )
 
 const (
@@ -15,6 +17,7 @@ const (
 	tableColSpacing  = "  "
 	statusLabelWidth = 21
 	defaultSubtitle  = "Быстрый поиск рабочих IP и обложек для Spotify"
+	tcpCaption       = "Пинг — медиана TCP-подключения (3 замера) поверх HTTPS"
 )
 
 // Column widths sum to 50; plus 5 separators (10) + 2 border spaces = 62 inner width.
@@ -39,7 +42,7 @@ type StatusInfo struct {
 	SavedIPCount   int
 }
 
-// TableRow represents a single row in RenderWorkingTable.
+// TableRow represents a single row in FormatWorkingTable / RenderWorkingTable.
 type TableRow struct {
 	Index         int
 	IP            string
@@ -53,6 +56,10 @@ type TableRow struct {
 
 // RenderHeader prints the minimalist Spotify Dark banner aligned to the 64-column grid.
 func RenderHeader(w io.Writer, t Theme, appName, version, statusLine string) {
+	_, _ = io.WriteString(w, formatHeader(t, appName, version, statusLine))
+}
+
+func formatHeader(t Theme, appName, version, statusLine string) string {
 	title := t.BoldWhite(appName)
 	if version != "" {
 		title += "  " + t.Muted(version)
@@ -61,36 +68,53 @@ func RenderHeader(w io.Writer, t Theme, appName, version, statusLine string) {
 	if sub == "" {
 		sub = defaultSubtitle
 	}
-	_, _ = fmt.Fprintf(w, "\n%s%s %s\n", textIndent, t.AccentDot(), title)
-	_, _ = fmt.Fprintf(w, "%s%s\n", textIndent, t.Secondary(sub))
-	_, _ = fmt.Fprintf(w, "%s\n", t.Muted(strings.Repeat("─", layoutWidth)))
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n%s%s %s\n", textIndent, t.AccentDot(), title)
+	fmt.Fprintf(&b, "%s%s\n", textIndent, t.Secondary(sub))
+	fmt.Fprintf(&b, "%s\n", t.Muted(strings.Repeat("─", layoutWidth)))
+	return b.String()
 }
 
 // RenderMenu prints a calm, scannable home menu aligned to the 64-column grid.
 func RenderMenu(w io.Writer, t Theme, items []MenuItem) {
+	_, _ = io.WriteString(w, formatMenuLines(t, items, -1))
+}
+
+func formatMenuLines(t Theme, items []MenuItem, focused int) string {
 	keyWidth := 0
 	for _, it := range items {
 		if kw := VisibleWidth(it.Key); kw > keyWidth {
 			keyWidth = kw
 		}
 	}
-	for _, it := range items {
+	var b strings.Builder
+	for i, it := range items {
 		if it.Key == "0" && len(items) > 1 {
-			_, _ = io.WriteString(w, "\n")
+			b.WriteByte('\n')
 		}
-		keyLabel := "[" + padRight(it.Key, keyWidth) + "]"
-		styledKey := t.Muted(keyLabel)
-		styledTitle := t.Secondary(it.Title)
-		if it.Primary {
-			styledKey = t.boldGreen(keyLabel)
-			styledTitle = t.BoldWhite(it.Title)
-		}
-		line := textIndent + styledKey + "  " + styledTitle
-		if it.Hint != "" {
-			line = formatMenuWithHint(t, line, it.Hint)
-		}
-		_, _ = io.WriteString(w, line+"\n")
+		b.WriteString(formatMenuItem(t, it, keyWidth, i == focused))
+		b.WriteByte('\n')
 	}
+	return b.String()
+}
+
+func formatMenuItem(t Theme, it MenuItem, keyWidth int, focused bool) string {
+	lead := textIndent
+	if focused {
+		lead = t.BrightGreen("❯") + " "
+	}
+	keyLabel := "[" + padRight(it.Key, keyWidth) + "]"
+	styledKey := t.Muted(keyLabel)
+	styledTitle := t.Secondary(it.Title)
+	if it.Primary || focused {
+		styledKey = t.boldGreen(keyLabel)
+		styledTitle = t.BoldWhite(it.Title)
+	}
+	line := lead + styledKey + "  " + styledTitle
+	if it.Hint != "" {
+		line = formatMenuWithHint(t, line, it.Hint)
+	}
+	return line
 }
 
 func formatMenuWithHint(t Theme, left, hint string) string {
@@ -102,11 +126,11 @@ func formatMenuWithHint(t Theme, left, hint string) string {
 	return left + strings.Repeat(" ", gap) + styledHint
 }
 
-// RenderStatus prints aligned key/value diagnostics with a left-accent bar.
+// RenderStatus prints aligned key/value diagnostics with a Lip Gloss left-accent border.
 func RenderStatus(w io.Writer, t Theme, info StatusInfo) {
-	bar := t.Muted("┃")
+	barColor := colorMuted
 	if info.Active {
-		bar = t.Green("┃")
+		barColor = colorGreen
 	}
 	rows := [][2]string{
 		{"hosts", formatHostsStatus(t, info)},
@@ -115,10 +139,11 @@ func RenderStatus(w io.Writer, t Theme, info StatusInfo) {
 		{"Локальный список", t.Secondary(fmt.Sprintf("%d IP в ips.txt", info.SavedIPCount))},
 		{"Spotify Desktop", formatSpotifyStatus(t, info.SpotifyRunning)},
 	}
-	for _, r := range rows {
-		label := t.Muted(padRight(r[0], statusLabelWidth))
-		_, _ = fmt.Fprintf(w, "%s  %s  %s\n", bar, label, r[1])
+	lines := make([]string, len(rows))
+	for i, r := range rows {
+		lines[i] = t.Muted(padRight(r[0], statusLabelWidth)) + "  " + r[1]
 	}
+	writeBorderBlock(w, t, barColor, lines)
 }
 
 func formatHostsStatus(t Theme, info StatusInfo) string {
@@ -130,14 +155,14 @@ func formatHostsStatus(t Theme, info StatusInfo) string {
 
 func formatCoverStatus(t Theme, ok bool) string {
 	if ok {
-		return t.Green("✓ Включены (misc.scdn.co)")
+		return "✅ " + t.Green("Включены (misc.scdn.co)")
 	}
 	return t.Muted("— Не настроены")
 }
 
 func formatBackupStatus(t Theme, ok bool) string {
 	if ok {
-		return t.Green("✓") + " " + t.Secondary("hosts.orig.backup")
+		return "✅ " + t.Secondary("hosts.orig.backup")
 	}
 	return t.Muted("— Будет создана при применении")
 }
@@ -149,12 +174,15 @@ func formatSpotifyStatus(t Theme, running bool) string {
 	return t.Muted("○ Не запущен")
 }
 
-// RenderStepOK prints a completed step line with green checkmark.
+// RenderStepOK prints a completed step line with a crisp green checkmark emoji.
 func RenderStepOK(w io.Writer, t Theme, label, detail, elapsed string) {
+	_, _ = io.WriteString(w, formatStepOKLine(t, label, detail, elapsed))
+}
+
+func formatStepOKLine(t Theme, label, detail, elapsed string) string {
 	var b strings.Builder
 	b.WriteString(textIndent)
-	b.WriteString(t.Green("✓"))
-	b.WriteByte(' ')
+	b.WriteString("✅ ")
 	b.WriteString(t.BoldWhite(label))
 	if detail != "" {
 		b.WriteString("   ")
@@ -165,7 +193,7 @@ func RenderStepOK(w io.Writer, t Theme, label, detail, elapsed string) {
 		b.WriteString(t.Muted(elapsed))
 	}
 	b.WriteByte('\n')
-	_, _ = io.WriteString(w, b.String())
+	return b.String()
 }
 
 // RenderStepWarn prints an amber warning line.
@@ -175,7 +203,21 @@ func RenderStepWarn(w io.Writer, t Theme, msg string) {
 
 // RenderStepErr prints a coral-red error line.
 func RenderStepErr(w io.Writer, t Theme, msg string) {
-	_, _ = fmt.Fprintf(w, "%s%s %s\n", textIndent, t.Red("✗"), t.Red(msg))
+	_, _ = fmt.Fprintf(w, "%s%s %s\n", textIndent, t.Red("✖"), t.Red(msg))
+}
+
+func formatStepFailLine(t Theme, label, summary string) string {
+	var b strings.Builder
+	b.WriteString(textIndent)
+	b.WriteString(t.Red("✖"))
+	b.WriteByte(' ')
+	b.WriteString(t.BoldWhite(label))
+	if summary != "" {
+		b.WriteString("   ")
+		b.WriteString(t.Red(summary))
+	}
+	b.WriteByte('\n')
+	return b.String()
 }
 
 // RenderStepInfo prints an info step line with green chevron.
@@ -187,12 +229,15 @@ func RenderStepInfo(w io.Writer, t Theme, label, detail string) {
 	_, _ = io.WriteString(w, line+"\n")
 }
 
-// RenderWorkingTable renders a rounded 64-column Unicode table with aligned columns.
-func RenderWorkingTable(w io.Writer, t Theme, rows []TableRow, totalDomains int) {
+// FormatWorkingTable returns a rounded 64-column Unicode table.
+// When selectedIdx matches a 0-based row index, that row is highlighted while
+// preserving the exact 64-column visual width on every line.
+func FormatWorkingTable(t Theme, rows []TableRow, totalDomains, selectedIdx int) string {
 	headers := [6]string{"#", "IP-адрес", "Домены", "Пинг", "Обложки", "Статус"}
 	titleText := fmt.Sprintf("Рабочие IP (%d)", len(rows))
 
-	writeBoxTop(w, t, titleText, tableInnerWidth)
+	var b strings.Builder
+	writeBoxTop(&b, t, titleText, tableInnerWidth)
 	headerCells := [6]string{
 		padLeft(t.Muted(headers[0]), tableColWidths[0]),
 		padRight(t.Muted(headers[1]), tableColWidths[1]),
@@ -201,43 +246,107 @@ func RenderWorkingTable(w io.Writer, t Theme, rows []TableRow, totalDomains int)
 		padCenter(t.Muted(headers[4]), tableColWidths[4]),
 		padRight(t.Muted(headers[5]), tableColWidths[5]),
 	}
-	writeTableRow(w, t, headerCells)
-	writeBoxSep(w, t, tableInnerWidth)
+	writeTableRow(&b, t, headerCells)
+	writeBoxSep(&b, t, tableInnerWidth)
 
 	if len(rows) == 0 {
 		msg := padRight(t.Muted("Рабочие IP не найдены"), tableInnerWidth-2)
-		_, _ = fmt.Fprintf(w, "%s %s %s\n", t.Muted("│"), msg, t.Muted("│"))
+		fmt.Fprintf(&b, "%s %s %s\n", t.Muted("│"), msg, t.Muted("│"))
 	} else {
 		for i, r := range rows {
-			writeTableRow(w, t, formatDataRow(t, i, r, totalDomains))
+			if i == selectedIdx {
+				writeSelectedTableRow(&b, t, i, r, totalDomains)
+			} else {
+				writeTableRow(&b, t, formatDataRow(t, i, r, totalDomains))
+			}
 		}
 	}
-	writeBoxBottom(w, t, tableInnerWidth)
+	writeBoxBottom(&b, t, tableInnerWidth)
 	if len(rows) > 0 {
-		_, _ = fmt.Fprintf(w, "%s\n", t.Muted("  Пинг — медиана TCP-подключения (3 замера) поверх HTTPS"))
+		fmt.Fprintf(&b, "%s\n", t.Muted("  "+tcpCaption))
 	}
+	return b.String()
 }
 
-func formatDataRow(t Theme, rowPos int, r TableRow, totalDomains int) [6]string {
+// RenderWorkingTable writes FormatWorkingTable with no highlighted row.
+func RenderWorkingTable(w io.Writer, t Theme, rows []TableRow, totalDomains int) {
+	_, _ = io.WriteString(w, FormatWorkingTable(t, rows, totalDomains, -1))
+}
+
+type rowCellData struct {
+	text  string
+	fg    lipgloss.Color
+	bold  bool
+	align int // -1 left, 0 center, 1 right
+}
+
+func buildRowCellData(rowPos int, r TableRow, totalDomains int) [6]rowCellData {
 	tot := r.Total
 	if tot == 0 {
 		tot = totalDomains
 	}
-	idx := fitPlain(strconv.Itoa(r.Index), tableColWidths[0])
-	ip := fitPlain(r.IP, tableColWidths[1])
-	domainsPlain := fitPlain(fmt.Sprintf("%d/%d", r.Passed, tot), tableColWidths[2])
-	domainsStr := t.Secondary(domainsPlain)
+	domFG, domBold := colorSecondary, false
 	if r.Passed == tot && tot > 0 {
-		domainsStr = t.BoldWhite(domainsPlain)
+		domFG, domBold = colorWhite, true
 	}
-	return [6]string{
-		padLeft(t.Muted(idx), tableColWidths[0]),
-		padRight(t.BoldWhite(ip), tableColWidths[1]),
-		padLeft(domainsStr, tableColWidths[2]),
-		padLeft(formatLatency(t, r.Latency, r.LatencyFailed), tableColWidths[3]),
-		padCenter(formatMisc(t, r.MiscOK), tableColWidths[4]),
-		padRight(formatStatus(t, rowPos, r.Working), tableColWidths[5]),
+	latText := fitVisible(formatLatencyPlain(r.Latency, r.LatencyFailed), tableColWidths[3])
+	latFG := latencyColor(r.Latency, r.LatencyFailed)
+	miscText, miscFG := "—", colorMuted
+	if r.MiscOK {
+		miscText, miscFG = "✅", colorGreen
 	}
+	statText := fitVisible(formatStatusPlain(rowPos, r.Working), tableColWidths[5])
+	statFG := statusColor(rowPos, r.Working)
+	return [6]rowCellData{
+		{text: fitVisible(strconv.Itoa(r.Index), tableColWidths[0]), fg: colorMuted, align: 1},
+		{text: fitVisible(r.IP, tableColWidths[1]), fg: colorWhite, bold: true, align: -1},
+		{text: fitVisible(fmt.Sprintf("%d/%d", r.Passed, tot), tableColWidths[2]), fg: domFG, bold: domBold, align: 1},
+		{text: latText, fg: latFG, align: 1},
+		{text: miscText, fg: miscFG, align: 0},
+		{text: statText, fg: statFG, align: -1},
+	}
+}
+
+func alignPlain(s string, width, align int) string {
+	switch align {
+	case 1:
+		return padLeft(s, width)
+	case 0:
+		return padCenter(s, width)
+	default:
+		return padRight(s, width)
+	}
+}
+
+func formatDataRow(t Theme, rowPos int, r TableRow, totalDomains int) [6]string {
+	data := buildRowCellData(rowPos, r, totalDomains)
+	var cells [6]string
+	for i, c := range data {
+		cells[i] = alignPlain(t.renderFG(c.fg, c.bold, c.text), tableColWidths[i], c.align)
+	}
+	return cells
+}
+
+func writeSelectedTableRow(w io.Writer, t Theme, rowPos int, r TableRow, totalDomains int) {
+	data := buildRowCellData(rowPos, r, totalDomains)
+	var inner strings.Builder
+	inner.WriteString(t.renderRowCell(colorBrightGreen, true, "❯"))
+	sep := t.renderRowCell(colorMuted, false, tableColSpacing)
+	for i, c := range data {
+		if i > 0 {
+			inner.WriteString(sep)
+		}
+		padded := alignPlain(c.text, tableColWidths[i], c.align)
+		fg := c.fg
+		bold := c.bold
+		if i == 0 {
+			fg = colorBrightGreen
+			bold = true
+		}
+		inner.WriteString(t.renderRowCell(fg, bold, padded))
+	}
+	inner.WriteString(t.renderRowCell(colorMuted, false, " "))
+	fmt.Fprintf(w, "%s%s%s\n", t.Muted("│"), inner.String(), t.Muted("│"))
 }
 
 func formatLatencyPlain(d time.Duration, failed bool) string {
@@ -253,33 +362,37 @@ func formatLatencyPlain(d time.Duration, failed bool) string {
 	return fmt.Sprintf("%d мс", d.Milliseconds())
 }
 
-func formatLatency(t Theme, d time.Duration, failed bool) string {
-	s := fitPlain(formatLatencyPlain(d, failed), tableColWidths[3])
+func latencyColor(d time.Duration, failed bool) lipgloss.Color {
 	if failed {
-		return t.Red(s)
+		return colorRed
 	}
 	if d <= 0 {
-		return t.Muted(s)
+		return colorMuted
 	}
 	if d < 100*time.Millisecond {
-		return t.BrightGreen(s)
+		return colorBrightGreen
 	}
 	if d <= 200*time.Millisecond {
-		return t.Secondary(s)
+		return colorSecondary
 	}
-	return t.Amber(s)
+	return colorAmber
+}
+
+func formatLatency(t Theme, d time.Duration, failed bool) string {
+	s := fitVisible(formatLatencyPlain(d, failed), tableColWidths[3])
+	return t.renderFG(latencyColor(d, failed), false, s)
 }
 
 func formatMisc(t Theme, ok bool) string {
 	if ok {
-		return t.Green("✓")
+		return "✅"
 	}
 	return t.Muted("—")
 }
 
 func formatStatusPlain(rowPos int, working bool) string {
 	if working && rowPos == 0 {
-		return "★ Лучший"
+		return "🏆 Лучший"
 	}
 	if working {
 		return "● Работает"
@@ -287,29 +400,33 @@ func formatStatusPlain(rowPos int, working bool) string {
 	return "— Частичный"
 }
 
-func formatStatus(t Theme, rowPos int, working bool) string {
-	s := fitPlain(formatStatusPlain(rowPos, working), tableColWidths[5])
+func statusColor(rowPos int, working bool) lipgloss.Color {
 	if working && rowPos == 0 {
-		return t.BrightGreen(s)
+		return colorBrightGreen
 	}
 	if working {
-		return t.Secondary(s)
+		return colorSecondary
 	}
-	return t.Muted(s)
+	return colorMuted
+}
+
+func formatStatus(t Theme, rowPos int, working bool) string {
+	s := fitVisible(formatStatusPlain(rowPos, working), tableColWidths[5])
+	return t.renderFG(statusColor(rowPos, working), false, s)
 }
 
 func writeTableRow(w io.Writer, t Theme, cells [6]string) {
 	line := strings.Join(cells[:], tableColSpacing)
-	_, _ = fmt.Fprintf(w, "%s %s %s\n", t.Muted("│"), line, t.Muted("│"))
+	fmt.Fprintf(w, "%s %s %s\n", t.Muted("│"), line, t.Muted("│"))
 }
 
 func writeBoxTop(w io.Writer, t Theme, title string, innerWidth int) {
-	title = fitPlain(title, innerWidth-4)
+	title = fitVisible(title, innerWidth-4)
 	dashes := innerWidth - VisibleWidth(title) - 3
 	if dashes < 1 {
 		dashes = 1
 	}
-	_, _ = fmt.Fprintf(w, "%s %s %s\n",
+	fmt.Fprintf(w, "%s %s %s\n",
 		t.Muted("╭─"),
 		t.BoldWhite(title),
 		t.Muted(strings.Repeat("─", dashes)+"╮"),
@@ -317,22 +434,32 @@ func writeBoxTop(w io.Writer, t Theme, title string, innerWidth int) {
 }
 
 func writeBoxSep(w io.Writer, t Theme, innerWidth int) {
-	_, _ = fmt.Fprintf(w, "%s\n", t.Muted("├"+strings.Repeat("─", innerWidth)+"┤"))
+	fmt.Fprintf(w, "%s\n", t.Muted("├"+strings.Repeat("─", innerWidth)+"┤"))
 }
 
 func writeBoxBottom(w io.Writer, t Theme, innerWidth int) {
-	_, _ = fmt.Fprintf(w, "%s\n", t.Muted("╰"+strings.Repeat("─", innerWidth)+"╯"))
+	fmt.Fprintf(w, "%s\n", t.Muted("╰"+strings.Repeat("─", innerWidth)+"╯"))
 }
 
-func fitPlain(s string, width int) string {
-	if width <= 0 {
+func fitVisible(s string, width int) string {
+	if width <= 0 || s == "" {
 		return ""
 	}
-	runes := []rune(s)
-	if len(runes) <= width {
-		return s
+	plain := StripANSI(s)
+	if lipgloss.Width(plain) <= width {
+		return plain
 	}
-	return string(runes[:width])
+	var b strings.Builder
+	cur := 0
+	for _, r := range plain {
+		rw := lipgloss.Width(string(r))
+		if cur+rw > width {
+			break
+		}
+		b.WriteRune(r)
+		cur += rw
+	}
+	return b.String()
 }
 
 func padRight(s string, width int) string {
@@ -373,17 +500,17 @@ func RenderSelectPrompt(w io.Writer, t Theme, count int) {
 
 // RenderSummary prints a left-accent summary block (#1DB954 for success, #F15E6C for error).
 func RenderSummary(w io.Writer, t Theme, title, elapsed string, lines []string, isError bool) {
-	bar := t.Green("┃")
-	icon := t.Green("✓")
+	barColor := colorGreen
+	icon := "✅"
 	if isError {
-		bar = t.Red("┃")
-		icon = t.Red("✗")
+		barColor = colorRed
+		icon = t.Red("✖")
 	}
 	header := icon + " " + t.BoldWhite(title)
 	if elapsed != "" {
 		header += "  " + t.Muted(elapsed)
 	}
-	writeAccentBlock(w, t, bar, header, lines)
+	writeAccentBlock(w, t, barColor, header, lines)
 }
 
 // RenderFooter delegates to RenderSummary for success summaries.
@@ -393,13 +520,12 @@ func RenderFooter(w io.Writer, t Theme, title, elapsed string, details []string)
 
 // RenderEmptyState prints an amber-accent empty state with actionable recovery hints.
 func RenderEmptyState(w io.Writer, t Theme, title string, hints []string) {
-	bar := t.Amber("┃")
 	header := t.Amber("▲") + " " + t.BoldWhite(title)
 	formatted := make([]string, len(hints))
 	for i, h := range hints {
 		formatted[i] = fmt.Sprintf("%d. %s", i+1, h)
 	}
-	writeAccentBlock(w, t, bar, header, formatted)
+	writeAccentBlock(w, t, colorAmber, header, formatted)
 }
 
 // RenderPermissionNotice explains why Windows UAC elevation is needed for action.
@@ -407,18 +533,27 @@ func RenderPermissionNotice(w io.Writer, t Theme, action string) {
 	if action == "" {
 		action = "изменение системного файла hosts"
 	}
-	bar := t.Amber("┃")
 	header := t.Amber("▲") + " " + t.BoldWhite("Требуются права администратора")
 	lines := []string{
 		"Для действия «" + action + "» Windows запросит UAC.",
 		"Проверка IP и статус работают без прав администратора.",
 	}
-	writeAccentBlock(w, t, bar, header, lines)
+	writeAccentBlock(w, t, colorAmber, header, lines)
 }
 
-func writeAccentBlock(w io.Writer, t Theme, bar, header string, lines []string) {
-	_, _ = fmt.Fprintf(w, "%s  %s\n", bar, header)
+func writeAccentBlock(w io.Writer, t Theme, barColor lipgloss.Color, header string, lines []string) {
+	all := make([]string, 0, len(lines)+1)
+	all = append(all, header)
 	for _, line := range lines {
-		_, _ = fmt.Fprintf(w, "%s  %s\n", bar, t.Secondary(line))
+		all = append(all, t.Secondary(line))
 	}
+	writeBorderBlock(w, t, barColor, all)
+}
+
+func writeBorderBlock(w io.Writer, t Theme, barColor lipgloss.Color, lines []string) {
+	blockStyle := t.renderer().NewStyle().
+		Border(lipgloss.ThickBorder(), false, false, false, true).
+		BorderForeground(barColor).
+		PaddingLeft(2)
+	_, _ = io.WriteString(w, blockStyle.Render(strings.Join(lines, "\n"))+"\n")
 }

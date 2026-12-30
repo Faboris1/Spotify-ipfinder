@@ -2,29 +2,11 @@ package ui
 
 import (
 	"bytes"
-	"runtime"
+	"context"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
 
 func TestStripANSIAndVisibleWidth(t *testing.T) {
 	color := Theme{Color: true}
@@ -36,8 +18,10 @@ func TestStripANSIAndVisibleWidth(t *testing.T) {
 		{name: "empty", in: "", want: 0},
 		{name: "ascii", in: "hello", want: 5},
 		{name: "cyrillic", in: "Рабочие IP", want: 10},
-		{name: "symbols and box", in: "╭─●✓★›┃▲│╰╯█░─", want: 14},
-		{name: "colored text", in: color.BrightGreen("★ Лучший"), want: 8},
+		{name: "symbols and box", in: "╭─●✔✖›┃▲│╰╯█░─", want: 14},
+		{name: "trophy emoji best", in: color.BrightGreen("🏆 Лучший"), want: 9},
+		{name: "check emoji", in: "✅", want: 2},
+		{name: "chevron", in: "❯", want: 1},
 		{name: "nested colors", in: color.BoldWhite("v1.2.0") + " " + color.Secondary("привет"), want: 13},
 	}
 
@@ -54,6 +38,27 @@ func TestStripANSIAndVisibleWidth(t *testing.T) {
 	}
 	if got := StripANSI("plain"); got != "plain" {
 		t.Errorf("StripANSI(plain) = %q; want %q", got, "plain")
+	}
+}
+
+func TestFitVisible(t *testing.T) {
+	if got := fitVisible("abc", 0); got != "" {
+		t.Errorf("fitVisible zero width = %q; want empty", got)
+	}
+	if got := fitVisible("", 5); got != "" {
+		t.Errorf("fitVisible empty = %q; want empty", got)
+	}
+	if got := fitVisible("🏆 Лучший", 9); got != "🏆 Лучший" {
+		t.Errorf("fitVisible exact = %q; want 🏆 Лучший", got)
+	}
+	if got := fitVisible("🏆🏆🏆", 5); got != "🏆🏆" {
+		t.Errorf("fitVisible emoji clamp = %q (w=%d); want 🏆🏆", got, VisibleWidth(got))
+	}
+	if got := fitVisible("🏆", 1); got != "" {
+		t.Errorf("fitVisible narrow emoji = %q; want empty", got)
+	}
+	if got := fitVisible(Theme{Color: true}.Green("abcdef"), 3); got != "abc" {
+		t.Errorf("fitVisible ansi = %q; want abc", got)
 	}
 }
 
@@ -103,29 +108,32 @@ func TestNewThemeNoColorEnv(t *testing.T) {
 func TestThemeColorCodes(t *testing.T) {
 	color := Theme{Color: true}
 	checks := []struct {
-		name string
-		got  string
-		want string
+		name  string
+		got   string
+		token string
 	}{
-		{"Green", color.Green("ok"), "\x1b[38;2;29;185;84mok\x1b[0m"},
-		{"BrightGreen", color.BrightGreen("ok"), "\x1b[38;2;30;215;96mok\x1b[0m"},
+		{"Green", color.Green("ok"), "38;2;29;185;84"},
+		{"BrightGreen", color.BrightGreen("ok"), "38;2;30;215;96"},
 		{"Bold", color.Bold("ok"), "\x1b[1mok\x1b[0m"},
-		{"BoldWhite", color.BoldWhite("ok"), "\x1b[1;38;2;255;255;255mok\x1b[0m"},
-		{"Secondary", color.Secondary("ok"), "\x1b[38;2;179;179;179mok\x1b[0m"},
-		{"Muted", color.Muted("ok"), "\x1b[38;2;122;130;136mok\x1b[0m"},
-		{"Amber", color.Amber("ok"), "\x1b[38;2;245;158;11mok\x1b[0m"},
-		{"Red", color.Red("ok"), "\x1b[38;2;241;94;108mok\x1b[0m"},
-		{"boldGreen", color.boldGreen("[1]"), "\x1b[1;38;2;29;185;84m[1]\x1b[0m"},
-		{"AccentDot", color.AccentDot(), "\x1b[38;2;29;185;84m●\x1b[0m"},
-		{"MutedDot", color.MutedDot(), "\x1b[38;2;122;130;136m●\x1b[0m"},
+		{"BoldWhite", color.BoldWhite("ok"), "38;2;255;255;255"},
+		{"Secondary", color.Secondary("ok"), "38;2;179;179;179"},
+		{"Muted", color.Muted("ok"), "38;2;121;130;136"},
+		{"Amber", color.Amber("ok"), "38;2;245;158;11"},
+		{"Red", color.Red("ok"), "38;2;241;94;108"},
+		{"boldGreen", color.boldGreen("[1]"), "38;2;29;185;84"},
+		{"AccentDot", color.AccentDot(), "38;2;29;185;84"},
+		{"MutedDot", color.MutedDot(), "38;2;121;130;136"},
 	}
 	for _, c := range checks {
-		if c.got != c.want {
-			t.Errorf("%s = %q; want %q", c.name, c.got, c.want)
+		if !strings.Contains(c.got, c.token) {
+			t.Errorf("%s = %q; want token %q", c.name, c.got, c.token)
 		}
 	}
 
 	plain := Theme{Color: false}
+	if plain.renderer() != asciiRenderer || color.renderer() != trueColorRenderer {
+		t.Error("Theme.renderer() returned unexpected singleton")
+	}
 	if got := plain.Secondary("ok"); got != "ok" {
 		t.Errorf("plain Secondary = %q; want ok", got)
 	}
@@ -137,6 +145,9 @@ func TestThemeColorCodes(t *testing.T) {
 	}
 	if got := color.Green(""); got != "" {
 		t.Errorf("color Green empty = %q; want empty", got)
+	}
+	if got := color.Bold(""); got != "" {
+		t.Errorf("color Bold empty = %q; want empty", got)
 	}
 }
 
@@ -164,7 +175,7 @@ func TestPlainModeZeroEscapeBytes(t *testing.T) {
 	var buf bytes.Buffer
 
 	RenderHeader(&buf, plain, "Spotify-ipfinder", "v1.2.0", "")
-	RenderHeader(&buf, plain, "Spotify-ipfinder", "v1.2.0", "Активен: 37.221.93.128 · 17 доменов · Обложки ✓")
+	RenderHeader(&buf, plain, "Spotify-ipfinder", "v1.2.0", "Активен: 37.221.93.128 · 17 доменов · Обложки ✅")
 	RenderMenu(&buf, plain, sampleMenuItems())
 	RenderStatus(&buf, plain, StatusInfo{Active: true, IP: "37.221.93.128", DomainCount: 17, HasLikedCover: true, HasOrigBackup: true, SpotifyRunning: true, SavedIPCount: 24})
 	RenderStatus(&buf, plain, StatusInfo{})
@@ -173,6 +184,7 @@ func TestPlainModeZeroEscapeBytes(t *testing.T) {
 	RenderStepErr(&buf, plain, "Ошибка")
 	RenderStepInfo(&buf, plain, "Режим", "быстрый")
 	RenderWorkingTable(&buf, plain, sampleRows(), 15)
+	_, _ = buf.WriteString(FormatWorkingTable(plain, sampleRows(), 15, 0))
 	RenderPrompt(&buf, plain, "Введите адрес:")
 	RenderSelectPrompt(&buf, plain, 12)
 	RenderSummary(&buf, plain, "Готово", "9.8s", []string{"IP: 104.199.65.1", "Доменов: 15"}, false)
@@ -181,13 +193,10 @@ func TestPlainModeZeroEscapeBytes(t *testing.T) {
 	RenderEmptyState(&buf, plain, "IP не найдены", []string{"Проверьте интернет", "Обновите список ips.txt"})
 	RenderPermissionNotice(&buf, plain, "запись в hosts")
 	RenderPermissionNotice(&buf, plain, "")
-
-	sp := NewSpinner(&buf, plain, "Проверка")
-	sp.Start()
-	sp.Update(5, 10, "3 живых")
-	sp.Success("Проверка", "3 живых", "1.2s")
-	sp.Fail("Ошибка", "таймаут")
-	sp.Stop()
+	_ = RunStep(context.Background(), &buf, plain, "Проверка", func(_ context.Context, rep StepReporter) (StepOutcome, error) {
+		rep.Update(5, 10, "3 живых")
+		return StepOutcome{Summary: "3 живых", Elapsed: "1.2s"}, nil
+	})
 
 	if strings.ContainsRune(buf.String(), '\x1b') {
 		t.Errorf("plain mode output contains ESC byte:\n%q", buf.String())
@@ -201,23 +210,26 @@ func TestColorModeWCAGTokens(t *testing.T) {
 	RenderHeader(&buf, color, "Spotify-ipfinder", "v1.2.0", "Активен: 37.221.93.128")
 	RenderMenu(&buf, color, sampleMenuItems())
 	RenderStatus(&buf, color, StatusInfo{Active: true, IP: "37.221.93.128", DomainCount: 17, HasLikedCover: true, HasOrigBackup: true, SpotifyRunning: true, SavedIPCount: 10})
-	RenderWorkingTable(&buf, color, sampleRows(), 15)
+	_, _ = buf.WriteString(FormatWorkingTable(color, sampleRows(), 15, 0))
 	RenderSummary(&buf, color, "Готово", "9.8s", []string{"Применено в hosts"}, false)
 	RenderSummary(&buf, color, "Ошибка", "1.2s", []string{"Нет доступа"}, true)
 	RenderEmptyState(&buf, color, "Пусто", []string{"Шаг 1"})
 	RenderPermissionNotice(&buf, color, "обновление hosts")
 	RenderSelectPrompt(&buf, color, 5)
 	RenderStepWarn(&buf, color, "Медленный отклик")
+	RenderStepOK(&buf, color, "DNS", "сброшен", "0.1s")
+	RenderStepErr(&buf, color, "Сбой")
 
 	out := buf.String()
 	for _, token := range []string{
 		"38;2;29;185;84",   // Green #1DB954
 		"38;2;30;215;96",   // BrightGreen #1ED760
 		"38;2;241;94;108",  // Red #F15E6C
-		"38;2;122;130;136", // Muted #7A8288
+		"38;2;121;130;136", // Muted #7A8288 (termenv float rounding)
 		"38;2;179;179;179", // Secondary #B3B3B3
 		"38;2;245;158;11",  // Amber #F59E0B
-		"1;38;2;255;255;255",
+		"38;2;255;255;255", // BoldWhite #FFFFFF
+		"48;2;26;46;34",    // Selected row bg #1A2E22
 	} {
 		if !strings.Contains(out, token) {
 			t.Errorf("color mode output missing WCAG token %q", token)
@@ -262,7 +274,7 @@ func TestFormatLatencyThresholds(t *testing.T) {
 		{"200ms is Secondary", 200 * time.Millisecond, false, "38;2;179;179;179"},
 		{"201ms is Amber", 201 * time.Millisecond, false, "38;2;245;158;11"},
 		{"failed is Red", 50 * time.Millisecond, true, "38;2;241;94;108"},
-		{"zero is Muted", 0, false, "38;2;122;130;136"},
+		{"zero is Muted", 0, false, "38;2;121;130;136"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -275,7 +287,6 @@ func TestFormatLatencyThresholds(t *testing.T) {
 }
 
 func TestWorkingTableExact64Cols(t *testing.T) {
-	const tcpCaption = "Пинг — медиана TCP-подключения (3 замера) поверх HTTPS"
 	modes := []struct {
 		name  string
 		theme Theme
@@ -284,35 +295,48 @@ func TestWorkingTableExact64Cols(t *testing.T) {
 		{name: "color", theme: Theme{Color: true}},
 	}
 	for _, m := range modes {
-		t.Run("rows_"+m.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			RenderWorkingTable(&buf, m.theme, sampleRows(), 15)
-			out := buf.String()
-			assertWidth64(t, "rows_"+m.name, out)
-			plain := StripANSI(out)
-			for _, want := range []string{"#", "Обложки", "★ Лучший", "● Работает", "— Частичный", "<1 мс", "ошибка", tcpCaption} {
-				if !strings.Contains(plain, want) {
-					t.Errorf("table missing %q:\n%s", want, plain)
+		for _, sel := range []int{-1, 0, 2} {
+			name := m.name + "_sel" + string(rune('0'+sel+1))
+			t.Run(name, func(t *testing.T) {
+				out := FormatWorkingTable(m.theme, sampleRows(), 15, sel)
+				assertWidth64(t, name, out)
+				plain := StripANSI(out)
+				for _, want := range []string{"#", "Обложки", "🏆 Лучший", "✅", "● Работает", "— Частичный", "<1 мс", "ошибка", tcpCaption} {
+					if !strings.Contains(plain, want) {
+						t.Errorf("table missing %q:\n%s", want, plain)
+					}
 				}
-			}
-			for _, forbidden := range []string{"№", "misc.scdn"} {
-				if strings.Contains(plain, forbidden) {
-					t.Errorf("table contains deprecated glyph/label %q:\n%s", forbidden, plain)
+				if sel >= 0 && !strings.Contains(plain, "❯") {
+					t.Errorf("selected table missing ❯ marker:\n%s", plain)
 				}
-			}
-			lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
-			lastLine := lines[len(lines)-1]
-			prevLine := StripANSI(lines[len(lines)-2])
-			if !strings.HasPrefix(prevLine, "╰") {
-				t.Errorf("expected box bottom line before caption, got %q", prevLine)
-			}
-			if !strings.Contains(StripANSI(lastLine), tcpCaption) {
-				t.Errorf("expected TCP caption on line after ╰, got %q", lastLine)
-			}
-			if m.theme.Color && !strings.Contains(lastLine, "38;2;122;130;136") {
-				t.Errorf("expected muted ANSI color on TCP caption, got %q", lastLine)
-			}
-		})
+				if sel == -1 && strings.Contains(plain, "❯") {
+					t.Errorf("unselected table must not contain ❯:\n%s", plain)
+				}
+				if sel >= 0 && m.theme.Color && !strings.Contains(out, "48;2;26;46;34") {
+					t.Errorf("selected color table missing #1A2E22 background:\n%q", out)
+				}
+				if !m.theme.Color && strings.ContainsRune(out, '\x1b') {
+					t.Errorf("plain table contains ESC byte:\n%q", out)
+				}
+				for _, forbidden := range []string{"№", "misc.scdn", "★ Лучший"} {
+					if strings.Contains(plain, forbidden) {
+						t.Errorf("table contains deprecated glyph/label %q:\n%s", forbidden, plain)
+					}
+				}
+				lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+				lastLine := lines[len(lines)-1]
+				prevLine := StripANSI(lines[len(lines)-2])
+				if !strings.HasPrefix(prevLine, "╰") {
+					t.Errorf("expected box bottom line before caption, got %q", prevLine)
+				}
+				if !strings.Contains(StripANSI(lastLine), tcpCaption) {
+					t.Errorf("expected TCP caption on line after ╰, got %q", lastLine)
+				}
+				if m.theme.Color && !strings.Contains(lastLine, "38;2;121;130;136") {
+					t.Errorf("expected muted ANSI color on TCP caption, got %q", lastLine)
+				}
+			})
+		}
 
 		t.Run("empty_"+m.name, func(t *testing.T) {
 			var buf bytes.Buffer
@@ -367,7 +391,7 @@ func TestHeaderMenuStatusSummaryHelpers(t *testing.T) {
 		var buf bytes.Buffer
 		RenderMenu(&buf, color, sampleMenuItems())
 		out := buf.String()
-		if !strings.Contains(out, "\x1b[1;38;2;29;185;84m[1]\x1b[0m") {
+		if !strings.Contains(out, "38;2;29;185;84") || !strings.Contains(StripANSI(out), "[1]") {
 			t.Errorf("primary key missing bold green:\n%q", out)
 		}
 		if !strings.Contains(StripANSI(out), "\n\n  [0]") {
@@ -379,36 +403,45 @@ func TestHeaderMenuStatusSummaryHelpers(t *testing.T) {
 		var buf bytes.Buffer
 		RenderStatus(&buf, color, StatusInfo{Active: true, IP: "1.2.3.4", DomainCount: 17, HasLikedCover: true, HasOrigBackup: true, SpotifyRunning: true, SavedIPCount: 9})
 		plain := StripANSI(buf.String())
-		for _, want := range []string{"Активен · 1.2.3.4 (17 доменов)", "✓ Включены (misc.scdn.co)", "hosts.orig.backup", "9 IP в ips.txt", "● Запущен"} {
+		for _, want := range []string{"┃  ", "Активен · 1.2.3.4 (17 доменов)", "✅ Включены (misc.scdn.co)", "✅ hosts.orig.backup", "9 IP в ips.txt", "● Запущен"} {
 			if !strings.Contains(plain, want) {
 				t.Errorf("active status missing %q:\n%s", want, plain)
 			}
 		}
+		if strings.Contains(plain, "\u2714") || strings.Contains(plain, "\ufe0f") {
+			t.Errorf("active status must use ✅ without U+2714/U+FE0F:\n%q", plain)
+		}
+		assertBorderBlockNoTrailingEmpty(t, "active status", plain, 5)
 
 		buf.Reset()
 		RenderStatus(&buf, color, StatusInfo{})
 		plain = StripANSI(buf.String())
-		for _, want := range []string{"Стандартный (не изменён)", "— Не настроены", "Будет создана при применении", "0 IP в ips.txt", "○ Не запущен"} {
+		for _, want := range []string{"┃  ", "Стандартный (не изменён)", "— Не настроены", "Будет создана при применении", "0 IP в ips.txt", "○ Не запущен"} {
 			if !strings.Contains(plain, want) {
 				t.Errorf("inactive status missing %q:\n%s", want, plain)
 			}
 		}
+		assertBorderBlockNoTrailingEmpty(t, "inactive status", plain, 5)
 	})
 
 	t.Run("summary footer empty permission prompts steps", func(t *testing.T) {
 		var buf bytes.Buffer
 		RenderSummary(&buf, color, "ОК", "1.0s", []string{"Строка 1"}, false)
-		if !strings.Contains(buf.String(), color.Green("┃")) {
-			t.Errorf("success summary missing green accent bar")
+		plain := StripANSI(buf.String())
+		if !strings.Contains(buf.String(), "38;2;29;185;84") || !strings.Contains(plain, "┃  ✅ ОК") {
+			t.Errorf("unexpected success summary:\n%q", buf.String())
 		}
+		assertBorderBlockNoTrailingEmpty(t, "success summary", plain, 2)
 		buf.Reset()
 		RenderSummary(&buf, color, "Сбой", "0.2s", []string{"Причина"}, true)
-		if !strings.Contains(buf.String(), color.Red("┃")) {
-			t.Errorf("error summary missing red accent bar")
+		plain = StripANSI(buf.String())
+		if !strings.Contains(buf.String(), "38;2;241;94;108") || !strings.Contains(plain, "┃  ") || !strings.Contains(plain, "✖ Сбой") {
+			t.Errorf("unexpected error summary:\n%q", buf.String())
 		}
+		assertBorderBlockNoTrailingEmpty(t, "error summary", plain, 2)
 		buf.Reset()
 		RenderEmptyState(&buf, color, "Ничего не найдено", []string{"Проверьте сеть", "Повторите"})
-		if !strings.Contains(StripANSI(buf.String()), "1. Проверьте сеть") || !strings.Contains(buf.String(), color.Amber("┃")) {
+		if !strings.Contains(StripANSI(buf.String()), "1. Проверьте сеть") || !strings.Contains(buf.String(), "38;2;245;158;11") {
 			t.Errorf("unexpected empty state:\n%s", buf.String())
 		}
 		buf.Reset()
@@ -426,15 +459,28 @@ func TestHeaderMenuStatusSummaryHelpers(t *testing.T) {
 		if !strings.Contains(StripANSI(buf.String()), "▲ Внимание") {
 			t.Errorf("RenderStepWarn = %q", StripANSI(buf.String()))
 		}
+		buf.Reset()
+		RenderStepOK(&buf, color, "Шаг", "ок", "0.5s")
+		if plain = StripANSI(buf.String()); !strings.Contains(plain, "✅ Шаг") || strings.Contains(plain, "\u2714") || strings.Contains(plain, "\ufe0f") {
+			t.Errorf("RenderStepOK = %q", plain)
+		}
+		buf.Reset()
+		RenderStepErr(&buf, color, "Сбой")
+		if !strings.Contains(StripANSI(buf.String()), "✖ Сбой") {
+			t.Errorf("RenderStepErr = %q", StripANSI(buf.String()))
+		}
 	})
 
-	t.Run("secondary table status is calm gray not green", func(t *testing.T) {
+	t.Run("misc and status helpers", func(t *testing.T) {
+		if got := formatMisc(color, true); got != "✅" {
+			t.Errorf("formatMisc(true) = %q; want ✅", got)
+		}
+		if got := StripANSI(formatMisc(color, false)); got != "—" {
+			t.Errorf("formatMisc(false) = %q; want —", got)
+		}
 		got := formatStatus(color, 1, true)
 		if !strings.Contains(got, "38;2;179;179;179") || strings.Contains(got, "38;2;29;185;84") {
 			t.Errorf("row 2 working status should be Secondary, got %q", got)
-		}
-		if fitPlain("abc", 0) != "" {
-			t.Error("expected empty string for zero width")
 		}
 		var buf bytes.Buffer
 		writeBoxTop(&buf, Theme{}, "title", 2)
@@ -442,6 +488,18 @@ func TestHeaderMenuStatusSummaryHelpers(t *testing.T) {
 			t.Errorf("expected closing box corner, got %q", buf.String())
 		}
 	})
+}
+
+func assertBorderBlockNoTrailingEmpty(t *testing.T, name, plain string, wantLines int) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(plain, "\n"), "\n")
+	if len(lines) != wantLines {
+		t.Fatalf("%s: got %d lines, want %d:\n%q", name, len(lines), wantLines, plain)
+	}
+	last := strings.TrimSpace(strings.TrimPrefix(lines[len(lines)-1], "┃"))
+	if last == "" {
+		t.Errorf("%s: last line is an empty bordered line: %q", name, lines[len(lines)-1])
+	}
 }
 
 func TestRenderProgressBarBounds(t *testing.T) {
@@ -466,71 +524,4 @@ func TestRenderProgressBarBounds(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestSpinnerAnimatedLifecycleNoLeak(t *testing.T) {
-	before := runtime.NumGoroutine()
-	buf := &syncBuffer{}
-	theme := Theme{Color: true, Animate: true}
-	sp := NewSpinner(buf, theme, "Сканирование")
-	sp.interval = 10 * time.Millisecond
-
-	sp.Start()
-	sp.Start()
-	sp.Update(5, 10, "2 живых")
-	time.Sleep(45 * time.Millisecond)
-	sp.Success("Сканирование", "2 живых", "0.1s")
-	sp.Stop()
-	sp.Stop()
-
-	if defaultBarWidth != 20 {
-		t.Errorf("defaultBarWidth = %d; want 20", defaultBarWidth)
-	}
-	out := buf.String()
-	foundBraille := false
-	for _, frame := range spinnerFrames {
-		if strings.Contains(out, frame) {
-			foundBraille = true
-			break
-		}
-	}
-	if !foundBraille {
-		t.Errorf("expected Braille spinner frame in output: %q", out)
-	}
-	if !strings.Contains(StripANSI(out), strings.Repeat("█", 10)+strings.Repeat("░", 10)) {
-		t.Errorf("expected 20-cell progress bar in output: %q", StripANSI(out))
-	}
-	if !strings.Contains(out, "\r\x1b[2K") {
-		t.Errorf("expected line clear sequence: %q", out)
-	}
-	if !strings.Contains(StripANSI(out), "✓ Сканирование") {
-		t.Errorf("expected success line: %q", StripANSI(out))
-	}
-	time.Sleep(15 * time.Millisecond)
-	if after := runtime.NumGoroutine(); after > before {
-		t.Errorf("goroutine leak: before=%d after=%d", before, after)
-	}
-}
-
-func TestSpinnerFailAndPlainStop(t *testing.T) {
-	buf := &syncBuffer{}
-	theme := Theme{Color: true, Animate: true}
-	sp := NewSpinner(buf, theme, "Запрос")
-	sp.interval = 10 * time.Millisecond
-
-	sp.Start()
-	time.Sleep(25 * time.Millisecond)
-	sp.Fail("Запрос", "не удалось")
-	sp.Stop()
-
-	out := StripANSI(buf.String())
-	if !strings.Contains(out, "✗ Запрос") || !strings.Contains(out, "не удалось") {
-		t.Errorf("expected fail line in output: %q", out)
-	}
-
-	var plainBuf bytes.Buffer
-	plainSp := NewSpinner(&plainBuf, Theme{}, "Тихо")
-	plainSp.Start()
-	plainSp.Stop()
-	plainSp.Stop()
 }

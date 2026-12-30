@@ -31,7 +31,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
 
       - name: Verify release tag ref
         shell: bash
@@ -78,7 +78,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
 
       - name: Resolve and verify release tag
         id: meta

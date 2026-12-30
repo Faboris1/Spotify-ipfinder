@@ -22,7 +22,7 @@ Spotify-ipfinder pulls candidate IPv4 addresses from 7 public GitHub hosts lists
 
 ## Install
 
-Download `Spotify-ipfinder.exe` from [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) and double-click it. It opens a simple menu, asks for administrator rights only when applying or restoring `hosts`, and offers to restart Spotify afterward.
+Download `Spotify-ipfinder.exe` from [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) and double-click it. It opens a simple menu with arrow-key navigation, asks for administrator rights only when applying or restoring `hosts`, and offers to restart Spotify afterward.
 
 Or install with Go (requires Go 1.27.5+):
 
@@ -34,7 +34,7 @@ go install github.com/Faboris1/Spotify-ipfinder/cmd/Spotify-ipfinder@latest
 <summary>Build from source</summary>
 
 ```powershell
-go build -trimpath -ldflags="-s -w -X main.appVersion=1.0.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
+go build -trimpath -ldflags="-s -w -X main.appVersion=1.1.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
 go test ./...
 ```
 

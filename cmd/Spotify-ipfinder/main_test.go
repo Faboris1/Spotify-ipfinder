@@ -75,6 +75,10 @@ func newTestDeps(t *testing.T) (deps, *bytes.Buffer, *bytes.Buffer) {
 				},
 			}, nil
 		},
+		runStep:       ui.RunStep,
+		runMenu:       ui.RunMenu,
+		runSelectIP:   ui.RunSelectIP,
+		runConfirm:    ui.RunConfirm,
 		saveIPs:       func(string, []string, []string, bool) error { return nil },
 		writeResults:  func(string, time.Time, []storage.ResultEntry, int, int) error { return nil },
 		updateHosts:   func(string, string, string, []string, []string) error { return nil },
@@ -212,7 +216,7 @@ func TestStatusModeAndHeaderFormatting(t *testing.T) {
 		out := stdout.String()
 		assertNoANSI(t, "status stdout", out)
 		assertNoANSI(t, "status stderr", stderr.String())
-		for _, want := range []string{"Активен: 37.221.93.128 · 17 доменов · Обложки ✓", "hosts.orig.backup", "1 IP в ips.txt", "Запущен"} {
+		for _, want := range []string{"Активен: 37.221.93.128 · 17 доменов · Обложки ✅", "hosts.orig.backup", "1 IP в ips.txt", "Запущен"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("status output missing %q:\n%s", want, out)
 			}
@@ -464,7 +468,7 @@ func TestToResultEntriesFilterAndTableRows(t *testing.T) {
 	ui.RenderWorkingTable(&buf, ui.Theme{}, rows, 18)
 	out := buf.String()
 	assertNoANSI(t, "plain table", out)
-	for _, want := range []string{"Обложки", "★ Лучший", "● Работает", "1.1.1.1", "2.2.2.2", "ошибка"} {
+	for _, want := range []string{"Обложки", "🏆 Лучший", "● Работает", "1.1.1.1", "2.2.2.2", "ошибка"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("table missing %q:\n%s", want, out)
 		}
@@ -536,7 +540,10 @@ func TestRunVersionHelpAndElevation(t *testing.T) {
 		t.Fatalf("version exit code = %d, want 0", code)
 	}
 	assertNoANSI(t, "version", stdout.String())
-	if !strings.Contains(stdout.String(), appName) || !strings.Contains(stdout.String(), appVersion) {
+	if appVersion != "1.1.0" {
+		t.Fatalf("appVersion = %q, want 1.1.0", appVersion)
+	}
+	if !strings.Contains(stdout.String(), appName) || !strings.Contains(stdout.String(), "v1.1.0") {
 		t.Fatalf("unexpected version output: %q", stdout.String())
 	}
 
@@ -584,7 +591,7 @@ func TestRunCheckAutoAndInteractive(t *testing.T) {
 		out := stdout.String()
 		assertNoANSI(t, "check stdout", out)
 		assertNoANSI(t, "check stderr", stderr.String())
-		for _, want := range []string{"Источники", "Кандидаты", "Доступность", "Домены и обложки", "Отчёт", "results.txt", "★ Лучший", "не изменены"} {
+		for _, want := range []string{"Источники", "Кандидаты", "Доступность", "Домены и обложки", "Отчёт", "results.txt", "🏆 Лучший", "не изменены"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("check output missing %q:\n%s", want, out)
 			}
@@ -827,7 +834,7 @@ func TestMaybePauseDefaultDepsAndResolveBaseDir(t *testing.T) {
 
 	cfg := config{Concurrency: 4, Timeout: 2 * time.Second, MinPass: 9, NoColor: true}
 	d := defaultDeps(cfg)
-	if d.theme.Color || d.theme.Animate || d.readStatus == nil || d.relaunchWithArgs == nil || d.spotifyRunning == nil || d.restartSpotify == nil || d.isInputTTY == nil {
+	if d.theme.Color || d.theme.Animate || d.readStatus == nil || d.relaunchWithArgs == nil || d.spotifyRunning == nil || d.restartSpotify == nil || d.isInputTTY == nil || d.runStep == nil || d.runMenu == nil || d.runSelectIP == nil || d.runConfirm == nil {
 		t.Fatalf("defaultDeps missing fields: %+v", d)
 	}
 	if makeProber(cfg, nil, nil) == nil {

@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
 
       - name: Check formatting (gofmt)
         shell: bash
@@ -93,14 +93,20 @@ jobs:
           go build -o "$out" ./cmd/Spotify-ipfinder
           rm -f "$out"
 
-      - name: Verify stdlib-only go.mod
+      - name: Verify go.mod hygiene
         shell: bash
         run: |
-          if grep -Eq '^[[:space:]]*(require|replace)([[:space:]]|\(|$)' go.mod; then
-            echo "go.mod must not declare external dependencies or replace directives (stdlib only):" >&2
-            grep -En '^[[:space:]]*(require|replace)([[:space:]]|\(|$)' go.mod >&2
+          set -euo pipefail
+          if grep -Eq '^[[:space:]]*replace([[:space:]]|\(|$)' go.mod; then
+            echo "go.mod must not declare replace directives:" >&2
+            grep -En '^[[:space:]]*replace([[:space:]]|\(|$)' go.mod >&2
             exit 1
           fi
+          if [ ! -f go.sum ]; then
+            echo "go.sum is missing" >&2
+            exit 1
+          fi
+          go mod verify
 
       - name: Validate preview PNG and LICENSE
         if: runner.os == 'Linux'

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -26,7 +25,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/ui"
 )
 
-var appVersion = "1.0.0"
+var appVersion = "1.1.0"
 
 var errEmptyState = errors.New("empty state")
 
@@ -60,6 +59,10 @@ type config struct {
 
 type stage1Func func(ctx context.Context, ips []string, onProgress func(done, total, alive int)) ([]string, error)
 type fullCheckFunc func(ctx context.Context, aliveIPs []string, checks []domains.DomainCheck, onProgress func(done, total int)) ([]probe.IPResult, error)
+type runStepFunc func(ctx context.Context, out io.Writer, t ui.Theme, label string, work func(ctx context.Context, rep ui.StepReporter) (ui.StepOutcome, error)) error
+type runMenuFunc func(ctx context.Context, in io.Reader, out io.Writer, t ui.Theme, appName, version, statusLine string, items []ui.MenuItem) (string, error)
+type runSelectIPFunc func(ctx context.Context, in io.Reader, out io.Writer, t ui.Theme, rows []ui.TableRow, totalDomains int) (int, error)
+type runConfirmFunc func(ctx context.Context, in io.Reader, out io.Writer, t ui.Theme, prompt string, defaultYes bool) (bool, error)
 
 type deps struct {
 	baseDir          string
@@ -77,6 +80,10 @@ type deps struct {
 	fetchOnlineIPs   func(ctx context.Context, urls []string, client *http.Client, concurrency int) ([]string, []string)
 	checkStage1      stage1Func
 	fullCheck        fullCheckFunc
+	runStep          runStepFunc
+	runMenu          runMenuFunc
+	runSelectIP      runSelectIPFunc
+	runConfirm       runConfirmFunc
 	saveIPs          func(path string, existing, working []string, pruneDead bool) error
 	writeResults     func(path string, generatedAt time.Time, results []storage.ResultEntry, totalDomains int, minPass int) error
 	updateHosts      func(hostsPath, backupDir, ip string, passedDomains, managedHosts []string) error
@@ -121,6 +128,10 @@ func defaultDeps(cfg config) deps {
 		fullCheck: func(ctx context.Context, alive []string, checks []domains.DomainCheck, onProgress func(done, total int)) ([]probe.IPResult, error) {
 			return makeProber(cfg, nil, onProgress).FullCheck(ctx, alive, checks)
 		},
+		runStep:       ui.RunStep,
+		runMenu:       ui.RunMenu,
+		runSelectIP:   ui.RunSelectIP,
+		runConfirm:    ui.RunConfirm,
 		saveIPs:       storage.SaveIPs,
 		writeResults:  storage.WriteResults,
 		updateHosts:   hosts.Update,
@@ -270,7 +281,7 @@ func formatHeaderStatus(info ui.StatusInfo) string {
 	}
 	cover := "Обложки —"
 	if info.HasLikedCover {
-		cover = "Обложки ✓"
+		cover = "Обложки ✅"
 	}
 	return fmt.Sprintf("Активен: %s · %d доменов · %s", info.IP, info.DomainCount, cover)
 }
@@ -342,103 +353,6 @@ func toTableRows(working []probe.IPResult, totalDomains, minPass int) []ui.Table
 	return rows
 }
 
-type readLineResult struct {
-	line string
-	err  error
-}
-
-func asBufReader(r io.Reader) *bufio.Reader {
-	if br, ok := r.(*bufio.Reader); ok {
-		return br
-	}
-	return bufio.NewReader(r)
-}
-
-func readLineCtx(ctx context.Context, br *bufio.Reader) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	ch := make(chan readLineResult, 1)
-	go func() {
-		line, err := br.ReadString('\n')
-		ch <- readLineResult{line: line, err: err}
-	}()
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case res := <-ch:
-		return res.line, res.err
-	}
-}
-
-func selectIP(ctx context.Context, r io.Reader, w io.Writer, theme ui.Theme, working []probe.IPResult) (probe.IPResult, error) {
-	if len(working) == 0 {
-		return probe.IPResult{}, errors.New("нет рабочих IP для выбора")
-	}
-	br := asBufReader(r)
-	for attempt := 0; attempt < maxSelectTries; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return probe.IPResult{}, err
-		}
-		fmt.Fprintln(w)
-		ui.RenderSelectPrompt(w, theme, len(working))
-		line, err := readLineCtx(ctx, br)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return probe.IPResult{}, fmt.Errorf("чтение выбора: %w", err)
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			if errors.Is(err, io.EOF) {
-				return probe.IPResult{}, errors.New("ввод завершён (EOF) без выбора IP; используйте --auto для автоматического режима")
-			}
-			return working[0], nil
-		}
-		idx, convErr := strconv.Atoi(trimmed)
-		if convErr == nil && idx >= 1 && idx <= len(working) {
-			return working[idx-1], nil
-		}
-		ui.RenderStepWarn(w, theme, fmt.Sprintf("Неверный ввод %q: введите число от 1 до %d.", trimmed, len(working)))
-		if errors.Is(err, io.EOF) {
-			return probe.IPResult{}, errors.New("некорректный выбор IP до завершения ввода")
-		}
-	}
-	return probe.IPResult{}, fmt.Errorf("превышено число попыток выбора (%d)", maxSelectTries)
-}
-
-func doSpotifyRestart(ctx context.Context, d deps) string {
-	if err := d.restartSpotify(ctx); err != nil {
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Не удалось перезапустить Spotify: %v", err))
-		return "Spotify: перезапустите вручную"
-	}
-	ui.RenderStepOK(d.stdout, d.theme, "Spotify", "перезапущен", "")
-	return "Spotify перезапущен"
-}
-
-func maybeRestartSpotify(ctx context.Context, cfg config, d deps) string {
-	if !d.spotifyRunning() {
-		return ""
-	}
-	if cfg.RestartSpotify {
-		return doSpotifyRestart(ctx, d)
-	}
-	const reminder = "Перезапустите Spotify, чтобы изменения вступили в силу"
-	if !d.isInputTTY() || cfg.Auto {
-		return reminder
-	}
-	ui.RenderPrompt(d.stdout, d.theme, "Перезапустить Spotify сейчас? [Y/n]:")
-	line, err := readLineCtx(ctx, asBufReader(d.stdin))
-	answer := strings.ToLower(strings.TrimSpace(line))
-	if err != nil && (!errors.Is(err, io.EOF) || answer == "") {
-		return reminder
-	}
-	switch answer {
-	case "", "y", "yes", "д", "да":
-		return doSpotifyRestart(ctx, d)
-	default:
-		return reminder
-	}
-}
-
 func runRestore(ctx context.Context, cfg config, start time.Time, d deps) int {
 	origBackup := filepath.Join(d.baseDir, hosts.OrigBackupName)
 	var hostDetail string
@@ -501,6 +415,12 @@ func renderNoWorkingState(d deps, minPass, totalDomains int) {
 	})
 }
 
+func emitWarnings(d deps, warnings []string) {
+	for _, warn := range warnings {
+		ui.RenderStepWarn(d.stderr, d.theme, warn)
+	}
+}
+
 func collectCandidates(ctx context.Context, ipsPath string, d deps) ([]string, bool, []string, error) {
 	localIPs, err := d.loadIPs(ipsPath)
 	localLoadOK := err == nil
@@ -508,18 +428,26 @@ func collectCandidates(ctx context.Context, ipsPath string, d deps) ([]string, b
 		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Не удалось прочитать %s: %v", ipsFileName, err))
 	}
 
-	fetchStart := d.now()
-	sp := ui.NewSpinner(d.stdout, d.theme, "Источники")
-	sp.Start()
-	onlineIPs, warnings := d.fetchOnlineIPs(ctx, d.sourceURLs, nil, sourceFetchLimit)
-	fetchElapsed := formatElapsed(d.now().Sub(fetchStart))
-	if err := ctx.Err(); err != nil {
-		sp.Fail("Источники", err.Error())
-		emitWarnings(d, warnings)
-		return localIPs, localLoadOK, nil, err
-	}
-	sp.Success("Источники", fmt.Sprintf("%d IP из %d списков", len(onlineIPs), len(d.sourceURLs)), fetchElapsed)
+	var (
+		onlineIPs []string
+		warnings  []string
+	)
+	stepErr := d.runStep(ctx, d.stdout, d.theme, "Источники", func(ctx context.Context, _ ui.StepReporter) (ui.StepOutcome, error) {
+		fetchStart := d.now()
+		onlineIPs, warnings = d.fetchOnlineIPs(ctx, d.sourceURLs, nil, sourceFetchLimit)
+		fetchElapsed := formatElapsed(d.now().Sub(fetchStart))
+		if err := ctx.Err(); err != nil {
+			return ui.StepOutcome{Failed: true, Summary: err.Error()}, err
+		}
+		return ui.StepOutcome{
+			Summary: fmt.Sprintf("%d IP из %d списков", len(onlineIPs), len(d.sourceURLs)),
+			Elapsed: fetchElapsed,
+		}, nil
+	})
 	emitWarnings(d, warnings)
+	if stepErr != nil {
+		return localIPs, localLoadOK, nil, stepErr
+	}
 
 	candidates := mergeCandidates(localIPs, onlineIPs)
 	if len(candidates) == 0 {
@@ -530,47 +458,57 @@ func collectCandidates(ctx context.Context, ipsPath string, d deps) ([]string, b
 	return localIPs, localLoadOK, candidates, nil
 }
 
-func emitWarnings(d deps, warnings []string) {
-	for _, warn := range warnings {
-		ui.RenderStepWarn(d.stderr, d.theme, warn)
-	}
-}
-
 func runStage1(ctx context.Context, candidates []string, d deps) ([]string, error) {
-	start := d.now()
-	sp := ui.NewSpinner(d.stdout, d.theme, "Доступность")
-	sp.Start()
-	alive, err := d.checkStage1(ctx, candidates, func(done, total, aliveCount int) {
-		sp.Update(done, total, fmt.Sprintf("живых: %d", aliveCount))
+	var alive []string
+	stepErr := d.runStep(ctx, d.stdout, d.theme, "Доступность", func(ctx context.Context, rep ui.StepReporter) (ui.StepOutcome, error) {
+		start := d.now()
+		var err error
+		alive, err = d.checkStage1(ctx, candidates, func(done, total, aliveCount int) {
+			rep.Update(done, total, fmt.Sprintf("живых: %d", aliveCount))
+		})
+		elapsed := formatElapsed(d.now().Sub(start))
+		if err != nil {
+			return ui.StepOutcome{Failed: true, Summary: err.Error()}, err
+		}
+		if len(alive) == 0 {
+			return ui.StepOutcome{Failed: true, Summary: fmt.Sprintf("живых 0/%d", len(candidates))}, errEmptyState
+		}
+		return ui.StepOutcome{
+			Summary: fmt.Sprintf("живых %d/%d", len(alive), len(candidates)),
+			Elapsed: elapsed,
+		}, nil
 	})
-	elapsed := formatElapsed(d.now().Sub(start))
-	if err != nil {
-		sp.Fail("Доступность", err.Error())
-		return nil, fmt.Errorf("ошибка проверки доступности: %w", err)
+	if stepErr != nil {
+		if errors.Is(stepErr, errEmptyState) {
+			renderNoAliveState(d)
+			return nil, errEmptyState
+		}
+		return nil, fmt.Errorf("ошибка проверки доступности: %w", stepErr)
 	}
-	if len(alive) == 0 {
-		sp.Fail("Доступность", fmt.Sprintf("живых 0/%d", len(candidates)))
-		renderNoAliveState(d)
-		return nil, errEmptyState
-	}
-	sp.Success("Доступность", fmt.Sprintf("живых %d/%d", len(alive), len(candidates)), elapsed)
 	return alive, nil
 }
 
 func runStage2(ctx context.Context, alive []string, checks []domains.DomainCheck, d deps) ([]probe.IPResult, error) {
 	totalDomains := len(checks)
-	start := d.now()
-	sp := ui.NewSpinner(d.stdout, d.theme, "Домены и обложки")
-	sp.Start()
-	results, err := d.fullCheck(ctx, alive, checks, func(done, total int) {
-		sp.Update(done, total, fmt.Sprintf("%d IP × %d доменов", len(alive), totalDomains))
+	var results []probe.IPResult
+	stepErr := d.runStep(ctx, d.stdout, d.theme, "Домены и обложки", func(ctx context.Context, rep ui.StepReporter) (ui.StepOutcome, error) {
+		start := d.now()
+		var err error
+		results, err = d.fullCheck(ctx, alive, checks, func(done, total int) {
+			rep.Update(done, total, fmt.Sprintf("%d IP × %d доменов", len(alive), totalDomains))
+		})
+		elapsed := formatElapsed(d.now().Sub(start))
+		if err != nil {
+			return ui.StepOutcome{Failed: true, Summary: err.Error()}, err
+		}
+		return ui.StepOutcome{
+			Summary: fmt.Sprintf("%d IP × %d доменов", len(results), totalDomains),
+			Elapsed: elapsed,
+		}, nil
 	})
-	elapsed := formatElapsed(d.now().Sub(start))
-	if err != nil {
-		sp.Fail("Домены и обложки", err.Error())
-		return nil, fmt.Errorf("ошибка проверки доменов и обложек: %w", err)
+	if stepErr != nil {
+		return nil, fmt.Errorf("ошибка проверки доменов и обложек: %w", stepErr)
 	}
-	sp.Success("Домены и обложки", fmt.Sprintf("%d IP × %d доменов", len(results), totalDomains), elapsed)
 	return results, nil
 }
 
@@ -595,7 +533,7 @@ func runProbes(ctx context.Context, cfg config, candidates []string, resultsPath
 	}
 
 	working := filterWorking(results, cfg.MinPass)
-	if len(working) > 0 {
+	if len(working) > 0 && (cfg.Check || cfg.Auto || !useInteractiveTUI(d)) {
 		fmt.Fprintln(d.stdout)
 		ui.RenderWorkingTable(d.stdout, d.theme, toTableRows(working, totalDomains, cfg.MinPass), totalDomains)
 	}
@@ -621,11 +559,11 @@ func saveWorkingIPs(ctx context.Context, cfg config, ipsPath string, localIPs []
 }
 
 func applySelection(ctx context.Context, cfg config, ipsPath string, localIPs []string, localLoadOK bool, working []probe.IPResult, totalDomains int, d deps) (probe.IPResult, bool, error) {
-	if err := saveWorkingIPs(ctx, cfg, ipsPath, localIPs, localLoadOK, working, d); err != nil {
-		return probe.IPResult{}, false, err
-	}
 	sel, err := pickIP(ctx, cfg, working, totalDomains, d)
 	if err != nil {
+		return probe.IPResult{}, false, err
+	}
+	if err := saveWorkingIPs(ctx, cfg, ipsPath, localIPs, localLoadOK, working, d); err != nil {
 		return probe.IPResult{}, false, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -643,19 +581,6 @@ func applySelection(ctx context.Context, cfg config, ipsPath string, localIPs []
 		ui.RenderStepOK(d.stdout, d.theme, "DNS-кэш", "сброшен", "")
 	}
 	return sel, dnsOK, nil
-}
-
-func pickIP(ctx context.Context, cfg config, working []probe.IPResult, totalDomains int, d deps) (probe.IPResult, error) {
-	if cfg.Auto {
-		sel := working[0]
-		ui.RenderStepInfo(d.stdout, d.theme, "Автовыбор", fmt.Sprintf("%s (%d/%d, пинг %s)", sel.IP, sel.PassedCount, totalDomains, storage.FormatLatency(sel.Latency, sel.LatencyFailed)))
-		return sel, nil
-	}
-	sel, err := selectIP(ctx, d.stdin, d.stdout, d.theme, working)
-	if err != nil {
-		return probe.IPResult{}, fmt.Errorf("ошибка выбора IP: %w", err)
-	}
-	return sel, nil
 }
 
 func elevateWith(action string, fn func() error, d deps) (bool, int) {
@@ -700,7 +625,7 @@ func reportCheckResult(cfg config, workingCount, totalDomains int, start time.Ti
 func reportApplySummary(sel probe.IPResult, totalDomains int, dnsOK bool, spotifyLine string, start time.Time, d deps) {
 	miscMark := "—"
 	if sel.HasPassedDomain(miscCDNHost) {
-		miscMark = "✓"
+		miscMark = "✅"
 	}
 	dnsLine := "DNS-кэш сброшен"
 	if !dnsOK {
@@ -744,107 +669,16 @@ func runApplyAction(ctx context.Context, cfg config, start time.Time, d deps) in
 	}
 	sel, dnsOK, err := applySelection(ctx, cfg, ipsPath, localIPs, localLoadOK, working, totalDomains, d)
 	if err != nil {
+		if errors.Is(err, ui.ErrCancelled) {
+			ui.RenderStepInfo(d.stdout, d.theme, "Выбор отменён", "hosts и ips.txt не изменены")
+			return 0
+		}
 		ui.RenderStepErr(d.stderr, d.theme, err.Error())
 		return 1
 	}
 	spLine := maybeRestartSpotify(ctx, cfg, d)
 	reportApplySummary(sel, totalDomains, dnsOK, spLine, start, d)
 	return 0
-}
-
-func homeMenuItems() []ui.MenuItem {
-	return []ui.MenuItem{
-		{Key: "1", Title: "Найти и применить лучший IP", Hint: "Enter по умолчанию", Primary: true},
-		{Key: "2", Title: "Только проверить IP", Hint: "без изменения hosts"},
-		{Key: "3", Title: "Статус и диагностика", Hint: "hosts, бэкап и Spotify"},
-		{Key: "4", Title: "Восстановить оригинальный hosts", Hint: "откат изменений"},
-		{Key: "0", Title: "Выход"},
-	}
-}
-
-func dispatchMenuChoice(ctx context.Context, cfg config, choice string, br *bufio.Reader, d deps) (handled bool, code int, skipPause bool) {
-	nextDeps := d
-	nextDeps.stdin = br
-	switch choice {
-	case "", "1":
-		next := cfg
-		next.Apply = true
-		if stop, c := elevateWith("обновления hosts", func() error {
-			return nextDeps.relaunchWithArgs(buildForwardArgs(next, "--apply"))
-		}, nextDeps); stop {
-			return true, c, false
-		}
-		return true, runApplyAction(ctx, next, nextDeps.now(), nextDeps), false
-	case "2":
-		next := cfg
-		next.Check = true
-		return true, runApplyAction(ctx, next, nextDeps.now(), nextDeps), false
-	case "4":
-		next := cfg
-		next.Restore = true
-		if stop, c := elevateWith("восстановления hosts", func() error {
-			return nextDeps.relaunchWithArgs(buildForwardArgs(next, "--restore"))
-		}, nextDeps); stop {
-			return true, c, false
-		}
-		return true, runRestore(ctx, next, nextDeps.now(), nextDeps), false
-	case "0":
-		fmt.Fprintln(nextDeps.stdout, "\n  До встречи!")
-		return true, 0, true
-	default:
-		return false, 0, false
-	}
-}
-
-func showStatusAndWait(ctx context.Context, br *bufio.Reader, d deps) bool {
-	fmt.Fprintln(d.stdout)
-	ui.RenderStatus(d.stdout, d.theme, buildStatusInfo(d))
-	fmt.Fprintln(d.stdout)
-	ui.RenderPrompt(d.stdout, d.theme, "Нажмите Enter, чтобы вернуться в меню:")
-	_, err := readLineCtx(ctx, br)
-	return err == nil
-}
-
-func runHomeMenu(ctx context.Context, cfg config, d deps) (int, bool) {
-	br := asBufReader(d.stdin)
-	items := homeMenuItems()
-	for {
-		info := buildStatusInfo(d)
-		ui.RenderHeader(d.stdout, d.theme, appName, "v"+appVersion, formatHeaderStatus(info))
-		ui.RenderMenu(d.stdout, d.theme, items)
-		fmt.Fprintln(d.stdout)
-		ui.RenderPrompt(d.stdout, d.theme, "Выберите действие [1–4, 0] (Enter = 1):")
-		line, err := readLineCtx(ctx, br)
-		if err != nil && !errors.Is(err, io.EOF) {
-			ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка чтения ввода: %v", err))
-			return 1, false
-		}
-		choice := strings.TrimSpace(line)
-		if choice == "" && errors.Is(err, io.EOF) {
-			return 0, true
-		}
-		if choice == "3" {
-			if !showStatusAndWait(ctx, br, d) {
-				return 0, true
-			}
-			continue
-		}
-		if handled, code, skipPause := dispatchMenuChoice(ctx, cfg, choice, br, d); handled {
-			return code, skipPause
-		}
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Неверный выбор %q: введите 1–4 или 0.", choice))
-		if errors.Is(err, io.EOF) {
-			return 1, false
-		}
-	}
-}
-
-func maybePauseOnExit(d deps, cfg config) {
-	if d.isStandalone == nil || !d.isStandalone() || cfg.Version || cfg.Auto {
-		return
-	}
-	fmt.Fprint(d.stdout, "\n  Нажмите Enter для выхода...")
-	_, _ = asBufReader(d.stdin).ReadString('\n')
 }
 
 func runWithConfig(ctx context.Context, cfg config, d deps) (int, bool) {
