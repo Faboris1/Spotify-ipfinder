@@ -119,6 +119,7 @@ type Deps struct {
 	SaveResultsJSON     func(path string, snap storage.ResultsSnapshot) error
 	LoadResultsJSON     func(path string) (storage.ResultsSnapshot, error)
 	ReadStatus          func(hostsPath, backupDir string) (hosts.Status, error)
+	HostsAlreadyMatches func(hostsPath, ip string, passedDomains, managedHosts []string) bool
 	UpdateHosts         func(hostsPath, backupDir, ip string, passed, managed []string, keep int, force bool) (bool, error)
 	RemoveManaged       func(hostsPath, backupDir string, managed []string) error
 	RemoveManagedResult func(hostsPath, backupDir string, managed []string) (bool, error)

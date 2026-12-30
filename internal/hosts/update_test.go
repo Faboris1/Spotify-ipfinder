@@ -52,6 +52,43 @@ func TestAlreadyMatches(t *testing.T) {
 	}
 }
 
+func TestAlreadyMatchesManaged(t *testing.T) {
+	t.Parallel()
+	passed := []string{"spotify.com", "api.spotify.com"}
+	managed := []string{"spotify.com", "api.spotify.com", "audio-ak.spotify.com"}
+	clean := BeginMarker + "\n" + testSpotifyIP + " spotify.com api.spotify.com\n" + EndMarker + "\n"
+	tests := []struct {
+		name    string
+		content string
+		ip      string
+		passed  []string
+		managed []string
+		want    bool
+	}{
+		{"matches clean managed hosts", "127.0.0.1 localhost\n" + clean, testSpotifyIP, passed, managed, true},
+		{"rejects outside non-sinkhole on managed host not in passed", "1.2.3.4 audio-ak.spotify.com\n" + clean, testSpotifyIP, passed, managed, false},
+		{"allows outside sinkhole on managed host not in passed", "0.0.0.0 audio-ak.spotify.com\n" + clean, testSpotifyIP, passed, managed, true},
+		{"allows outside matching ip on managed host", testSpotifyIP + " audio-ak.spotify.com\n" + clean, testSpotifyIP, passed, managed, true},
+		{"invalid ip", clean, "not-an-ip", passed, managed, false},
+		{"empty domains", clean, testSpotifyIP, nil, managed, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p := writeTestHosts(t, tt.content)
+			if got := AlreadyMatchesManaged(p, tt.ip, tt.passed, tt.managed); got != tt.want {
+				t.Fatalf("AlreadyMatchesManaged = %v; want %v", got, tt.want)
+			}
+		})
+	}
+	if AlreadyMatchesManaged(filepath.Join(t.TempDir(), "missing"), testSpotifyIP, passed, managed) {
+		t.Fatal("missing hosts must not match")
+	}
+	if AlreadyMatchesManaged(t.TempDir(), testSpotifyIP, passed, managed) {
+		t.Fatal("unreadable directory path must not match")
+	}
+}
+
 func TestUpdateWithOptions_SkipsWhenAlreadyMatches(t *testing.T) {
 	t.Parallel()
 	hp := writeTestHosts(t, "127.0.0.1 localhost\n"+testSpotifyIP+" spotify.com\n")

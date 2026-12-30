@@ -90,13 +90,13 @@ func TestStepModelFailureAndPlain(t *testing.T) {
 	if strings.ContainsRune(view, '\x1b') {
 		t.Errorf("plain failure view contains ESC")
 	}
-	if !strings.Contains(view, "✖ Запрос") || !strings.Contains(view, "таймаут") {
+	if !strings.Contains(view, "❌ Запрос") || !strings.Contains(view, "таймаут") {
 		t.Errorf("unexpected failure view: %q", view)
 	}
 
 	m2 := newStepModel(Theme{Color: true}, "Шаг")
 	next, _ = m2.Update(stepDoneMsg{outcome: StepOutcome{Summary: "сбой", Failed: true}})
-	if got := StripANSI(next.(stepModel).View()); !strings.Contains(got, "✖ Шаг") || !strings.Contains(got, "сбой") {
+	if got := StripANSI(next.(stepModel).View()); !strings.Contains(got, "❌ Шаг") || !strings.Contains(got, "сбой") {
 		t.Errorf("unexpected outcome-failed view: %q", got)
 	}
 }
@@ -129,7 +129,7 @@ func TestRunStepNonAnimatedAndAnimated(t *testing.T) {
 		if !errors.Is(err, boom) {
 			t.Fatalf("err = %v; want %v", err, boom)
 		}
-		if !strings.Contains(buf.String(), "✖ Проверка") || !strings.Contains(buf.String(), "сеть недоступна") {
+		if !strings.Contains(buf.String(), "❌ Проверка") || !strings.Contains(buf.String(), "сеть недоступна") {
 			t.Errorf("unexpected error output: %q", buf.String())
 		}
 	})

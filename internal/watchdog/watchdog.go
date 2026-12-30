@@ -2,6 +2,7 @@ package watchdog
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -180,12 +181,39 @@ func (w *Watchdog) shouldRun(now time.Time) bool {
 	return w.svc.snap.NextCheckAt.IsZero() || !now.Before(w.svc.snap.NextCheckAt)
 }
 
+func (w *Watchdog) checkClearPending(ctx context.Context, ip string) ([]string, bool) {
+	if ip == "" || w.svc.d.HostsAlreadyMatches == nil {
+		return nil, false
+	}
+	w.svc.mu.Lock()
+	pending := w.svc.snap.PendingApply
+	if !w.activeLocked(ctx) || pending == nil || pending.IP != ip {
+		w.svc.mu.Unlock()
+		return nil, false
+	}
+	pendingDomains := slices.Clone(pending.PassedDomains)
+	extraCDN := w.svc.cfg.ExtraCDN
+	w.svc.mu.Unlock()
+
+	if !w.svc.d.HostsAlreadyMatches(w.svc.d.HostsPath, ip, pendingDomains, domains.AllManagedHosts(extraCDN)) {
+		return nil, false
+	}
+	return pendingDomains, true
+}
+
 func (w *Watchdog) handlePass(ctx context.Context, now time.Time, ip string, latency time.Duration) {
+	pendingDomains, clearPending := w.checkClearPending(ctx, ip)
+
 	var ev *Event
 	w.svc.mu.Lock()
 	if !w.activeLocked(ctx) {
 		w.svc.mu.Unlock()
 		return
+	}
+	if clearPending && w.svc.snap.PendingApply != nil &&
+		w.svc.snap.PendingApply.IP == ip &&
+		slices.Equal(w.svc.snap.PendingApply.PassedDomains, pendingDomains) {
+		w.svc.snap.PendingApply = nil
 	}
 	prev := w.svc.snap.State
 	w.svc.snap.Failures = 0

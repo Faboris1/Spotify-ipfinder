@@ -104,7 +104,7 @@ func TestRenderDoctorBranches(t *testing.T) {
 			}
 		}
 		for _, want := range []string{
-			"Недоступен",
+			"❌ Недоступен",
 			"Обнаружена утечка IPv6",
 			"AAAA поверх IPv4 hosts",
 			"2600::1",
@@ -235,7 +235,7 @@ func TestRenderDoctorBranches(t *testing.T) {
 			}
 		}
 		for _, want := range []string{
-			"Ошибка чтения",
+			"❌ Ошибка чтения",
 			"access denied",
 			"Конфликты hosts",
 			"parse failed",
@@ -546,5 +546,82 @@ func TestRunWatchDashboardAnimatedQuit(t *testing.T) {
 	}
 	if !strings.Contains(StripANSI(buf.String()), i18n.T("ui.watch.title")) {
 		t.Errorf("expected dashboard card in output: %q", StripANSI(buf.String()))
+	}
+}
+
+func TestWatchCardErrorStateWidth64(t *testing.T) {
+	origLang := i18n.Current()
+	t.Cleanup(func() { i18n.Set(origLang) })
+
+	now := time.Date(2026, 12, 30, 14, 15, 16, 0, time.UTC)
+	cases := []struct {
+		lang      i18n.Lang
+		wantState string
+		msg       string
+	}{
+		{i18n.LangRU, "❌ Ошибка", "Ошибка подключения к Spotify API: превышено время ожидания ответа сервера"},
+		{i18n.LangEN, "❌ Error", "Failed connecting to Spotify API: request timed out waiting for remote endpoint"},
+	}
+
+	for _, tc := range cases {
+		for _, color := range []bool{false, true} {
+			name := string(tc.lang) + map[bool]string{false: "_plain", true: "_color"}[color]
+			t.Run(name, func(t *testing.T) {
+				i18n.Set(tc.lang)
+				snap := watchdog.Snapshot{
+					State:    watchdog.StateError,
+					ActiveIP: "104.199.64.18",
+					Events:   []watchdog.Event{{At: now, Level: "err", Message: tc.msg}},
+				}
+				out := renderWatchCard(Theme{Color: color}, snap, now, false)
+				assertWidth64(t, name, out)
+				plain := StripANSI(out)
+				if !strings.Contains(plain, tc.wantState) || strings.Count(plain, "❌") < 2 {
+					t.Errorf("expected %q and two ❌ icons in:\n%s", tc.wantState, plain)
+				}
+				if strings.Contains(plain, "\u2716") || strings.Contains(plain, "\ufe0f") {
+					t.Errorf("must not contain U+2716 or U+FE0F in:\n%s", plain)
+				}
+				if !color && strings.ContainsRune(out, '\x1b') {
+					t.Errorf("plain output leaked ESC:\n%q", out)
+				}
+			})
+		}
+	}
+}
+
+func TestRenderDoctorErrorIconsRUEN(t *testing.T) {
+	origLang := i18n.Current()
+	t.Cleanup(func() { i18n.Set(origLang) })
+
+	cases := []struct {
+		lang      i18n.Lang
+		wantHosts string
+		wantLive  string
+	}{
+		{i18n.LangRU, "❌ Ошибка чтения", "❌ Недоступен"},
+		{i18n.LangEN, "❌ Read error", "❌ Unreachable"},
+	}
+
+	for _, tc := range cases {
+		i18n.Set(tc.lang)
+		var buf bytes.Buffer
+		RenderDoctor(&buf, Theme{Color: false}, doctor.Report{
+			HostsErr:    "permission denied",
+			LiveChecked: true,
+			LiveOK:      false,
+		})
+		out := buf.String()
+		if !strings.Contains(out, tc.wantHosts) || !strings.Contains(out, tc.wantLive) {
+			t.Errorf("%s: expected %q and %q in:\n%s", tc.lang, tc.wantHosts, tc.wantLive, out)
+		}
+		if strings.Contains(out, "\u2716") || strings.Contains(out, "\ufe0f") {
+			t.Errorf("%s: must not contain U+2716 or U+FE0F in:\n%s", tc.lang, out)
+		}
+		for i, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+			if w := VisibleWidth(line); w > layoutWidth {
+				t.Errorf("%s line %d width %d > %d: %q", tc.lang, i, w, layoutWidth, line)
+			}
+		}
 	}
 }

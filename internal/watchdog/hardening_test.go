@@ -637,3 +637,126 @@ func TestLocalizedStatusEventsAndNotifications(t *testing.T) {
 		})
 	}
 }
+
+func TestNonAdminAlreadyMatchesSkipsUACAndPending(t *testing.T) {
+	ctx := context.Background()
+	for _, allowUAC := range []bool{false, true} {
+		h := newHarness(t, nil)
+		h.isAdmin = false
+		h.loadedIPs = []string{"4.4.4.4"}
+		h.prober.stage1Alive = []string{"4.4.4.4"}
+		h.prober.fullResults = []probe.IPResult{goodResult("4.4.4.4")}
+		h.svc.mu.Lock()
+		h.svc.snap.PendingApply = &PendingApply{IP: "9.9.9.9", PassedDomains: []string{"open.spotify.com"}}
+		h.svc.mu.Unlock()
+		var gotIP string
+		var gotManaged []string
+		h.svc.d.HostsAlreadyMatches = func(path, ip string, passed, managed []string) bool {
+			gotIP = ip
+			gotManaged = slices.Clone(managed)
+			return path == "fake-hosts" && slices.Equal(passed, []string{"open.spotify.com", "misc.scdn.co"})
+		}
+
+		sum := h.svc.FullScanAndApply(ctx, "manual", allowUAC, false)
+		if !sum.Applied || sum.HostsChanged || sum.Pending || sum.NeedsAdmin {
+			t.Fatalf("allowUAC=%v unexpected summary: %+v", allowUAC, sum)
+		}
+		if h.elevApplyCalls != 0 || h.updateCalls != 0 {
+			t.Fatalf("allowUAC=%v expected no apply calls, elev=%d update=%d", allowUAC, h.elevApplyCalls, h.updateCalls)
+		}
+		if gotIP != "4.4.4.4" || !slices.Equal(gotManaged, domains.AllManagedHosts(h.svc.cfg.ExtraCDN)) {
+			t.Fatalf("allowUAC=%v unexpected match args: ip=%s managed=%v", allowUAC, gotIP, gotManaged)
+		}
+		if sn := h.svc.Snapshot(); sn.State != StateOK || sn.PendingApply != nil {
+			t.Fatalf("allowUAC=%v expected StateOK and cleared PendingApply, got state=%s pending=%+v", allowUAC, sn.State, sn.PendingApply)
+		}
+	}
+}
+
+func TestNonAdminMismatchStillAppliesOrStoresPending(t *testing.T) {
+	ctx := context.Background()
+	for _, allowUAC := range []bool{false, true} {
+		h := newHarness(t, nil)
+		h.isAdmin = false
+		h.loadedIPs = []string{"4.4.4.4"}
+		h.prober.stage1Alive = []string{"4.4.4.4"}
+		h.prober.fullResults = []probe.IPResult{goodResult("4.4.4.4")}
+		h.svc.d.HostsAlreadyMatches = func(string, string, []string, []string) bool { return false }
+
+		sum := h.svc.FullScanAndApply(ctx, "manual", allowUAC, false)
+		if allowUAC {
+			if !sum.Applied || h.elevApplyCalls != 1 {
+				t.Fatalf("expected ElevatedApply called, sum=%+v elev=%d", sum, h.elevApplyCalls)
+			}
+			continue
+		}
+		if !sum.Pending || !sum.NeedsAdmin || h.elevApplyCalls != 0 {
+			t.Fatalf("expected PendingApply without UAC, sum=%+v elev=%d", sum, h.elevApplyCalls)
+		}
+	}
+}
+
+func newPendingWatchdogHarness(t *testing.T, ip string, doms []string) *harness {
+	t.Helper()
+	h := newHarness(t, nil)
+	h.svc.mu.Lock()
+	h.svc.snap.PendingApply = &PendingApply{IP: ip, PassedDomains: slices.Clone(doms)}
+	h.svc.snap.State = StateNeedsApply
+	h.svc.mu.Unlock()
+	return h
+}
+
+func TestWatchdogHandlePassClearsStalePendingApply(t *testing.T) {
+	ctx := context.Background()
+	pendingDomains := []string{"open.spotify.com", "misc.scdn.co"}
+
+	t.Run("clears_when_ip_and_hosts_match", func(t *testing.T) {
+		h := newPendingWatchdogHarness(t, "1.1.1.1", pendingDomains)
+		called := false
+		h.svc.d.HostsAlreadyMatches = func(_, ip string, passed, _ []string) bool {
+			_ = h.svc.Snapshot() // proves svc.mu is not held during file I/O
+			called = true
+			return ip == "1.1.1.1" && slices.Equal(passed, pendingDomains)
+		}
+		h.wd.Tick(ctx)
+		if sn := h.svc.Snapshot(); !called || sn.State != StateOK || sn.PendingApply != nil {
+			t.Fatalf("called=%v state=%s pending=%+v", called, sn.State, sn.PendingApply)
+		}
+	})
+	t.Run("preserves_when_ip_differs", func(t *testing.T) {
+		h := newPendingWatchdogHarness(t, "2.2.2.2", pendingDomains)
+		h.svc.d.HostsAlreadyMatches = func(string, string, []string, []string) bool {
+			t.Fatal("must not check hosts when pending IP differs")
+			return true
+		}
+		h.wd.Tick(ctx)
+		if sn := h.svc.Snapshot(); sn.PendingApply == nil || sn.PendingApply.IP != "2.2.2.2" {
+			t.Fatalf("expected PendingApply preserved, got %+v", sn.PendingApply)
+		}
+	})
+	t.Run("preserves_when_hosts_mismatch", func(t *testing.T) {
+		h := newPendingWatchdogHarness(t, "1.1.1.1", pendingDomains)
+		h.svc.d.HostsAlreadyMatches = func(string, string, []string, []string) bool { return false }
+		h.wd.Tick(ctx)
+		if sn := h.svc.Snapshot(); sn.PendingApply == nil || sn.PendingApply.IP != "1.1.1.1" {
+			t.Fatalf("expected PendingApply preserved on mismatch, got %+v", sn.PendingApply)
+		}
+	})
+}
+
+func TestWatchdogHandlePassPreservesReplacedPendingApply(t *testing.T) {
+	ctx := context.Background()
+	pendingDomains := []string{"open.spotify.com", "misc.scdn.co"}
+	h := newPendingWatchdogHarness(t, "1.1.1.1", pendingDomains)
+	replaced := []string{"open.spotify.com", "api.spotify.com"}
+	h.svc.d.HostsAlreadyMatches = func(string, string, []string, []string) bool {
+		h.svc.mu.Lock()
+		h.svc.snap.PendingApply = &PendingApply{IP: "1.1.1.1", PassedDomains: replaced}
+		h.svc.mu.Unlock()
+		return true
+	}
+	h.wd.Tick(ctx)
+	if sn := h.svc.Snapshot(); sn.PendingApply == nil || !slices.Equal(sn.PendingApply.PassedDomains, replaced) {
+		t.Fatalf("expected replaced PendingApply preserved, got %+v", sn.PendingApply)
+	}
+}

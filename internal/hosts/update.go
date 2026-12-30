@@ -21,6 +21,14 @@ var coreSpotifyDomains = map[string]struct{}{
 // or is shadowed only by an untouchable sinkhole outside the managed block while
 // the managed block already maps it to ip with no non-sinkhole conflict outside.
 func AlreadyMatches(hostsPath, ip string, passedDomains []string) bool {
+	return AlreadyMatchesManaged(hostsPath, ip, passedDomains, nil)
+}
+
+// AlreadyMatchesManaged reports whether hostsPath exists, is readable, and
+// matches ip for passedDomains with the same read-only conflict semantics as
+// UpdateWithOptions(..., force=false), including checking managedHosts for
+// non-sinkhole conflicts outside the managed block.
+func AlreadyMatchesManaged(hostsPath, ip string, passedDomains, managedHosts []string) bool {
 	want, err := netip.ParseAddr(strings.TrimSpace(ip))
 	if err != nil || len(passedDomains) == 0 {
 		return false
@@ -30,7 +38,7 @@ func AlreadyMatches(hostsPath, ip string, passedDomains []string) bool {
 		return false
 	}
 	body, _ := stripBOM(string(raw))
-	return linesMatchDomains(splitLines(body), want.Unmap(), passedDomains, nil)
+	return linesMatchDomains(splitLines(body), want.Unmap(), passedDomains, managedHosts)
 }
 
 func linesMatchDomains(lines []string, want netip.Addr, passedDomains, managedHosts []string) bool {

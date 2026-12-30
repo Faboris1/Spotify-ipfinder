@@ -95,6 +95,9 @@ func applyDefaultIO(d Deps) Deps {
 	if d.ReadStatus == nil {
 		d.ReadStatus = hosts.ReadStatus
 	}
+	if d.HostsAlreadyMatches == nil {
+		d.HostsAlreadyMatches = hosts.AlreadyMatchesManaged
+	}
 	if d.UpdateHosts == nil {
 		d.UpdateHosts = hosts.UpdateWithOptions
 	}

@@ -312,6 +312,10 @@ func (s *Service) storePending(best probe.IPResult, now time.Time, notify bool, 
 func (s *Service) applyIP(ctx context.Context, best probe.IPResult, cfg config.Config, allowUAC, notify bool) ScanSummary {
 	managed := domains.AllManagedHosts(cfg.ExtraCDN)
 	isAdmin := s.d.IsAdmin()
+	if !isAdmin && s.d.HostsAlreadyMatches != nil &&
+		s.d.HostsAlreadyMatches(s.d.HostsPath, best.IP, best.PassedDomains, managed) {
+		return s.finishApplySuccess(ctx, best, cfg, isAdmin, false, notify)
+	}
 	var (
 		changed bool
 		err     error

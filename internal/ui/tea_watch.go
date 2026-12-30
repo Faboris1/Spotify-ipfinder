@@ -298,7 +298,7 @@ func formatWatchStateBadge(t Theme, st watchdog.State) string {
 	case watchdog.StateCooldown:
 		return t.Secondary("○ " + i18n.T("ui.watch.state_cooldown"))
 	case watchdog.StateError:
-		return t.Red("✖ " + i18n.T("ui.watch.state_error"))
+		return "❌ " + t.Red(i18n.T("ui.watch.state_error"))
 	default:
 		return t.Secondary("○ " + i18n.T("ui.watch.state_starting"))
 	}
@@ -381,7 +381,7 @@ func watchEventStyle(t Theme, level string) (string, func(string) string) {
 	case "warn", "warning":
 		return t.Amber("▲"), t.Amber
 	case "error", "err":
-		return t.Red("✖"), t.Red
+		return "❌", t.Red
 	default:
 		return t.Muted("•"), t.Secondary
 	}

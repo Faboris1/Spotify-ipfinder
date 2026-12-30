@@ -203,14 +203,13 @@ func RenderStepWarn(w io.Writer, t Theme, msg string) {
 
 // RenderStepErr prints a coral-red error line.
 func RenderStepErr(w io.Writer, t Theme, msg string) {
-	_, _ = fmt.Fprintf(w, "%s%s %s\n", textIndent, t.Red("✖"), t.Red(msg))
+	_, _ = fmt.Fprintf(w, "%s❌ %s\n", textIndent, t.Red(msg))
 }
 
 func formatStepFailLine(t Theme, label, summary string) string {
 	var b strings.Builder
 	b.WriteString(textIndent)
-	b.WriteString(t.Red("✖"))
-	b.WriteByte(' ')
+	b.WriteString("❌ ")
 	b.WriteString(t.BoldWhite(label))
 	if summary != "" {
 		b.WriteString("   ")
@@ -511,7 +510,7 @@ func RenderSummary(w io.Writer, t Theme, title, elapsed string, lines []string, 
 	icon := "✅"
 	if isError {
 		barColor = colorRed
-		icon = t.Red("✖")
+		icon = "❌"
 	}
 	header := icon + " " + t.BoldWhite(title)
 	if elapsed != "" {

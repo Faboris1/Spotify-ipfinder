@@ -23,6 +23,7 @@ func TestStripANSIAndVisibleWidth(t *testing.T) {
 		{name: "symbols and box", in: "╭─●✔✖›┃▲│╰╯█░─", want: 14},
 		{name: "trophy emoji best", in: color.BrightGreen("🏆 Лучший"), want: 9},
 		{name: "check emoji", in: "✅", want: 2},
+		{name: "cross emoji", in: "❌", want: 2},
 		{name: "chevron", in: "❯", want: 1},
 		{name: "nested colors", in: color.BoldWhite("v1.2.0") + " " + color.Secondary("привет"), want: 13},
 	}
@@ -438,7 +439,7 @@ func TestHeaderMenuStatusSummaryHelpers(t *testing.T) {
 		buf.Reset()
 		RenderSummary(&buf, color, "Сбой", "0.2s", []string{"Причина"}, true)
 		plain = StripANSI(buf.String())
-		if !strings.Contains(buf.String(), "38;2;241;94;108") || !strings.Contains(plain, "┃  ") || !strings.Contains(plain, "✖ Сбой") {
+		if !strings.Contains(buf.String(), "38;2;241;94;108") || !strings.Contains(plain, "┃  ") || !strings.Contains(plain, "❌ Сбой") {
 			t.Errorf("unexpected error summary:\n%q", buf.String())
 		}
 		assertBorderBlockNoTrailingEmpty(t, "error summary", plain, 2)
@@ -469,8 +470,8 @@ func TestHeaderMenuStatusSummaryHelpers(t *testing.T) {
 		}
 		buf.Reset()
 		RenderStepErr(&buf, color, "Сбой")
-		if !strings.Contains(StripANSI(buf.String()), "✖ Сбой") {
-			t.Errorf("RenderStepErr = %q", StripANSI(buf.String()))
+		if plain = StripANSI(buf.String()); !strings.Contains(plain, "❌ Сбой") || strings.Contains(plain, "\u2716") || strings.Contains(plain, "\ufe0f") {
+			t.Errorf("RenderStepErr = %q", plain)
 		}
 	})
 
