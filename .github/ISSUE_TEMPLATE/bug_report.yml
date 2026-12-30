@@ -4,31 +4,44 @@ title: "[Bug]: "
 labels: ["bug"]
 body:
   - type: input
-    id: windows_version
-    attributes:
-      label: Windows version
-      placeholder: "Windows 11 24H2 (Build 26100)"
-    validations:
-      required: true
-  - type: input
     id: app_version
     attributes:
       label: Spotify-ipfinder version
       description: Output of `Spotify-ipfinder.exe --version`
-      placeholder: "Spotify-ipfinder v2.1.0"
+      placeholder: "Spotify-ipfinder v2.3.0"
+    validations:
+      required: true
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows build
+      placeholder: "Windows 11 24H2 (Build 26100)"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      description: Which mode were you using when the bug happened?
+      options:
+        - Tray Flyout
+        - CLI
+        - "--watch"
+        - "--doctor"
     validations:
       required: true
   - type: textarea
     id: description
     attributes:
-      label: Describe the bug and steps to reproduce
+      label: Steps to reproduce
+      description: Describe what you ran, what happened, and what you expected.
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Console output / logs
-      description: Paste relevant output or error messages.
+      label: "--doctor output / sanitized logs"
+      description: Paste relevant `--doctor` output or log lines. Remove any private paths or network details first.
       render: shell
     validations:
       required: false

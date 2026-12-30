@@ -9,24 +9,51 @@ import (
 )
 
 const (
-	iconSize        = 32
-	biRGB           = 0
-	dibRGBColors    = 0
-	iconBadgeBG     = uint32(0x00121212) // #121212 dark Spotify badge
-	iconDimRingHex  = uint32(0x00282828) // #282828 dim base ring for scan sweep
-	iconGreenHex    = uint32(0x001DB954) // #1DB954 Spotify green
-	iconBrightHex   = uint32(0x001ED760) // #1ED760 bright green
-	iconAmberHex    = uint32(0x00F59E0B) // #F59E0B amber
-	iconRedHex      = uint32(0x00F15E6C) // #F15E6C coral red
-	iconGrayHex     = uint32(0x007A8288) // #7A8288 muted gray
-	iconInnerGapRad = 7.2
-	iconDotRad      = 5.2
-	iconRingInRad   = 11.2
-	iconRingOutRad  = 14.4
-	iconBadgeRad    = 15.2
-	scanFrameCount  = 6
-	scanArcSpan     = 2.0 * math.Pi / 3.0 // 120° bright sweep arc
+	iconSize         = 32
+	biRGB            = 0
+	dibRGBColors     = 0
+	iconBadgeBG      = uint32(0x00121212) // #121212 dark inner cutout emblem
+	iconGreenHex     = uint32(0x001DB954) // #1DB954 Spotify green
+	iconBrightHex    = uint32(0x001ED760) // #1ED760 bright green
+	iconAmberHex     = uint32(0x00F59E0B) // #F59E0B amber
+	iconRedHex       = uint32(0x00F15E6C) // #F15E6C coral red
+	iconGrayHex      = uint32(0x007A8288) // #7A8288 muted gray
+	iconBadgeRad     = 15.2
+	iconWaveOriginX  = 9.5
+	iconWaveOriginY  = 22.5
+	iconWaveDotRad   = 2.6
+	iconWaveHalfW    = 1.45
+	iconWaveStartRad = -82.0 * math.Pi / 180.0
+	iconWaveEndRad   = -8.0 * math.Pi / 180.0
+	scanFrameCount   = 6
+	scanWaveMinMix   = 0.28
 )
+
+var iconWaveRadii = [3]float64{7.4, 12.0, 16.6}
+
+type waveArc struct {
+	radius float64
+	ep0X   float64
+	ep0Y   float64
+	ep1X   float64
+	ep1Y   float64
+}
+
+var iconWaveArcs = [3]waveArc{
+	newWaveArc(iconWaveRadii[0]),
+	newWaveArc(iconWaveRadii[1]),
+	newWaveArc(iconWaveRadii[2]),
+}
+
+func newWaveArc(radius float64) waveArc {
+	return waveArc{
+		radius: radius,
+		ep0X:   iconWaveOriginX + radius*math.Cos(iconWaveStartRad),
+		ep0Y:   iconWaveOriginY + radius*math.Sin(iconWaveStartRad),
+		ep1X:   iconWaveOriginX + radius*math.Cos(iconWaveEndRad),
+		ep1Y:   iconWaveOriginY + radius*math.Sin(iconWaveEndRad),
+	}
+}
 
 type bitmapInfoHeader struct {
 	biSize          uint32
@@ -151,13 +178,18 @@ func destroyIcon(h uintptr) {
 }
 
 func renderBadgePixels(pixels []uint32, size int, accent uint32) {
+	if size <= 0 || len(pixels) < size*size {
+		return
+	}
+	scale := float64(size) / float64(iconSize)
 	center := (float64(size) - 1.0) / 2.0
+	weights := [3]float64{1, 1, 1}
 	for y := 0; y < size; y++ {
 		for x := 0; x < size; x++ {
-			dx := float64(x) - center
-			dy := float64(y) - center
-			dist := math.Hypot(dx, dy)
-			pixels[y*size+x] = badgePixelColor(dist, accent)
+			px := float64(x) / scale
+			py := float64(y) / scale
+			dist := math.Hypot(float64(x)-center, float64(y)-center) / scale
+			pixels[y*size+x] = signalWavePixel(px, py, dist, accent, weights)
 		}
 	}
 }
@@ -167,48 +199,58 @@ func renderScanFramePixels(pixels []uint32, size int, frame int) {
 		return
 	}
 	f := ((frame % scanFrameCount) + scanFrameCount) % scanFrameCount
-	start := float64(f)*(math.Pi/3.0) - math.Pi/2.0
-	arcCenter := start + scanArcSpan/2.0
+	weights := scanWaveWeights(f)
+	scale := float64(size) / float64(iconSize)
 	center := (float64(size) - 1.0) / 2.0
 	for y := 0; y < size; y++ {
-		dy := float64(y) - center
 		for x := 0; x < size; x++ {
-			dx := float64(x) - center
-			pixels[y*size+x] = scanFramePixelColor(dx, dy, arcCenter)
+			px := float64(x) / scale
+			py := float64(y) / scale
+			dist := math.Hypot(float64(x)-center, float64(y)-center) / scale
+			pixels[y*size+x] = signalWavePixel(px, py, dist, iconBrightHex, weights)
 		}
 	}
 }
 
-func scanFramePixelColor(dx, dy, arcCenter float64) uint32 {
-	dist := math.Hypot(dx, dy)
-	bgAlpha := smoothCoverage(iconBadgeRad - dist)
+func scanWaveWeights(frame int) [3]float64 {
+	var w [3]float64
+	base := float64(frame) / float64(scanFrameCount)
+	for i := range w {
+		phase := 2.0 * math.Pi * (base - float64(i)/3.0)
+		w[i] = scanWaveMinMix + (1.0-scanWaveMinMix)*(0.5+0.5*math.Cos(phase))
+	}
+	return w
+}
+
+func signalWavePixel(x, y, discDist float64, accent uint32, waveWeights [3]float64) uint32 {
+	bgAlpha := smoothCoverage(iconBadgeRad - discDist)
 	if bgAlpha <= 0 {
 		return 0
 	}
-	ringAlpha := smoothCoverage(iconRingOutRad-dist) * smoothCoverage(dist-iconRingInRad)
-	dotAlpha := smoothCoverage(iconDotRad - dist)
-	if dist > iconDotRad+0.5 && dist < iconInnerGapRad {
-		ringAlpha = 0
+	cutout := smoothCoverage(iconWaveDotRad - math.Hypot(x-iconWaveOriginX, y-iconWaveOriginY))
+	for i, arc := range iconWaveArcs {
+		cov := smoothCoverage(iconWaveHalfW - distToWaveArc(x, y, arc))
+		if cov*waveWeights[i] > cutout {
+			cutout = cov * waveWeights[i]
+		}
 	}
-	base := blendRGB(iconBadgeBG, iconDimRingHex, ringAlpha)
-	theta := math.Atan2(dy, dx)
-	delta := math.Remainder(theta-arcCenter, 2.0*math.Pi)
-	arcMask := smoothCoverage((scanArcSpan/2.0 - math.Abs(delta)) * dist)
-	accentAlpha := math.Max(ringAlpha*arcMask, dotAlpha)
-	return blendPremultipliedARGB(base, iconBrightHex, bgAlpha, accentAlpha)
+	return blendPremultipliedARGB(accent, iconBadgeBG, bgAlpha, cutout)
 }
 
-func blendRGB(bg, fg uint32, mix float64) uint32 {
-	bgR := float64((bg >> 16) & 0xFF)
-	bgG := float64((bg >> 8) & 0xFF)
-	bgB := float64(bg & 0xFF)
-	fgR := float64((fg >> 16) & 0xFF)
-	fgG := float64((fg >> 8) & 0xFF)
-	fgB := float64(fg & 0xFF)
-	r := uint32(math.Round(bgR*(1-mix) + fgR*mix))
-	g := uint32(math.Round(bgG*(1-mix) + fgG*mix))
-	b := uint32(math.Round(bgB*(1-mix) + fgB*mix))
-	return (r << 16) | (g << 8) | b
+func distToWaveArc(x, y float64, arc waveArc) float64 {
+	vx := x - iconWaveOriginX
+	vy := y - iconWaveOriginY
+	ang := math.Atan2(vy, vx)
+	mid := (iconWaveStartRad + iconWaveEndRad) * 0.5
+	halfSpan := (iconWaveEndRad - iconWaveStartRad) * 0.5
+	delta := math.Remainder(ang-mid, 2.0*math.Pi)
+	if math.Abs(delta) <= halfSpan {
+		return math.Abs(math.Hypot(vx, vy) - arc.radius)
+	}
+	if delta < 0 {
+		return math.Hypot(x-arc.ep0X, y-arc.ep0Y)
+	}
+	return math.Hypot(x-arc.ep1X, y-arc.ep1Y)
 }
 
 func badgePixelColor(dist float64, accent uint32) uint32 {
@@ -216,17 +258,7 @@ func badgePixelColor(dist float64, accent uint32) uint32 {
 	if bgAlpha <= 0 {
 		return 0
 	}
-	ringOuter := smoothCoverage(iconRingOutRad - dist)
-	ringInner := smoothCoverage(dist - iconRingInRad)
-	ringAlpha := ringOuter * ringInner
-	dotAlpha := smoothCoverage(iconDotRad - dist)
-
-	accentAlpha := math.Max(ringAlpha, dotAlpha)
-	// Crisp dark gap between dot and ring already sits at iconBadgeBG.
-	if dist > iconDotRad+0.5 && dist < iconInnerGapRad {
-		accentAlpha = 0
-	}
-	return blendPremultipliedARGB(iconBadgeBG, accent, bgAlpha, accentAlpha)
+	return blendPremultipliedARGB(accent, iconBadgeBG, bgAlpha, 0)
 }
 
 func smoothCoverage(edgeDist float64) float64 {

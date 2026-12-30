@@ -3,6 +3,7 @@ package watchdog
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -73,6 +74,12 @@ func applyDefaults(d Deps) Deps {
 	if d.FetchOnlineIPs == nil {
 		d.FetchOnlineIPs = sources.FetchOnlineIPs
 	}
+	if d.FetchSmartCandidates == nil {
+		d.FetchSmartCandidates = sources.FetchSmartCandidates
+	}
+	if d.FetchRegionalDomains == nil {
+		d.FetchRegionalDomains = domains.FetchRegionalDomains
+	}
 	return applyDefaultIO(d)
 }
 
@@ -94,12 +101,6 @@ func applyDefaultIO(d Deps) Deps {
 	}
 	if d.ReadStatus == nil {
 		d.ReadStatus = hosts.ReadStatus
-	}
-	if d.HostsAlreadyMatches == nil {
-		d.HostsAlreadyMatches = hosts.AlreadyMatchesManaged
-	}
-	if d.UpdateHosts == nil {
-		d.UpdateHosts = hosts.UpdateWithOptions
 	}
 	if d.RemoveManaged == nil && d.RemoveManagedResult == nil {
 		d.RemoveManagedResult = hosts.RemoveManagedWithResult
@@ -123,6 +124,18 @@ func applyDefaultIO(d Deps) Deps {
 	if d.SaveConfig == nil {
 		d.SaveConfig = config.Save
 	}
+	return applyDefaultHostsMatchIO(d)
+}
+
+func applyDefaultHostsMatchIO(d Deps) Deps {
+	if d.HostsAlreadyMatches == nil && d.HostsAlreadyMatchesDomainIPs == nil {
+		d.HostsAlreadyMatchesDomainIPs = hosts.AlreadyMatchesDomainIPs
+		d.HostsAlreadyMatches = hosts.AlreadyMatchesManaged
+	}
+	if d.UpdateHosts == nil && d.UpdateHostsDomainIPs == nil {
+		d.UpdateHostsDomainIPs = hosts.UpdateWithDomainIPs
+		d.UpdateHosts = hosts.UpdateWithOptions
+	}
 	return d
 }
 
@@ -145,6 +158,7 @@ func NewService(d Deps) *Service {
 			FailThreshold:        d.Config.Watchdog.FailThreshold,
 			WatchdogEnabled:      d.Config.Watchdog.Enabled,
 			AutoRestartSpotify:   d.Config.Watchdog.AutoRestartSpotify,
+			AutoUpdateCheck:      d.Config.AutoUpdateCheck,
 			NotificationsEnabled: d.Config.NotificationsEnabled,
 			IsAdmin:              d.IsAdmin(),
 		},
@@ -194,6 +208,7 @@ func cloneSnapshot(in Snapshot) Snapshot {
 	if in.PendingApply != nil {
 		p := *in.PendingApply
 		p.PassedDomains = slices.Clone(in.PendingApply.PassedDomains)
+		p.DomainOverrides = maps.Clone(in.PendingApply.DomainOverrides)
 		out.PendingApply = &p
 	}
 	return out
@@ -293,6 +308,26 @@ func (s *Service) RunLightCheck(ctx context.Context) (bool, string, time.Duratio
 			s.snap.PingHistory = slices.Clone(s.snap.PingHistory[len(s.snap.PingHistory)-maxPingHistory:])
 		}
 		s.mu.Unlock()
+	}
+	s.emitUpdate()
+	return ok, ip, latency
+}
+
+// RunManualLightCheck performs a lightweight check and records a concise Activity event.
+func (s *Service) RunManualLightCheck(ctx context.Context) (bool, string, time.Duration) {
+	ok, ip, latency := s.RunLightCheck(ctx)
+	if ok {
+		target := ip
+		if target == "" {
+			target = "DNS"
+		}
+		ms := int(latency.Round(time.Millisecond).Milliseconds())
+		if latency > 0 && ms < 1 {
+			ms = 1
+		}
+		s.recordEvent(eventOK, i18n.Tf("watchdog.event_quick_ok", target, ms))
+	} else {
+		s.recordEvent(eventWarn, i18n.T("watchdog.event_quick_fail"))
 	}
 	s.emitUpdate()
 	return ok, ip, latency
@@ -542,6 +577,16 @@ func (s *Service) SetAutoRestartSpotify(enabled bool) {
 	s.emitUpdate()
 }
 
+// SetAutoUpdateCheck toggles automatic update checks and persists config.
+func (s *Service) SetAutoUpdateCheck(enabled bool) {
+	s.mu.Lock()
+	s.cfg.AutoUpdateCheck = enabled
+	s.snap.AutoUpdateCheck = enabled
+	s.mu.Unlock()
+	s.persistConfig()
+	s.emitUpdate()
+}
+
 // SetNotificationsEnabled toggles user notifications and persists config.
 func (s *Service) SetNotificationsEnabled(enabled bool) {
 	s.mu.Lock()
@@ -559,6 +604,7 @@ func (s *Service) SetLanguage(lang i18n.Lang) {
 	s.mu.Lock()
 	i18n.Set(lang)
 	s.cfg.Language = string(lang)
+	s.relocalizeStatusLocked()
 	ev := s.appendEventLocked(eventInfo, i18n.Tf("ui.lang.saved", i18n.DisplayName(lang)))
 	s.mu.Unlock()
 	s.finishLanguageChange(ev)
@@ -570,10 +616,61 @@ func (s *Service) ToggleLanguage() i18n.Lang {
 	s.mu.Lock()
 	lang := i18n.Toggle()
 	s.cfg.Language = string(lang)
+	s.relocalizeStatusLocked()
 	ev := s.appendEventLocked(eventInfo, i18n.Tf("ui.lang.saved", i18n.DisplayName(lang)))
 	s.mu.Unlock()
 	s.finishLanguageChange(ev)
 	return lang
+}
+
+func (s *Service) relocalizeStatusLocked() {
+	switch s.snap.State {
+	case StateStarting:
+		s.snap.StatusText = i18n.T("watchdog.status_init")
+	case StateOK:
+		target := s.snap.ActiveIP
+		if target == "" {
+			target = "DNS"
+		}
+		s.snap.StatusText = i18n.Tf("watchdog.status_ok", target, s.snap.LastPingMs)
+	case StateSuspect:
+		s.snap.StatusText = i18n.Tf("watchdog.status_suspect", s.snap.Failures, s.snap.FailThreshold)
+	case StateOffline:
+		s.snap.StatusText = i18n.T("watchdog.status_offline")
+	case StateScanning:
+		s.snap.StatusText = i18n.T("watchdog.status_scanning")
+	case StateCooldown:
+		key := matchLocalizedKey(s.snap.StatusText, "watchdog.status_cooldown_fail")
+		if key == "" {
+			key = "watchdog.status_cooldown_switch"
+		}
+		s.snap.StatusText = i18n.T(key)
+	case StatePaused:
+		if !s.cfg.Watchdog.Enabled {
+			s.snap.StatusText = i18n.T("watchdog.status_disabled")
+		} else {
+			s.snap.StatusText = i18n.T("watchdog.status_paused")
+		}
+	case StateNeedsApply:
+		key := matchLocalizedKey(s.snap.StatusText,
+			"watchdog.status_pending_auto_off",
+			"watchdog.status_needs_admin",
+			"watchdog.status_uac_cancelled",
+		)
+		if key == "" {
+			key = "watchdog.status_pending"
+		}
+		s.snap.StatusText = i18n.T(key)
+	}
+}
+
+func matchLocalizedKey(text string, keys ...string) string {
+	for _, k := range keys {
+		if text == i18n.For(i18n.LangRU, k) || text == i18n.For(i18n.LangEN, k) {
+			return k
+		}
+	}
+	return ""
 }
 
 func (s *Service) finishLanguageChange(ev Event) {

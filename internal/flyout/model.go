@@ -29,6 +29,7 @@ const (
 	ControlTabServers
 	ControlTabSettings
 
+	ControlUpdateApply
 	ControlPendingApply
 	ControlPrimaryCTA
 	ControlQuickCheck
@@ -42,6 +43,7 @@ const (
 	ControlToggleAutoRestart
 	ControlToggleNotifications
 	ControlToggleAutostart
+	ControlToggleAutoUpdate
 	ControlRemoveHosts
 	ControlRestoreHosts
 	ControlElevate
@@ -102,6 +104,7 @@ type Snapshot struct {
 	ActiveIP             string
 	DomainCount          int
 	HasCovers            bool
+	CoverFallbackIP      string
 	LastPingMs           int
 	PingHistory          []int
 	NextCheckAt          time.Time
@@ -111,15 +114,22 @@ type Snapshot struct {
 	ManualPaused         bool
 	AutoRestartSpotify   bool
 	NotificationsEnabled bool
+	AutoUpdateCheck      bool
 	IsAdmin              bool
 	HasPending           bool
 	PendingIP            string
 	PendingPassed        int
 	PendingTotal         int
 	PendingPingMs        int
+	QuickCheckState      string
+	QuickCheckPingMs     int
+	QuickCheckSeq        uint64
 	AutostartInstalled   bool
 	LatestReleaseTag     string
 	LatestReleaseURL     string
+	UpdateState          string
+	UpdateProgress       int
+	UpdateError          string
 	Version              string
 	Lang                 string
 	Events               []EventItem
@@ -137,6 +147,7 @@ type Callbacks struct {
 	TogglePause         func()
 	ToggleAutoRestart   func()
 	ToggleNotifications func()
+	ToggleAutoUpdate    func()
 	RestartSpotify      func()
 	RemoveHosts         func()
 	RestoreHosts        func()
@@ -144,6 +155,7 @@ type Callbacks struct {
 	ToggleLanguage      func()
 	Elevate             func()
 	CheckUpdate         func()
+	InstallUpdate       func()
 	OpenDataDir         func()
 	OpenLog             func()
 	Confirm             func(title, msg string) bool
@@ -167,6 +179,12 @@ type State struct {
 	synced           bool
 	prevState        string
 	prevWorkingCount int
+	prevQuickSeq     uint64
+}
+
+// HasUpdateBanner reports whether Overview should show the update card.
+func HasUpdateBanner(snap Snapshot) bool {
+	return snap.LatestReleaseTag != "" || snap.UpdateState != ""
 }
 
 // NewState creates a flyout State initialized to TabOverview.
@@ -207,8 +225,10 @@ func (s *State) SyncSnapshot(snap Snapshot) {
 	immediate := !s.synced
 	s.Snap = snap
 	s.syncCTAPhase(snap.State)
+	s.syncQuickPhase(snap, immediate)
 	s.syncSwitches(snap, immediate)
 	s.Anim.SetPending(snap.HasPending, immediate)
+	s.Anim.SetUpdateProgress(snap.UpdateProgress, immediate)
 
 	working := WorkingServers(snap)
 	if !immediate && s.prevWorkingCount == 0 && len(working) > 0 {
@@ -240,12 +260,41 @@ func (s *State) syncCTAPhase(state string) {
 	}
 }
 
+func (s *State) syncQuickPhase(snap Snapshot, immediate bool) {
+	switch snap.QuickCheckState {
+	case "checking":
+		s.Anim.SetQuickPhase(QuickChecking)
+	case "ok":
+		if !immediate && (snap.QuickCheckSeq != s.prevQuickSeq || s.Anim.QuickPhase == QuickChecking) {
+			s.restartQuickPhase(QuickOK)
+		}
+	case "fail":
+		if !immediate && (snap.QuickCheckSeq != s.prevQuickSeq || s.Anim.QuickPhase == QuickChecking) {
+			s.restartQuickPhase(QuickFail)
+		}
+	default:
+		if s.Anim.QuickPhase == QuickChecking {
+			s.Anim.SetQuickPhase(QuickIdle)
+		}
+	}
+	s.prevQuickSeq = snap.QuickCheckSeq
+}
+
+func (s *State) restartQuickPhase(phase QuickPhase) {
+	if s.Anim.QuickPhase == phase {
+		s.Anim.QuickElapsed = 0
+		return
+	}
+	s.Anim.SetQuickPhase(phase)
+}
+
 func (s *State) syncSwitches(snap Snapshot, immediate bool) {
 	s.Anim.SetSwitchTarget(0, snap.WatchdogEnabled, immediate)
 	s.Anim.SetSwitchTarget(1, snap.ManualPaused, immediate)
 	s.Anim.SetSwitchTarget(2, snap.AutoRestartSpotify, immediate)
 	s.Anim.SetSwitchTarget(3, snap.NotificationsEnabled, immediate)
 	s.Anim.SetSwitchTarget(4, snap.AutostartInstalled, immediate)
+	s.Anim.SetSwitchTarget(5, snap.AutoUpdateCheck, immediate)
 }
 
 // SetTab switches the active tab with interruptible indicator and slide motion.
@@ -351,6 +400,9 @@ func (s *State) FocusableControls() []ControlID {
 	}
 	switch s.ActiveTab {
 	case TabOverview:
+		if HasUpdateBanner(s.Snap) {
+			ids = append(ids, ControlUpdateApply)
+		}
 		if s.Snap.HasPending {
 			ids = append(ids, ControlPendingApply)
 		}
@@ -367,7 +419,7 @@ func (s *State) FocusableControls() []ControlID {
 	case TabSettings:
 		ids = append(ids,
 			ControlToggleWatchdog, ControlTogglePause, ControlToggleAutoRestart,
-			ControlToggleNotifications, ControlToggleAutostart,
+			ControlToggleNotifications, ControlToggleAutostart, ControlToggleAutoUpdate,
 			ControlRemoveHosts, ControlRestoreHosts,
 		)
 		if !s.Snap.IsAdmin {
@@ -616,9 +668,12 @@ func (s *State) activateServerRow(idx int) {
 func (s *State) activateHeaderOrTab(id ControlID) bool {
 	switch id {
 	case ControlVersionPill, ControlUtilUpdate:
-		callIf(s.CB.CheckUpdate)
+		s.activateUpdateAction()
 	case ControlLangPill:
 		callIf(s.CB.ToggleLanguage)
+		if s.CB.Snapshot != nil {
+			s.SyncSnapshot(s.CB.Snapshot())
+		}
 	case ControlClose:
 		callIf(s.CB.Hide)
 	case ControlTabOverview:
@@ -633,8 +688,18 @@ func (s *State) activateHeaderOrTab(id ControlID) bool {
 	return true
 }
 
+func (s *State) activateUpdateAction() {
+	if s.Snap.LatestReleaseTag != "" && s.CB.InstallUpdate != nil {
+		s.CB.InstallUpdate()
+		return
+	}
+	callIf(s.CB.CheckUpdate)
+}
+
 func (s *State) activateOverview(id ControlID) bool {
 	switch id {
+	case ControlUpdateApply:
+		s.activateUpdateAction()
 	case ControlPendingApply:
 		callIf(s.CB.ApplyPending)
 	case ControlPrimaryCTA, ControlServersEmptyCTA:
@@ -665,6 +730,8 @@ func (s *State) activateSettingsOrUtil(id ControlID) {
 		callIf(s.CB.ToggleNotifications)
 	case ControlToggleAutostart:
 		callIf(s.CB.ToggleAutostart)
+	case ControlToggleAutoUpdate:
+		callIf(s.CB.ToggleAutoUpdate)
 	case ControlRemoveHosts:
 		s.confirmAndRun(i18n.T("tray.confirm_remove_title"), i18n.T("tray.confirm_remove_msg"), s.CB.RemoveHosts)
 	case ControlRestoreHosts:

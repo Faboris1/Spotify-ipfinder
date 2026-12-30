@@ -167,6 +167,49 @@ func TestEnglishTableColumnWidths(t *testing.T) {
 	}
 }
 
+func TestV23UpdateAndQuickCheckKeys(t *testing.T) {
+	keys := []string{
+		"flyout.quick.checking",
+		"flyout.quick.ok",
+		"flyout.quick.fail",
+		"flyout.settings.auto_update",
+		"flyout.update.title",
+		"flyout.update.subtitle",
+		"flyout.update.btn",
+		"flyout.update.downloading",
+		"flyout.update.verifying",
+		"flyout.update.installing",
+		"flyout.update.restarting",
+		"flyout.update.err",
+		"flyout.hero.cover_fallback",
+		"tray.toggle_auto_update",
+		"tray.install_update",
+		"watchdog.event_quick_ok",
+		"watchdog.event_quick_fail",
+		"watchdog.event_cover_fallback",
+		"cli.tray.notify_update_installing",
+		"cli.tray.notify_update_install_e",
+		"cli.err.flag_elevated_update",
+	}
+	for _, k := range keys {
+		if _, ok := messagesRU[k]; !ok {
+			t.Errorf("missing RU key %q", k)
+		}
+		if _, ok := messagesEN[k]; !ok {
+			t.Errorf("missing EN key %q", k)
+		}
+	}
+	if got := Forf(LangEN, "flyout.update.downloading", 55); got != "Downloading 55%…" {
+		t.Errorf("EN downloading = %q", got)
+	}
+	if got := Forf(LangRU, "flyout.update.downloading", 55); got != "Скачивание 55%…" {
+		t.Errorf("RU downloading = %q", got)
+	}
+	if got := Forf(LangEN, "watchdog.event_quick_ok", "1.1.1.1", 12); got != "Quick check: 1.1.1.1 (12 ms)" {
+		t.Errorf("EN event_quick_ok = %q", got)
+	}
+}
+
 func TestConcurrentAccess(t *testing.T) {
 	prev := Current()
 	t.Cleanup(func() { Set(prev) })

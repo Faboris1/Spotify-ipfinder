@@ -90,8 +90,16 @@ type StateSnapshot struct {
 	Version              string
 	Lang                 string
 	AutostartInstalled   bool
+	AutoUpdateCheck      bool
 	LatestReleaseTag     string
 	LatestReleaseURL     string
+	QuickCheckState      string
+	QuickCheckPingMs     int
+	QuickCheckSeq        uint64
+	UpdateState          string
+	UpdateProgress       int
+	UpdateError          string
+	CoverFallbackIP      string
 	Choices              []IPChoice
 }
 
@@ -126,6 +134,8 @@ const (
 	CmdOpenLog
 	CmdQuit
 	CmdToggleLanguage
+	CmdToggleAutoUpdate
+	CmdInstallUpdate
 
 	// CmdPickIPBase is the base ID for IP submenu entries (CmdPickIPBase + index).
 	CmdPickIPBase uint32 = 2000
@@ -153,9 +163,11 @@ type Backend interface {
 	RemoveHosts()
 	RestoreHosts()
 	ToggleAutostart()
+	ToggleAutoUpdate()
 	ToggleLanguage()
 	Elevate()
 	CheckUpdate()
+	InstallUpdate()
 	OpenDataDir()
 	OpenLog()
 	Confirm(title, message string) bool
@@ -330,16 +342,17 @@ func buildHostsItems() []MenuItemSpec {
 func buildSystemItems(s StateSnapshot) []MenuItemSpec {
 	items := []MenuItemSpec{
 		checkItem(CmdToggleAutostart, i18n.T("tray.toggle_autostart"), s.AutostartInstalled),
+		checkItem(CmdToggleAutoUpdate, i18n.T("tray.toggle_auto_update"), s.AutoUpdateCheck),
 	}
 	if !s.IsAdmin {
 		items = append(items, actionItem(CmdElevate, i18n.T("tray.elevate")))
 	}
-	updateLabel := i18n.T("tray.check_update")
 	if tag := cleanOneLine(s.LatestReleaseTag); tag != "" {
-		updateLabel = i18n.Tf("tray.update_available", tag)
+		items = append(items, actionItem(CmdInstallUpdate, i18n.Tf("tray.install_update", tag)))
+	} else {
+		items = append(items, actionItem(CmdCheckUpdate, i18n.T("tray.check_update")))
 	}
 	items = append(items,
-		actionItem(CmdCheckUpdate, updateLabel),
 		actionItem(CmdToggleLanguage, i18n.T("tray.toggle_language")),
 		actionItem(CmdOpenDataDir, i18n.T("tray.open_data_dir")),
 		actionItem(CmdOpenLog, i18n.T("tray.open_log")),
@@ -397,14 +410,26 @@ func dispatchStaticCommand(id uint32, b Backend) bool {
 		if b.Confirm(i18n.T("tray.confirm_restore_title"), i18n.T("tray.confirm_restore_msg")) {
 			b.RestoreHosts()
 		}
+	default:
+		return dispatchSystemCommand(id, b)
+	}
+	return true
+}
+
+func dispatchSystemCommand(id uint32, b Backend) bool {
+	switch id {
 	case CmdToggleAutostart:
 		b.ToggleAutostart()
+	case CmdToggleAutoUpdate:
+		b.ToggleAutoUpdate()
 	case CmdToggleLanguage:
 		b.ToggleLanguage()
 	case CmdElevate:
 		b.Elevate()
 	case CmdCheckUpdate:
 		b.CheckUpdate()
+	case CmdInstallUpdate:
+		b.InstallUpdate()
 	case CmdOpenDataDir:
 		b.OpenDataDir()
 	case CmdOpenLog:

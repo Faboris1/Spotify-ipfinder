@@ -12,7 +12,7 @@ func rectsOverlap(a, b Rect) bool {
 func assertLayoutInvariants(t *testing.T, name string, l Layout) {
 	t.Helper()
 	if l.Window.W != LogicalWidth || l.Window.H != LogicalHeight {
-		t.Fatalf("%s: window size = %vx%v, want 372x512", name, l.Window.W, l.Window.H)
+		t.Fatalf("%s: window size = %vx%v, want 400x548", name, l.Window.W, l.Window.H)
 	}
 	for i, ht := range l.Hits {
 		if ht.Rect.X < 0 || ht.Rect.Y < 0 || ht.Rect.X+ht.Rect.W > LogicalWidth || ht.Rect.Y+ht.Rect.H > LogicalHeight {
@@ -37,13 +37,16 @@ func TestAllTabLayoutsAndInvariants(t *testing.T) {
 		snap    Snapshot
 		scrollY float32
 	}{
-		{"overview-normal", TabOverview, Snapshot{HasPending: false}, 0},
+		{"overview-normal", TabOverview, Snapshot{}, 0},
+		{"overview-update", TabOverview, Snapshot{LatestReleaseTag: "v2.4.0"}, 0},
 		{"overview-pending", TabOverview, Snapshot{HasPending: true}, 0},
+		{"overview-both", TabOverview, Snapshot{LatestReleaseTag: "v2.4.0", HasPending: true}, 0},
+		{"overview-updating-state", TabOverview, Snapshot{UpdateState: "downloading"}, 0},
 		{"servers-empty", TabServers, Snapshot{}, 0},
-		{"servers-7", TabServers, Snapshot{Servers: makeServers(7)}, 0},
-		{"servers-12-top", TabServers, Snapshot{Servers: makeServers(12)}, 0},
-		{"servers-12-mid", TabServers, Snapshot{Servers: makeServers(12)}, 96},
-		{"servers-12-end", TabServers, Snapshot{Servers: makeServers(12)}, 999},
+		{"servers-8", TabServers, Snapshot{Servers: makeServers(8)}, 0},
+		{"servers-14-top", TabServers, Snapshot{Servers: makeServers(14)}, 0},
+		{"servers-14-mid", TabServers, Snapshot{Servers: makeServers(14)}, 96},
+		{"servers-14-end", TabServers, Snapshot{Servers: makeServers(14)}, 999},
 		{"settings-user", TabSettings, Snapshot{IsAdmin: false}, 0},
 		{"settings-admin", TabSettings, Snapshot{IsAdmin: true}, 0},
 	}
@@ -54,30 +57,47 @@ func TestAllTabLayoutsAndInvariants(t *testing.T) {
 		})
 	}
 
-	// Verify exact 512px geometry anchors.
+	// Verify exact 548px bottom anchors across ALL Overview modes (bottom pad = 16px).
 	ov := ComputeLayout(Snapshot{}, TabOverview, 0)
-	if ov.ActivityCard.Y+ov.ActivityCard.H != 496 || ov.ActivityRowCount != 3 {
-		t.Fatalf("overview normal activity mismatch: %+v", ov.ActivityCard)
+	if ov.ActivityCard.Y+ov.ActivityCard.H != 532 || ov.ActivityRowCount != 3 || ov.HeroCard.H != 150 {
+		t.Fatalf("overview normal mismatch: hero=%+v activity=%+v rows=%d", ov.HeroCard, ov.ActivityCard, ov.ActivityRowCount)
+	}
+	ovu := ComputeLayout(Snapshot{LatestReleaseTag: "v2.4.0"}, TabOverview, 0)
+	if ovu.UpdateCard.H != 56 || ovu.UpdateApplyBtn.W != 134 || ovu.ActivityCard.Y+ovu.ActivityCard.H != 532 || ovu.ActivityRowCount != 2 {
+		t.Fatalf("overview update mismatch: update=%+v btn=%+v activity=%+v", ovu.UpdateCard, ovu.UpdateApplyBtn, ovu.ActivityCard)
 	}
 	ovp := ComputeLayout(Snapshot{HasPending: true}, TabOverview, 0)
-	if ovp.PendingCard.H != 60 || ovp.ActivityCard.Y+ovp.ActivityCard.H != 496 || ovp.ActivityRowCount != 2 {
-		t.Fatalf("overview pending mismatch: pending=%+v activity=%+v", ovp.PendingCard, ovp.ActivityCard)
+	if ovp.PendingCard.H != 56 || ovp.PendingApplyBtn.W != 112 || ovp.ActivityCard.Y+ovp.ActivityCard.H != 532 || ovp.ActivityRowCount != 2 {
+		t.Fatalf("overview pending mismatch: pending=%+v btn=%+v activity=%+v", ovp.PendingCard, ovp.PendingApplyBtn, ovp.ActivityCard)
+	}
+	ovb := ComputeLayout(Snapshot{LatestReleaseTag: "v2.4.0", HasPending: true}, TabOverview, 0)
+	if ovb.UpdateCard.H != 50 || ovb.PendingCard.H != 52 || ovb.ActivityCard.Y+ovb.ActivityCard.H != 532 || ovb.ActivityRowCount != 2 {
+		t.Fatalf("overview both mismatch: update=%+v pending=%+v activity=%+v", ovb.UpdateCard, ovb.PendingCard, ovb.ActivityCard)
 	}
 
-	// Verify scrollbar visibility threshold (> 7 rows).
-	s7 := ComputeLayout(Snapshot{Servers: makeServers(7)}, TabServers, 0)
-	if s7.ScrollbarVisible || s7.MaxScrollY != 0 {
-		t.Fatalf("7 rows must not show scrollbar")
+	// Verify Settings 6-toggle exact 548px geometry.
+	st := ComputeLayout(Snapshot{}, TabSettings, 0)
+	if SettingsToggleCount != 6 || st.TogglesCard.H != 236 || st.SystemCard.H != 122 {
+		t.Fatalf("settings mismatch: toggles=%+v system=%+v", st.TogglesCard, st.SystemCard)
 	}
-	s12 := ComputeLayout(Snapshot{Servers: makeServers(12)}, TabServers, 100)
-	if !s12.ScrollbarVisible || s12.MaxScrollY != 12*48-ServerListHeight {
-		t.Fatalf("12 rows scrollbar mismatch: vis=%v max=%v", s12.ScrollbarVisible, s12.MaxScrollY)
+	if st.UtilQuitBtn.X+st.UtilQuitBtn.W != 384 || st.UtilQuitBtn.Y+st.UtilQuitBtn.H != 532 {
+		t.Fatalf("settings util bar mismatch: quit=%+v", st.UtilQuitBtn)
+	}
+
+	// Verify scrollbar visibility threshold (> 8 rows).
+	s8 := ComputeLayout(Snapshot{Servers: makeServers(8)}, TabServers, 0)
+	if s8.ScrollbarVisible || s8.MaxScrollY != 0 {
+		t.Fatalf("8 rows must not show scrollbar")
+	}
+	s14 := ComputeLayout(Snapshot{Servers: makeServers(14)}, TabServers, 100)
+	if !s14.ScrollbarVisible || s14.MaxScrollY != 14*48-ServerListHeight {
+		t.Fatalf("14 rows scrollbar mismatch: vis=%v max=%v", s14.ScrollbarVisible, s14.MaxScrollY)
 	}
 	// HitTest must resolve a visible server row and reject outside viewport.
-	if ht, ok := s12.HitTest(100, ServerListTop+10); !ok || ht.ID < ControlServerRowBase {
+	if ht, ok := s14.HitTest(100, ServerListTop+10); !ok || ht.ID < ControlServerRowBase {
 		t.Fatalf("expected hit on scrolled server row, got (%+v, %v)", ht, ok)
 	}
-	if _, ok := s12.HitTest(1, 511); ok {
+	if _, ok := s14.HitTest(1, 547); ok {
 		t.Fatalf("expected miss in bottom margin")
 	}
 }
@@ -101,7 +121,7 @@ func TestRectHelpers(t *testing.T) {
 }
 
 func TestSparklineAndCatmullRom(t *testing.T) {
-	box := Rect{32, 196, 308, 40}
+	box := Rect{32, 202, 336, 44}
 	if pts := SparklinePoints(nil, box, 18); pts != nil {
 		t.Fatalf("expected nil for empty samples")
 	}
@@ -143,12 +163,12 @@ func TestSparklineAndCatmullRom(t *testing.T) {
 
 func TestComputeAnchorRectAllEdgesAndMultiMonitor(t *testing.T) {
 	wa := Rect{0, 0, 1920, 1040}
-	w, h, m := float32(372), float32(512), float32(12)
+	w, h, m := float32(400), float32(548), float32(12)
 
 	// Bottom taskbar.
 	x, y, dy := ComputeAnchorRect(wa, 1700, 1038, w, h, m)
-	if x != 1514 || y != 516 || dy != 10 {
-		t.Fatalf("bottom = (%d, %d, %v), want (1514, 516, 10)", x, y, dy)
+	if x != 1500 || y != 480 || dy != 10 {
+		t.Fatalf("bottom = (%d, %d, %v), want (1500, 480, 10)", x, y, dy)
 	}
 	// Bottom corner clamping.
 	x, _, _ = ComputeAnchorRect(wa, 1918, 1038, w, h, m)
@@ -180,7 +200,7 @@ func TestComputeAnchorRectAllEdgesAndMultiMonitor(t *testing.T) {
 		t.Fatalf("negative monitor Y mismatch: y=%d", y)
 	}
 	// Oversized window fallback clamps to workArea start.
-	x, y, _ = ComputeAnchorRect(Rect{10, 20, 200, 200}, 100, 100, 372, 512, 12)
+	x, y, _ = ComputeAnchorRect(Rect{10, 20, 200, 200}, 100, 100, 400, 548, 12)
 	if x != 10 || y != 20 {
 		t.Fatalf("oversized fallback = (%d, %d), want (10, 20)", x, y)
 	}

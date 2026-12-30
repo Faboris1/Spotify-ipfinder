@@ -2,6 +2,7 @@ package watchdog
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -182,7 +183,7 @@ func (w *Watchdog) shouldRun(now time.Time) bool {
 }
 
 func (w *Watchdog) checkClearPending(ctx context.Context, ip string) ([]string, bool) {
-	if ip == "" || w.svc.d.HostsAlreadyMatches == nil {
+	if ip == "" || (w.svc.d.HostsAlreadyMatches == nil && w.svc.d.HostsAlreadyMatchesDomainIPs == nil) {
 		return nil, false
 	}
 	w.svc.mu.Lock()
@@ -192,10 +193,11 @@ func (w *Watchdog) checkClearPending(ctx context.Context, ip string) ([]string, 
 		return nil, false
 	}
 	pendingDomains := slices.Clone(pending.PassedDomains)
+	pendingOverrides := maps.Clone(pending.DomainOverrides)
 	extraCDN := w.svc.cfg.ExtraCDN
 	w.svc.mu.Unlock()
 
-	if !w.svc.d.HostsAlreadyMatches(w.svc.d.HostsPath, ip, pendingDomains, domains.AllManagedHosts(extraCDN)) {
+	if !w.svc.hostsMatches(ip, pendingDomains, pendingOverrides, domains.AllManagedHosts(extraCDN)) {
 		return nil, false
 	}
 	return pendingDomains, true

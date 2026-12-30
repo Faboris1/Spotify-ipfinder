@@ -3,6 +3,7 @@ package watchdog
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"time"
 
@@ -42,6 +43,9 @@ func (s *Service) FullScanAndApply(ctx context.Context, reason string, allowUAC 
 	}
 
 	checks := domains.DefaultDomains(cfg.ExtraCDN)
+	if s.d.FetchRegionalDomains != nil {
+		checks = domains.MergeRegionalChecks(checks, s.d.FetchRegionalDomains(ctx, nil))
+	}
 	results, err := s.d.Prober.FullCheck(ctx, alive, checks)
 	if err != nil {
 		return s.finishCancelledOrErr(ctx, err, len(candidates))
@@ -139,16 +143,33 @@ func (s *Service) gatherCandidates(ctx context.Context, cfg config.Config) (cand
 	}
 	if s.d.FetchOnlineIPs != nil {
 		online, warnings := s.d.FetchOnlineIPs(ctx, cfg.ListURLs, nil, 0)
-		for _, w := range warnings {
-			if w != "" {
-				s.recordEvent(eventWarn, w)
-			}
-		}
+		s.recordCappedWarnings(warnings, 0)
 		for _, ip := range online {
 			add(ip)
 		}
 	}
+	if s.d.FetchSmartCandidates != nil {
+		smart, warnings := s.d.FetchSmartCandidates(ctx, nil)
+		s.recordCappedWarnings(warnings, 5)
+		for _, ip := range smart {
+			add(ip)
+		}
+	}
 	return candidates, existing, localLoadOK
+}
+
+func (s *Service) recordCappedWarnings(warnings []string, limit int) {
+	recorded := 0
+	for _, w := range warnings {
+		if w == "" {
+			continue
+		}
+		s.recordEvent(eventWarn, w)
+		recorded++
+		if limit > 0 && recorded >= limit {
+			break
+		}
+	}
 }
 
 func (s *Service) finishCancelledOrErr(ctx context.Context, err error, scanned int) ScanSummary {
@@ -211,25 +232,72 @@ func (s *Service) processScanResults(
 	}
 
 	best := working[0]
+	overrides, coverIP := selectCoverOverrides(working)
+	if coverIP != "" {
+		s.recordEvent(eventInfo, i18n.Tf("watchdog.event_cover_fallback", coverIP))
+	}
 	summary.BestIP = best.IP
 	summary.BestPassed = best.PassedCount
 	summary.BestTotal = best.TotalDomains
 	summary.BestPing = best.Latency
 
 	if reason == "watchdog" && !cfg.Watchdog.AutoApplyHosts {
-		s.storePending(best, now, notify, i18n.T("watchdog.status_pending_auto_off"))
+		s.storePending(best, overrides, now, notify, i18n.T("watchdog.status_pending_auto_off"))
 		summary.Pending = true
 		summary.Message = i18n.Tf("watchdog.msg_found_pending", best.IP, best.PassedCount, best.TotalDomains)
 		return summary
 	}
 
-	applied := s.applyIP(ctx, best, cfg, allowUAC, notify)
+	applied := s.applyIP(ctx, best, overrides, cfg, allowUAC, notify)
 	summary.HostsChanged = applied.HostsChanged
 	summary.Applied = applied.Applied
 	summary.Pending = applied.Pending
 	summary.NeedsAdmin = applied.NeedsAdmin
 	summary.Message = applied.Message
 	return summary
+}
+
+var coverFallbackDomains = []string{"misc.scdn.co", "i.scdn.co"}
+
+func selectCoverOverrides(working []probe.IPResult) (map[string]string, string) {
+	if len(working) < 2 {
+		return nil, ""
+	}
+	bestPassed := make(map[string]struct{}, len(working[0].PassedDomains))
+	for _, d := range working[0].PassedDomains {
+		bestPassed[d] = struct{}{}
+	}
+	var overrides map[string]string
+	for _, dom := range coverFallbackDomains {
+		if _, ok := bestPassed[dom]; ok {
+			continue
+		}
+		if ip := findFallbackIPForDomain(working[1:], dom); ip != "" {
+			if overrides == nil {
+				overrides = make(map[string]string)
+			}
+			overrides[dom] = ip
+		}
+	}
+	return overrides, primaryCoverOverrideIP(overrides)
+}
+
+func findFallbackIPForDomain(candidates []probe.IPResult, domain string) string {
+	for _, r := range candidates {
+		if slices.Contains(r.PassedDomains, domain) {
+			return r.IP
+		}
+	}
+	return ""
+}
+
+func primaryCoverOverrideIP(overrides map[string]string) string {
+	for _, dom := range coverFallbackDomains {
+		if ip := overrides[dom]; ip != "" {
+			return ip
+		}
+	}
+	return ""
 }
 
 func toResultEntries(results []probe.IPResult, minPass int) ([]storage.ResultEntry, []string, []probe.IPResult) {
@@ -283,19 +351,20 @@ func (s *Service) persistScanOutputs(now time.Time, cfg config.Config, existing,
 	}
 }
 
-func newPendingApply(best probe.IPResult, now time.Time) *PendingApply {
+func newPendingApply(best probe.IPResult, overrides map[string]string, now time.Time) *PendingApply {
 	return &PendingApply{
-		IP:            best.IP,
-		PassedDomains: slices.Clone(best.PassedDomains),
-		PassedCount:   best.PassedCount,
-		TotalDomains:  best.TotalDomains,
-		Latency:       best.Latency,
-		FoundAt:       now,
+		IP:              best.IP,
+		PassedDomains:   slices.Clone(best.PassedDomains),
+		DomainOverrides: maps.Clone(overrides),
+		PassedCount:     best.PassedCount,
+		TotalDomains:    best.TotalDomains,
+		Latency:         best.Latency,
+		FoundAt:         now,
 	}
 }
 
-func (s *Service) storePending(best probe.IPResult, now time.Time, notify bool, text string) {
-	pending := newPendingApply(best, now)
+func (s *Service) storePending(best probe.IPResult, overrides map[string]string, now time.Time, notify bool, text string) {
+	pending := newPendingApply(best, overrides, now)
 	s.mu.Lock()
 	s.snap.PendingApply = pending
 	s.snap.State = StateNeedsApply
@@ -309,40 +378,78 @@ func (s *Service) storePending(best probe.IPResult, now time.Time, notify bool, 
 	}
 }
 
-func (s *Service) applyIP(ctx context.Context, best probe.IPResult, cfg config.Config, allowUAC, notify bool) ScanSummary {
+func (s *Service) hostsMatches(ip string, passed []string, overrides map[string]string, managed []string) bool {
+	if len(overrides) > 0 && s.d.HostsAlreadyMatchesDomainIPs != nil {
+		return s.d.HostsAlreadyMatchesDomainIPs(s.d.HostsPath, ip, passed, overrides, managed)
+	}
+	if s.d.HostsAlreadyMatches != nil {
+		return s.d.HostsAlreadyMatches(s.d.HostsPath, ip, passed, managed)
+	}
+	if s.d.HostsAlreadyMatchesDomainIPs != nil {
+		return s.d.HostsAlreadyMatchesDomainIPs(s.d.HostsPath, ip, passed, overrides, managed)
+	}
+	return false
+}
+
+func (s *Service) updateHosts(ip string, passed []string, overrides map[string]string, managed []string, keep int, force bool) (bool, error) {
+	if len(overrides) > 0 && s.d.UpdateHostsDomainIPs != nil {
+		return s.d.UpdateHostsDomainIPs(s.d.HostsPath, s.d.DataDir, ip, passed, overrides, managed, keep, force)
+	}
+	if s.d.UpdateHosts != nil {
+		return s.d.UpdateHosts(s.d.HostsPath, s.d.DataDir, ip, passed, managed, keep, force)
+	}
+	if s.d.UpdateHostsDomainIPs != nil {
+		return s.d.UpdateHostsDomainIPs(s.d.HostsPath, s.d.DataDir, ip, passed, overrides, managed, keep, force)
+	}
+	return false, errors.New("hosts updater unavailable")
+}
+
+func (s *Service) elevatedApply(ctx context.Context, ip string, passed []string, overrides map[string]string, managed []string) (bool, error) {
+	if len(overrides) > 0 && s.d.ElevatedApplyDomainIPs != nil {
+		return s.d.ElevatedApplyDomainIPs(ctx, ip, passed, overrides, managed)
+	}
+	if s.d.ElevatedApply != nil {
+		return s.d.ElevatedApply(ctx, ip, passed, managed)
+	}
+	if s.d.ElevatedApplyDomainIPs != nil {
+		return s.d.ElevatedApplyDomainIPs(ctx, ip, passed, overrides, managed)
+	}
+	return false, errNeedsAdmin
+}
+
+func (s *Service) applyIP(ctx context.Context, best probe.IPResult, overrides map[string]string, cfg config.Config, allowUAC, notify bool) ScanSummary {
 	managed := domains.AllManagedHosts(cfg.ExtraCDN)
 	isAdmin := s.d.IsAdmin()
-	if !isAdmin && s.d.HostsAlreadyMatches != nil &&
-		s.d.HostsAlreadyMatches(s.d.HostsPath, best.IP, best.PassedDomains, managed) {
-		return s.finishApplySuccess(ctx, best, cfg, isAdmin, false, notify)
+	if !isAdmin && s.hostsMatches(best.IP, best.PassedDomains, overrides, managed) {
+		return s.finishApplySuccess(ctx, best, overrides, cfg, isAdmin, false, notify)
 	}
 	var (
 		changed bool
 		err     error
 	)
 	if isAdmin {
-		changed, err = s.d.UpdateHosts(s.d.HostsPath, s.d.DataDir, best.IP, best.PassedDomains, managed, cfg.KeepBackups, false)
-	} else if allowUAC && s.d.ElevatedApply != nil {
-		changed, err = s.d.ElevatedApply(ctx, best.IP, best.PassedDomains, managed)
+		changed, err = s.updateHosts(best.IP, best.PassedDomains, overrides, managed, cfg.KeepBackups, false)
+	} else if allowUAC && (s.d.ElevatedApply != nil || s.d.ElevatedApplyDomainIPs != nil) {
+		changed, err = s.elevatedApply(ctx, best.IP, best.PassedDomains, overrides, managed)
 	} else {
-		s.storePending(best, s.d.Now(), notify, i18n.T("watchdog.status_needs_admin"))
+		s.storePending(best, overrides, s.d.Now(), notify, i18n.T("watchdog.status_needs_admin"))
 		return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: true, Message: i18n.T("watchdog.msg_needs_admin_confirm")}
 	}
 
 	if err != nil {
-		return s.handleApplyError(best, err, notify)
+		return s.handleApplyError(best, overrides, err, notify)
 	}
-	return s.finishApplySuccess(ctx, best, cfg, isAdmin, changed, notify)
+	return s.finishApplySuccess(ctx, best, overrides, cfg, isAdmin, changed, notify)
 }
 
-func (s *Service) handleApplyError(best probe.IPResult, err error, notify bool) ScanSummary {
+func (s *Service) handleApplyError(best probe.IPResult, overrides map[string]string, err error, notify bool) ScanSummary {
 	if errors.Is(err, elevate.ErrUACCancelled) {
-		s.storePending(best, s.d.Now(), notify, i18n.T("watchdog.status_uac_cancelled"))
+		s.storePending(best, overrides, s.d.Now(), notify, i18n.T("watchdog.status_uac_cancelled"))
 		return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: true, Message: i18n.T("watchdog.msg_uac_cancelled")}
 	}
 	now := s.d.Now()
 	msg := i18n.Tf("watchdog.event_hosts_update_err", err.Error())
-	pending := newPendingApply(best, now)
+	pending := newPendingApply(best, overrides, now)
 	s.mu.Lock()
 	s.snap.PendingApply = pending
 	s.snap.State = StateError
@@ -355,7 +462,7 @@ func (s *Service) handleApplyError(best probe.IPResult, err error, notify bool) 
 	return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: !s.d.IsAdmin(), Message: msg}
 }
 
-func (s *Service) finishApplySuccess(ctx context.Context, best probe.IPResult, cfg config.Config, isAdmin, changed, notify bool) ScanSummary {
+func (s *Service) finishApplySuccess(ctx context.Context, best probe.IPResult, overrides map[string]string, cfg config.Config, isAdmin, changed, notify bool) ScanSummary {
 	if changed && isAdmin {
 		s.flushDNSIfEnabled(ctx, cfg)
 	}
@@ -372,6 +479,7 @@ func (s *Service) finishApplySuccess(ctx context.Context, best probe.IPResult, c
 		s.lastSwitchOK = now
 	}
 	s.snap.PendingApply = nil
+	s.snap.CoverFallbackIP = primaryCoverOverrideIP(overrides)
 	s.snap.Failures = 0
 	s.snap.State = StateOK
 	s.snap.StatusText = msg
@@ -435,10 +543,11 @@ func (s *Service) ApplyPending(ctx context.Context) (bool, string) {
 		TotalDomains:  pending.TotalDomains,
 		Latency:       pending.Latency,
 	}
+	overrides := maps.Clone(pending.DomainOverrides)
 	s.mu.Unlock()
 	defer s.endScan()
 
-	res := s.applyIP(ctx, best, cfg, true, false)
+	res := s.applyIP(ctx, best, overrides, cfg, true, false)
 	s.wake()
 	return res.Applied, res.Message
 }
@@ -484,7 +593,7 @@ func (s *Service) ApplySpecificIP(ctx context.Context, ip string, allowUAC bool)
 		return summary
 	}
 	summary.Working = 1
-	applied := s.applyIP(ctx, res, cfg, allowUAC, false)
+	applied := s.applyIP(ctx, res, nil, cfg, allowUAC, false)
 	summary.HostsChanged = applied.HostsChanged
 	summary.Applied = applied.Applied
 	summary.Pending = applied.Pending

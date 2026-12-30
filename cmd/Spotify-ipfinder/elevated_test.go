@@ -313,3 +313,314 @@ func TestElevatedRemoveRestoreAndAutostart(t *testing.T) {
 		t.Fatalf("install err code=%d, want 1", code)
 	}
 }
+
+func TestElevatedApplyDomainOverrides(t *testing.T) {
+	dir := t.TempDir()
+	backupDir := filepath.Join(dir, "protected-backup")
+	hostsFile := filepath.Join(dir, "hosts")
+	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseReq := func(resPath string) elevate.ElevatedApplyRequest {
+		return elevate.ElevatedApplyRequest{
+			HostsPath:       hostsFile,
+			IP:              "1.1.1.1",
+			Domains:         []string{"open.spotify.com"},
+			DomainOverrides: map[string]string{"misc.scdn.co": "8.8.8.8"},
+			ManagedHosts:    []string{"open.spotify.com", "misc.scdn.co"},
+			KeepBackups:     5,
+			FlushDNS:        true,
+			ResultPath:      resPath,
+		}
+	}
+
+	cases := []struct {
+		name      string
+		mutate    func(*elevate.ElevatedApplyRequest)
+		noHandler bool
+		wantOK    bool
+		substr    string
+	}{
+		{"valid domain overrides", func(*elevate.ElevatedApplyRequest) {}, false, true, "обновлён"},
+		{"invalid override domain", func(r *elevate.ElevatedApplyRequest) { r.DomainOverrides = map[string]string{"evil.com": "8.8.8.8"} }, false, false, "evil.com"},
+		{"invalid override private IP", func(r *elevate.ElevatedApplyRequest) {
+			r.DomainOverrides = map[string]string{"misc.scdn.co": "127.0.0.1"}
+		}, false, false, "публичный IPv4"},
+		{"nil domain override handler", func(*elevate.ElevatedApplyRequest) {}, true, false, "domain_overrides"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jobDir := t.TempDir()
+			reqPath := filepath.Join(jobDir, "apply-request.json")
+			resPath := filepath.Join(jobDir, "apply-result.json")
+			req := baseReq(resPath)
+			tc.mutate(&req)
+			if err := elevate.WriteJSONAtomic(reqPath, req); err != nil {
+				t.Fatal(err)
+			}
+			var gotOverrides map[string]string
+			var stderr bytes.Buffer
+			ed := elevatedDeps{
+				readJSON:           elevate.ReadJSONBounded,
+				writeJSON:          elevate.WriteJSONAtomic,
+				expectedHostsPath:  hostsFile,
+				protectedBackupDir: backupDir,
+				ensureProtectedDir: func(string) error { return nil },
+				updateHostsOpts: func(string, string, string, []string, []string, int, bool) (bool, error) {
+					t.Fatal("must call updateHostsDomainIPs when overrides present")
+					return false, nil
+				},
+				updateHostsDomainIPs: func(_, _, _ string, _ []string, ov map[string]string, _ []string, _ int, _ bool) (bool, error) {
+					gotOverrides = ov
+					return true, nil
+				},
+				flushDNS: func(context.Context) error { return nil },
+				stderr:   &stderr,
+			}
+			if tc.noHandler {
+				ed.updateHostsDomainIPs = nil
+			}
+			code := handleElevatedApplyWith(context.Background(), reqPath, ed)
+			wantCode := 1
+			if tc.wantOK {
+				wantCode = 0
+			}
+			if code != wantCode {
+				t.Fatalf("code=%d want=%d stderr=%q", code, wantCode, stderr.String())
+			}
+			if tc.wantOK && gotOverrides["misc.scdn.co"] != "8.8.8.8" {
+				t.Fatalf("expected override passed through, got %v", gotOverrides)
+			}
+			var res elevate.ElevatedResult
+			if err := elevate.ReadJSONBounded(resPath, elevate.DefaultMaxJSONBytes, &res); err != nil {
+				t.Fatalf("read result: %v", err)
+			}
+			if res.OK != tc.wantOK || !strings.Contains(res.Message, tc.substr) {
+				t.Fatalf("res=%+v wantOK=%v substr=%q", res, tc.wantOK, tc.substr)
+			}
+		})
+	}
+}
+
+func TestElevatedUpdateFlagAndValidation(t *testing.T) {
+	var stderr bytes.Buffer
+	cfg, err := parseFlags([]string{"--elevated-update", "req.json"}, &stderr)
+	if err != nil || cfg.ElevatedUpdate != "req.json" || countElevatedModes(cfg) != 1 || !hasElevatedFlag(cfg) {
+		t.Fatalf("unexpected parse result: cfg=%+v err=%v", cfg, err)
+	}
+	if _, err := parseFlags([]string{"--elevated-update", "a.json", "--elevated-apply", "b.json"}, &stderr); err == nil {
+		t.Fatal("expected conflict between --elevated-update and --elevated-apply")
+	}
+
+	validSHA := strings.Repeat("ab", 32)
+	dir := t.TempDir()
+	stagedDir := t.TempDir()
+	targetExe := filepath.Join(dir, "Spotify-ipfinder.exe")
+	secondaryExe := filepath.Join(dir, "ProgramCopy.exe")
+	evilSecondary := filepath.Join(dir, "Evil.exe")
+	arbitraryTarget := filepath.Join(dir, "SomeOtherApp.exe")
+	stagedExe := filepath.Join(stagedDir, ".spotify-ipfinder-update-1.exe.tmp")
+	nonExe := filepath.Join(dir, "Spotify-ipfinder.txt")
+	outsideDir := t.TempDir()
+	outsideStaged := filepath.Join(outsideDir, "staged.exe")
+	for _, f := range []string{targetExe, secondaryExe, evilSecondary, arbitraryTarget, stagedExe, nonExe, outsideStaged} {
+		if err := os.WriteFile(f, []byte("MZ"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*elevate.ElevatedUpdateRequest)
+		editEd func(*elevatedDeps)
+		wantOK bool
+		calls  int
+	}{
+		{"valid primary only", func(*elevate.ElevatedUpdateRequest) {}, nil, true, 1},
+		{"valid target equals allowed secondary", func(r *elevate.ElevatedUpdateRequest) { r.TargetExe = secondaryExe }, nil, true, 1},
+		{"valid primary and allowed secondary", func(r *elevate.ElevatedUpdateRequest) { r.SecondaryTargetExe = secondaryExe }, nil, true, 2},
+		{"secondary equal to primary applied once", func(r *elevate.ElevatedUpdateRequest) {
+			r.TargetExe = secondaryExe
+			r.SecondaryTargetExe = secondaryExe
+		}, nil, true, 1},
+		{"arbitrary target rejected", func(r *elevate.ElevatedUpdateRequest) { r.TargetExe = arbitraryTarget }, nil, false, 0},
+		{"nil executablePath rejected", func(*elevate.ElevatedUpdateRequest) {}, func(ed *elevatedDeps) { ed.executablePath = nil }, false, 0},
+		{"executablePath error rejected", func(*elevate.ElevatedUpdateRequest) {}, func(ed *elevatedDeps) {
+			ed.executablePath = func() (string, error) { return "", errors.New("boom") }
+		}, false, 0},
+		{"arbitrary secondary rejected", func(r *elevate.ElevatedUpdateRequest) { r.SecondaryTargetExe = evilSecondary }, nil, false, 0},
+		{"invalid sha256 length rejected", func(r *elevate.ElevatedUpdateRequest) { r.ExpectedSHA256 = "abcd" }, nil, false, 0},
+		{"invalid sha256 char rejected", func(r *elevate.ElevatedUpdateRequest) { r.ExpectedSHA256 = strings.Repeat("zz", 32) }, nil, false, 0},
+		{"non-exe target rejected", func(r *elevate.ElevatedUpdateRequest) { r.TargetExe = nonExe }, nil, false, 0},
+		{"UNC target rejected", func(r *elevate.ElevatedUpdateRequest) { r.TargetExe = `\\server\share\a.exe` }, nil, false, 0},
+		{"staged outside allowed root rejected", func(r *elevate.ElevatedUpdateRequest) { r.StagedExe = outsideStaged }, nil, false, 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jobDir := t.TempDir()
+			reqPath := filepath.Join(jobDir, "update-request.json")
+			resPath := filepath.Join(jobDir, "update-result.json")
+			req := elevate.ElevatedUpdateRequest{
+				TargetExe:      targetExe,
+				StagedExe:      stagedExe,
+				ExpectedSHA256: validSHA,
+				ResultPath:     resPath,
+			}
+			tc.mutate(&req)
+			if err := elevate.WriteJSONAtomic(reqPath, req); err != nil {
+				t.Fatal(err)
+			}
+			var applied []string
+			var errBuf bytes.Buffer
+			ed := elevatedDeps{
+				readJSON:            elevate.ReadJSONBounded,
+				writeJSON:           elevate.WriteJSONAtomic,
+				executablePath:      func() (string, error) { return targetExe, nil },
+				allowedSecondaryExe: secondaryExe,
+				stagedRoots:         []string{stagedDir},
+				applyBinary: func(tgt, stg, sha string) error {
+					applied = append(applied, tgt)
+					if stg != req.StagedExe || sha != validSHA {
+						t.Fatalf("unexpected apply args: stg=%q sha=%q", stg, sha)
+					}
+					return nil
+				},
+				stderr: &errBuf,
+			}
+			if tc.editEd != nil {
+				tc.editEd(&ed)
+			}
+			code := handleElevatedUpdateWith(context.Background(), reqPath, ed)
+			wantCode := 1
+			if tc.wantOK {
+				wantCode = 0
+			}
+			if code != wantCode || len(applied) != tc.calls {
+				t.Fatalf("code=%d want=%d applied=%v wantCalls=%d stderr=%q", code, wantCode, applied, tc.calls, errBuf.String())
+			}
+			var res elevate.ElevatedResult
+			if err := elevate.ReadJSONBounded(resPath, elevate.DefaultMaxJSONBytes, &res); err != nil {
+				t.Fatal(err)
+			}
+			if res.OK != tc.wantOK || (tc.wantOK && !res.Changed) {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+		})
+	}
+}
+
+func TestElevatedUpdateRejectsBadJSONAndApplyError(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "bad.json")
+	_ = os.WriteFile(bad, []byte("{bad"), 0o600)
+	var stderr bytes.Buffer
+	ed := elevatedDeps{readJSON: elevate.ReadJSONBounded, writeJSON: elevate.WriteJSONAtomic, stderr: &stderr}
+	if code := handleElevatedUpdateWith(context.Background(), bad, ed); code != 1 {
+		t.Fatalf("expected 1 for bad json, got %d", code)
+	}
+
+	targetExe := filepath.Join(dir, "app.exe")
+	stagedExe := filepath.Join(dir, "staged.exe")
+	_ = os.WriteFile(targetExe, []byte("MZ"), 0o600)
+	_ = os.WriteFile(stagedExe, []byte("MZ"), 0o600)
+	jobDir := t.TempDir()
+	reqPath := filepath.Join(jobDir, "update-request.json")
+	resPath := filepath.Join(jobDir, "update-result.json")
+	_ = elevate.WriteJSONAtomic(reqPath, elevate.ElevatedUpdateRequest{
+		TargetExe: targetExe, StagedExe: stagedExe, ExpectedSHA256: strings.Repeat("01", 32), ResultPath: resPath,
+	})
+	ed.executablePath = func() (string, error) { return targetExe, nil }
+	ed.stagedRoots = []string{dir}
+	ed.applyBinary = func(string, string, string) error { return errors.New("swap boom") }
+	if code := handleElevatedUpdateWith(context.Background(), reqPath, ed); code != 1 {
+		t.Fatalf("expected 1 for apply error, got %d", code)
+	}
+	var res elevate.ElevatedResult
+	if err := elevate.ReadJSONBounded(resPath, elevate.DefaultMaxJSONBytes, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.OK || !strings.Contains(res.Message, "swap boom") {
+		t.Fatalf("unexpected error result: %+v", res)
+	}
+	// Bad result path rejected before calling applyBinary
+	outsideRes := filepath.Join(dir, "update-result.json")
+	_ = elevate.WriteJSONAtomic(reqPath, elevate.ElevatedUpdateRequest{
+		TargetExe: targetExe, StagedExe: stagedExe, ExpectedSHA256: strings.Repeat("01", 32), ResultPath: outsideRes,
+	})
+	ed.applyBinary = func(string, string, string) error { t.Fatal("must not call applyBinary"); return nil }
+	if code := handleElevatedUpdateWith(context.Background(), reqPath, ed); code != 1 {
+		t.Fatalf("expected 1 for outside result path, got %d", code)
+	}
+}
+
+func TestElevatedUpdateCustomDataDirStagedLocation(t *testing.T) {
+	customDataDir := t.TempDir()
+	stageDir, err := os.MkdirTemp(customDataDir, "spotify-ipfinder-update-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobDir, err := os.MkdirTemp(stageDir, "update-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetDir := t.TempDir()
+	targetExe := filepath.Join(targetDir, "Spotify-ipfinder.exe")
+	stagedExe := filepath.Join(stageDir, ".spotify-ipfinder-update-1.exe.tmp")
+	for _, f := range []string{targetExe, stagedExe} {
+		if err := os.WriteFile(f, []byte("MZ"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reqPath := filepath.Join(jobDir, "update-request.json")
+	resPath := filepath.Join(jobDir, "update-result.json")
+	if err := elevate.WriteJSONAtomic(reqPath, elevate.ElevatedUpdateRequest{
+		TargetExe: targetExe, StagedExe: stagedExe, ExpectedSHA256: strings.Repeat("cd", 32), ResultPath: resPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var applied bool
+	expectedStaged := stagedExe
+	var stderr bytes.Buffer
+	ed := elevatedDeps{
+		readJSON:       elevate.ReadJSONBounded,
+		writeJSON:      elevate.WriteJSONAtomic,
+		executablePath: func() (string, error) { return targetExe, nil },
+		stagedRoots:    []string{filepath.Join(t.TempDir(), "unrelated")},
+		applyBinary: func(tgt, stg, _ string) error {
+			applied = tgt == targetExe && stg == expectedStaged
+			return nil
+		},
+		stderr: &stderr,
+	}
+	if code := handleElevatedUpdateWith(context.Background(), reqPath, ed); code != 0 || !applied {
+		t.Fatalf("expected custom dataDir stage dir accepted: code=%d applied=%v stderr=%q", code, applied, stderr.String())
+	}
+	inJobStaged := filepath.Join(jobDir, ".spotify-ipfinder-update-2.exe.tmp")
+	if err := os.WriteFile(inJobStaged, []byte("MZ"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := elevate.WriteJSONAtomic(reqPath, elevate.ElevatedUpdateRequest{
+		TargetExe: targetExe, StagedExe: inJobStaged, ExpectedSHA256: strings.Repeat("cd", 32), ResultPath: resPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	applied = false
+	expectedStaged = inJobStaged
+	if code := handleElevatedUpdateWith(context.Background(), reqPath, ed); code != 0 || !applied {
+		t.Fatalf("expected jobDir staged exe accepted: code=%d applied=%v stderr=%q", code, applied, stderr.String())
+	}
+	outsideStage := filepath.Join(t.TempDir(), "evil.exe")
+	if err := os.WriteFile(outsideStage, []byte("MZ"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := elevate.WriteJSONAtomic(reqPath, elevate.ElevatedUpdateRequest{
+		TargetExe: targetExe, StagedExe: outsideStage, ExpectedSHA256: strings.Repeat("cd", 32), ResultPath: resPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code := handleElevatedUpdateWith(context.Background(), reqPath, ed); code != 1 {
+		t.Fatalf("expected outside staged exe rejected, got %d", code)
+	}
+}

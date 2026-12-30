@@ -15,16 +15,23 @@ func TestWCAGContrastPairs(t *testing.T) {
 		{"primary/card", ColorTextPrimary, ColorBgCard},
 		{"primary/elevated", ColorTextPrimary, ColorBgElevated},
 		{"primary/active", ColorTextPrimary, ColorBgActiveTint},
+		{"primary/updateTint", ColorTextPrimary, ColorBgUpdateTint},
+		{"primary/quickOKTint", ColorTextPrimary, ColorQuickOKTint},
+		{"primary/quickFailTint", ColorTextPrimary, ColorQuickFailTint},
 		{"secondary/canvas", ColorTextSecondary, ColorBgCanvas},
 		{"secondary/card", ColorTextSecondary, ColorBgCard},
 		{"secondary/elevated", ColorTextSecondary, ColorBgElevated},
 		{"secondary/active", ColorTextSecondary, ColorBgActiveTint},
 		{"secondary/elevHover", ColorTextSecondary, ColorBgElevatedHover},
+		{"secondary/updateTint", ColorTextSecondary, ColorBgUpdateTint},
+		{"secondary/quickOKTint", ColorTextSecondary, ColorQuickOKTint},
+		{"secondary/quickFailTint", ColorTextSecondary, ColorQuickFailTint},
 		{"muted/canvas", ColorTextMuted, ColorBgCanvas},
 		{"muted/card", ColorTextMuted, ColorBgCard},
 		{"mutedElev/elevated", ColorTextMutedElev, ColorBgElevated},
 		{"mutedElev/active", ColorTextMutedElev, ColorBgActiveTint},
 		{"mutedElev/canvas", ColorTextMutedElev, ColorBgCanvas},
+		{"mutedElev/updateTint", ColorTextMutedElev, ColorBgUpdateTint},
 		{"onAccent/green", ColorTextOnAccent, ColorBrandGreen},
 		{"onAccent/greenHover", ColorTextOnAccent, ColorBrandGreenHover},
 		{"onAccent/greenPress", ColorTextOnAccent, ColorBrandGreenPress},
@@ -34,10 +41,13 @@ func TestWCAGContrastPairs(t *testing.T) {
 		{"green/canvas", ColorBrandGreen, ColorBgCanvas},
 		{"green/card", ColorBrandGreen, ColorBgCard},
 		{"green/active", ColorBrandGreen, ColorBgActiveTint},
+		{"green/updateTint", ColorBrandGreen, ColorBgUpdateTint},
 		{"greenHover/canvas", ColorBrandGreenHover, ColorBgCanvas},
 		{"greenHover/card", ColorBrandGreenHover, ColorBgCard},
 		{"greenHover/elevated", ColorBrandGreenHover, ColorBgElevated},
 		{"greenHover/active", ColorBrandGreenHover, ColorBgActiveTint},
+		{"greenHover/updateTint", ColorBrandGreenHover, ColorBgUpdateTint},
+		{"greenHover/quickOKTint", ColorBrandGreenHover, ColorQuickOKTint},
 		{"amber/canvas", ColorWarnAmber, ColorBgCanvas},
 		{"amber/card", ColorWarnAmber, ColorBgCard},
 		{"amber/pending", ColorWarnAmber, ColorBgPendingTint},
@@ -45,6 +55,7 @@ func TestWCAGContrastPairs(t *testing.T) {
 		{"red/card", ColorErrorRed, ColorBgCard},
 		{"red/elevated", ColorErrorRed, ColorBgElevated},
 		{"red/errorTint", ColorErrorRed, ColorBgErrorTint},
+		{"red/quickFailTint", ColorErrorRed, ColorQuickFailTint},
 	}
 	for _, tc := range textPairs {
 		got := ContrastRatio(tc.fg, tc.bg)
@@ -121,6 +132,9 @@ func TestEasingAndLerp(t *testing.T) {
 	}
 	if math.Abs(DampedShake(0.1)) <= 0.1 {
 		t.Fatalf("expected non-zero shake mid-cycle")
+	}
+	if math.Abs(DampedShakeAmp(0.1, QuickShakeAmp)) > QuickShakeAmp {
+		t.Fatalf("DampedShakeAmp exceeded amplitude bound")
 	}
 	if ApplyEase(EaseLinear, 0.3) != 0.3 ||
 		ApplyEase(EaseOutCubicKind, 0.5) != EaseOutCubic(0.5) ||
@@ -297,7 +311,8 @@ func TestAnimCTAPhasesAndSubTracks(t *testing.T) {
 
 	// Sub-tracks: switch squash, hover/press map cleanup, pending, scroll, stagger, focus.
 	a.SetSwitchTarget(0, true, false)
-	a.SetSwitchTarget(99, true, false) // out of bounds safe
+	a.SetSwitchTarget(5, true, false) // 6th toggle (AutoUpdateCheck)
+	a.SetSwitchTarget(99, true, false)
 	a.Advance(0.075, false)
 	if w := a.SwitchSquashWidth(0); w <= 14.5 {
 		t.Fatalf("expected thumb squash > 14.5 mid-flight, got %v", w)
@@ -327,5 +342,80 @@ func TestAnimCTAPhasesAndSubTracks(t *testing.T) {
 	}
 	if a.HoverAlpha(ControlPrimaryCTA) != 0 || a.PressScale(ControlPrimaryCTA) != 1.0 {
 		t.Fatalf("expected resting hover/press values")
+	}
+}
+
+func TestAnimQuickCheckAndUpdateProgress(t *testing.T) {
+	a := NewAnimState()
+
+	// Checking pulses at 33ms.
+	a.SetQuickPhase(QuickChecking)
+	a.SetQuickPhase(QuickChecking) // duplicate no-op
+	more, iv := a.Advance(0.033, false)
+	if !more || iv != FrameIntervalEQMs || a.QuickPulseTime <= 0 {
+		t.Fatalf("expected QuickChecking pulse at 33ms, got (%v, %d, t=%v)", more, iv, a.QuickPulseTime)
+	}
+
+	// OK holds for 1.8s then settles to 0% idle CPU.
+	a.SetQuickPhase(QuickOK)
+	a.Advance(0.2, false)
+	if a.QuickMix.Current != 1 || a.QuickPhase != QuickOK {
+		t.Fatalf("expected QuickOK mix=1, got phase=%v mix=%v", a.QuickPhase, a.QuickMix.Current)
+	}
+	a.Advance(1.7, false)
+	if a.QuickPhase != QuickIdle {
+		t.Fatalf("expected QuickOK to return to QuickIdle after 1.8s, got %v", a.QuickPhase)
+	}
+	more, iv = a.Advance(0.3, false)
+	if more || iv != 0 || a.QuickMix.Current != 0 {
+		t.Fatalf("expected zero idle CPU after QuickOK settle, got (%v, %d, mix=%v)", more, iv, a.QuickMix.Current)
+	}
+
+	// Fail shakes (±5px over 280ms), holds 1.8s, then settles to 0% idle CPU.
+	a.SetQuickPhase(QuickFail)
+	a.Advance(0.04, false)
+	if dx := a.QuickShakeOffsetX(); math.Abs(dx) < 0.5 || math.Abs(dx) > QuickShakeAmp {
+		t.Fatalf("expected damped fail shake within ±5px at 40ms, got %v", dx)
+	}
+	a.Advance(0.30, false)
+	if a.QuickShakeOffsetX() != 0 {
+		t.Fatalf("expected QuickShake stopped after 280ms, got %v", a.QuickShakeOffsetX())
+	}
+	a.Advance(1.6, false)
+	if a.QuickPhase != QuickIdle {
+		t.Fatalf("expected QuickFail to return to QuickIdle after 1.8s, got %v", a.QuickPhase)
+	}
+	more, iv = a.Advance(0.3, false)
+	if more || iv != 0 {
+		t.Fatalf("expected zero idle CPU after QuickFail settle, got (%v, %d)", more, iv)
+	}
+
+	// ReducedMotion kills pulse & shake and snaps mix.
+	a.ReducedMotion = true
+	a.SetQuickPhase(QuickChecking)
+	more, iv = a.Advance(0.033, false)
+	if more || iv != 0 {
+		t.Fatalf("expected zero timer under ReducedMotion QuickChecking, got (%v, %d)", more, iv)
+	}
+	a.SetQuickPhase(QuickFail)
+	if a.QuickMix.Current != 1 || a.QuickShakeOffsetX() != 0 {
+		t.Fatalf("expected instant mix and no shake under ReducedMotion")
+	}
+
+	// Update progress smooth tween & clamping.
+	a.ReducedMotion = false
+	a.SetUpdateProgress(0, true)
+	a.SetUpdateProgress(150, false)
+	a.Advance(0.08, false)
+	if a.UpdateProgressTween.Current <= 0 || a.UpdateProgressTween.Current >= 1 {
+		t.Fatalf("expected eased progress mid-flight, got %v", a.UpdateProgressTween.Current)
+	}
+	a.Advance(0.16, false)
+	if a.UpdateProgressTween.Current != 1 {
+		t.Fatalf("expected progress clamped to 1.0, got %v", a.UpdateProgressTween.Current)
+	}
+	a.SetUpdateProgress(-10, true)
+	if a.UpdateProgressTween.Current != 0 {
+		t.Fatalf("expected negative progress clamped to 0.0, got %v", a.UpdateProgressTween.Current)
 	}
 }

@@ -14,13 +14,14 @@ func TestWriteAndReadJSON(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "req.json")
 	in := ElevatedApplyRequest{
-		HostsPath:    `C:\Windows\System32\drivers\etc\hosts`,
-		BackupDir:    `C:\bk`,
-		IP:           "35.186.224.25",
-		Domains:      []string{"spotify.com"},
-		ManagedHosts: []string{"spotify.com"},
-		KeepBackups:  20,
-		FlushDNS:     true,
+		HostsPath:       `C:\Windows\System32\drivers\etc\hosts`,
+		BackupDir:       `C:\bk`,
+		IP:              "35.186.224.25",
+		Domains:         []string{"spotify.com"},
+		DomainOverrides: map[string]string{"misc.scdn.co": "35.186.224.30"},
+		ManagedHosts:    []string{"spotify.com"},
+		KeepBackups:     20,
+		FlushDNS:        true,
 	}
 	if err := WriteJSONAtomic(path, in); err != nil {
 		t.Fatalf("WriteJSONAtomic: %v", err)
@@ -31,6 +32,34 @@ func TestWriteAndReadJSON(t *testing.T) {
 	}
 	if out.IP != in.IP || out.KeepBackups != in.KeepBackups || !out.FlushDNS {
 		t.Fatalf("roundtrip mismatch: %+v vs %+v", out, in)
+	}
+	if out.DomainOverrides["misc.scdn.co"] != "35.186.224.30" {
+		t.Fatalf("DomainOverrides mismatch: %+v", out.DomainOverrides)
+	}
+
+	updPath := filepath.Join(dir, "upd.json")
+	updIn := ElevatedUpdateRequest{
+		TargetExe:          `C:\app\spotify-ipfinder.exe`,
+		SecondaryTargetExe: `C:\app\helper.exe`,
+		StagedExe:          `C:\tmp\new.exe`,
+		ExpectedSHA256:     "abc123",
+	}
+	if err := WriteJSONAtomic(updPath, updIn); err != nil {
+		t.Fatalf("WriteJSONAtomic update: %v", err)
+	}
+	var updOut ElevatedUpdateRequest
+	if err := ReadJSONBounded(updPath, 0, &updOut); err != nil {
+		t.Fatalf("ReadJSONBounded update: %v", err)
+	}
+	if updOut != updIn {
+		t.Fatalf("ElevatedUpdateRequest mismatch: %+v vs %+v", updOut, updIn)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read apply json: %v", err)
+	}
+	if !strings.Contains(string(raw), `"domain_overrides"`) {
+		t.Fatalf("expected domain_overrides JSON key, got %s", raw)
 	}
 }
 

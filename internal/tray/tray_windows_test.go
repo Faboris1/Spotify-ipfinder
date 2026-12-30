@@ -110,11 +110,39 @@ func TestCreateAndDestroyStatusIcons(t *testing.T) {
 	if got := badgePixelColor(20, iconGreenHex); got != 0 {
 		t.Errorf("outside badge pixel should be transparent, got %#x", got)
 	}
-	if got := badgePixelColor(0, iconGreenHex); got == 0 {
-		t.Error("center dot pixel should be opaque")
+	if got := badgePixelColor(0, iconGreenHex); got != (0xFF000000 | iconGreenHex) {
+		t.Errorf("center disc pixel = %#x, want %#x", got, 0xFF000000|iconGreenHex)
 	}
-	if got := badgePixelColor(6.5, iconGreenHex); got == 0 {
-		t.Error("dark inner gap pixel should be opaque")
+
+	// Guard against invalid size / short buffer.
+	renderBadgePixels(nil, 0, iconGreenHex)
+	renderBadgePixels(make([]uint32, 4), iconSize, iconGreenHex)
+
+	var pixels [iconSize * iconSize]uint32
+	renderBadgePixels(pixels[:], iconSize, iconGreenHex)
+	if pixels[0] != 0 {
+		t.Errorf("corner pixel = %#x, want 0", pixels[0])
+	}
+	var hasDisc, hasDark bool
+	center := (float64(iconSize) - 1.0) / 2.0
+	for y := 0; y < iconSize; y++ {
+		for x := 0; x < iconSize; x++ {
+			p := pixels[y*iconSize+x]
+			if p == (0xFF000000 | iconGreenHex) {
+				hasDisc = true
+			}
+			if p == (0xFF000000 | iconBadgeBG) {
+				hasDark = true
+				dx := float64(x) - center
+				dy := float64(y) - center
+				if d := dx*dx + dy*dy; d > 14.0*14.0 {
+					t.Errorf("dark cutout pixel (%d,%d) exceeds r=14.0 inner margin (d2=%.2f)", x, y, d)
+				}
+			}
+		}
+	}
+	if !hasDisc || !hasDark {
+		t.Fatalf("signal wave badge missing colors: hasDisc=%v hasDark=%v", hasDisc, hasDark)
 	}
 }
 
@@ -407,30 +435,36 @@ func TestRenderAndCreateScanFrameIcons(t *testing.T) {
 		if got := frames[f][0]; got != 0 {
 			t.Errorf("frame %d corner pixel = %#x, want 0", f, got)
 		}
-		center := frames[f][15*iconSize+15]
-		if center != (0xFF000000 | iconBrightHex) {
-			t.Errorf("frame %d center pixel = %#x, want %#x", f, center, 0xFF000000|iconBrightHex)
+		// Origin dot at (9.5, 22.5) stays solid dark #121212 on every frame.
+		origin := frames[f][22*iconSize+9]
+		if origin != (0xFF000000 | iconBadgeBG) {
+			t.Errorf("frame %d origin dot pixel = %#x, want %#x", f, origin, 0xFF000000|iconBadgeBG)
 		}
-		gap := frames[f][15*iconSize+22] // dist ~6.53 in dark gap
-		if gap != (0xFF000000 | iconBadgeBG) {
-			t.Errorf("frame %d gap pixel = %#x, want %#x", f, gap, 0xFF000000|iconBadgeBG)
+		// Bottom-right disc area outside arcs stays solid bright green #1ED760.
+		disc := frames[f][25*iconSize+22]
+		if disc != (0xFF000000 | iconBrightHex) {
+			t.Errorf("frame %d disc pixel = %#x, want %#x", f, disc, 0xFF000000|iconBrightHex)
 		}
 	}
-	// Verify rotation produces distinct frames and both bright arc + dim ring.
-	var hasBright, hasDim bool
+	// Verify every scan frame differs (cascading wave animation) and contains disc + dark pixels.
+	var hasBright, hasDark bool
 	for i := 0; i < iconSize*iconSize; i++ {
 		if frames[0][i] == (0xFF000000 | iconBrightHex) {
 			hasBright = true
 		}
-		if frames[0][i] == (0xFF000000 | iconDimRingHex) {
-			hasDim = true
+		if frames[0][i] == (0xFF000000 | iconBadgeBG) {
+			hasDark = true
 		}
 	}
-	if !hasBright || !hasDim {
-		t.Fatalf("frame 0 missing ring colors: hasBright=%v hasDim=%v", hasBright, hasDim)
+	if !hasBright || !hasDark {
+		t.Fatalf("frame 0 missing signal wave colors: hasBright=%v hasDark=%v", hasBright, hasDark)
 	}
-	if frames[0] == frames[3] {
-		t.Fatal("frame 0 and frame 3 should differ by 180° rotation")
+	for i := 0; i < scanFrameCount; i++ {
+		for j := i + 1; j < scanFrameCount; j++ {
+			if frames[i] == frames[j] {
+				t.Fatalf("scan frame %d and %d are identical", i, j)
+			}
+		}
 	}
 
 	var wrapped [iconSize * iconSize]uint32

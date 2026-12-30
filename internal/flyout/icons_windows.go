@@ -77,13 +77,37 @@ func (g iconGrid) arc(cx, cy, r, startDeg, sweepDeg float32, argb uint32) {
 	g.gp.drawArc(c.X, c.Y, rr, rr, startDeg, sweepDeg, argb, g.sw)
 }
 
-func drawIconStatusEmblem(gp *gpGraphics, r Rect, accentARGB uint32) {
+func drawSignalWaveArcs(gp *gpGraphics, r Rect, discARGB uint32, waveCols [3]uint32) {
 	cx := r.X + r.W/2
 	cy := r.Y + r.H/2
 	s := min32(r.W, r.H)
-	gp.fillEllipse(cx, cy, s*0.50, s*0.50, ColorBgCanvas)
-	gp.strokeEllipse(cx, cy, s*0.405, s*0.405, accentARGB, s*0.095)
-	gp.fillEllipse(cx, cy, s*0.175, s*0.175, accentARGB)
+	g := newIconGrid(gp, cx, cy, s)
+	gp.fillEllipse(cx, cy, s/2, s/2, discARGB)
+	g.fillCircle(7.2, 16.8, 1.95, ColorBgCanvas)
+	sw := 1.85 * g.unit
+	if sw < 1.1 {
+		sw = 1.1
+	}
+	c := g.pt(7.2, 16.8)
+	radii := [3]float32{5.4, 8.9, 12.4}
+	for i, rad := range radii {
+		rr := rad * g.unit
+		gp.drawArc(c.X, c.Y, rr, rr, -80, 70, waveCols[i], sw)
+	}
+}
+
+func drawIconStatusEmblem(gp *gpGraphics, r Rect, accentARGB uint32) {
+	waves := [3]uint32{ColorBgCanvas, ColorBgCanvas, ColorBgCanvas}
+	drawSignalWaveArcs(gp, r, accentARGB, waves)
+}
+
+func drawIconSignalWaveScan(gp *gpGraphics, r Rect, eqTime float64) {
+	var waves [3]uint32
+	for i := 0; i < 3; i++ {
+		mix := 0.28 + 0.72*(0.5+0.5*math.Sin(eqTime*3.2-float64(i)*0.75))
+		waves[i] = LerpARGB(ColorBrandGreenHover, ColorBgCanvas, mix)
+	}
+	drawSignalWaveArcs(gp, r, ColorBrandGreenHover, waves)
 }
 
 func drawIconEQ(gp *gpGraphics, cx, cy, size float32, argb uint32, bars [3]float64) {

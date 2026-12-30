@@ -35,9 +35,11 @@ func (f *fakeBackend) RestartSpotify()      { f.calls = append(f.calls, "restart
 func (f *fakeBackend) RemoveHosts()         { f.calls = append(f.calls, "remove") }
 func (f *fakeBackend) RestoreHosts()        { f.calls = append(f.calls, "restore") }
 func (f *fakeBackend) ToggleAutostart()     { f.calls = append(f.calls, "autostart") }
+func (f *fakeBackend) ToggleAutoUpdate()    { f.calls = append(f.calls, "autoupdate") }
 func (f *fakeBackend) ToggleLanguage()      { f.calls = append(f.calls, "language") }
 func (f *fakeBackend) Elevate()             { f.calls = append(f.calls, "elevate") }
 func (f *fakeBackend) CheckUpdate()         { f.calls = append(f.calls, "update") }
+func (f *fakeBackend) InstallUpdate()       { f.calls = append(f.calls, "install") }
 func (f *fakeBackend) OpenDataDir()         { f.calls = append(f.calls, "datadir") }
 func (f *fakeBackend) OpenLog()             { f.calls = append(f.calls, "log") }
 func (f *fakeBackend) Quit()                { f.calls = append(f.calls, "quit") }
@@ -172,6 +174,7 @@ func TestBuildMenuSpecFull(t *testing.T) {
 		HasPending:           true,
 		PendingIP:            "198.51.100.1",
 		AutostartInstalled:   true,
+		AutoUpdateCheck:      true,
 		LatestReleaseTag:     "v2.1.0",
 		Choices:              choices,
 	}
@@ -207,13 +210,20 @@ func TestBuildMenuSpecFull(t *testing.T) {
 	if _, ok := findItemByID(menu, CmdElevate); !ok {
 		t.Error("expected conditional CmdElevate item when IsAdmin=false")
 	}
-	upd, ok := findItemByID(menu, CmdCheckUpdate)
-	if !ok || upd.Label != "Доступна v2.1.0" {
-		t.Errorf("expected update label with tag, got %+v", upd)
+	upd, ok := findItemByID(menu, CmdInstallUpdate)
+	if !ok || !strings.Contains(upd.Label, "v2.1.0") {
+		t.Errorf("expected install update item with tag, got %+v (ok=%v)", upd, ok)
+	}
+	if _, ok := findItemByID(menu, CmdCheckUpdate); ok {
+		t.Error("did not expect CmdCheckUpdate when LatestReleaseTag is set")
 	}
 	autostart, ok := findItemByID(menu, CmdToggleAutostart)
 	if !ok || !autostart.Checked {
 		t.Errorf("expected checked autostart item, got %+v", autostart)
+	}
+	autoUpd, ok := findItemByID(menu, CmdToggleAutoUpdate)
+	if !ok || !autoUpd.Checked {
+		t.Errorf("expected checked auto-update item, got %+v", autoUpd)
 	}
 
 	sub, ok := findItemByPrefix(menu, "Выбрать IP из последнего сканирования")
@@ -301,9 +311,11 @@ func TestDispatchCommand(t *testing.T) {
 		{CmdRemoveHosts, "remove"},
 		{CmdRestoreHosts, "restore"},
 		{CmdToggleAutostart, "autostart"},
+		{CmdToggleAutoUpdate, "autoupdate"},
 		{CmdToggleLanguage, "language"},
 		{CmdElevate, "elevate"},
 		{CmdCheckUpdate, "update"},
+		{CmdInstallUpdate, "install"},
 		{CmdOpenDataDir, "datadir"},
 		{CmdOpenLog, "log"},
 		{CmdQuit, "quit"},
@@ -312,6 +324,9 @@ func TestDispatchCommand(t *testing.T) {
 		if !DispatchCommand(tc.id, snap, fb) {
 			t.Errorf("DispatchCommand(%d) returned false", tc.id)
 		}
+	}
+	if len(fb.calls) != len(static) {
+		t.Fatalf("expected %d calls, got %d (%v)", len(static), len(fb.calls), fb.calls)
 	}
 	if len(fb.confirmArgs) != 2 {
 		t.Fatalf("expected 2 confirmations, got %d", len(fb.confirmArgs))
@@ -475,8 +490,16 @@ func TestStateSnapshotV220FieldsAndRunOptions(t *testing.T) {
 		Events: []Event{
 			{At: now, Level: "warn", Message: "latency spike"},
 		},
-		Version: "2.2.0",
-		Lang:    "EN",
+		Version:          "2.2.0",
+		Lang:             "EN",
+		AutoUpdateCheck:  true,
+		QuickCheckState:  "ok",
+		QuickCheckPingMs: 31,
+		QuickCheckSeq:    7,
+		UpdateState:      "downloading",
+		UpdateProgress:   55,
+		UpdateError:      "none",
+		CoverFallbackIP:  "198.51.100.99",
 	}
 	if snap.LastPingMs != 42 || len(snap.PingHistory) != 3 || !snap.NextCheckAt.After(now) {
 		t.Fatalf("unexpected ping/schedule fields: %+v", snap)
@@ -486,6 +509,12 @@ func TestStateSnapshotV220FieldsAndRunOptions(t *testing.T) {
 	}
 	if len(snap.Events) != 1 || snap.Events[0].Level != "warn" || snap.Version != "2.2.0" || snap.Lang != "EN" {
 		t.Fatalf("unexpected event/meta fields: %+v", snap)
+	}
+	if !snap.AutoUpdateCheck || snap.QuickCheckState != "ok" || snap.QuickCheckPingMs != 31 || snap.QuickCheckSeq != 7 {
+		t.Fatalf("unexpected quick check / auto-update fields: %+v", snap)
+	}
+	if snap.UpdateState != "downloading" || snap.UpdateProgress != 55 || snap.UpdateError != "none" || snap.CoverFallbackIP != "198.51.100.99" {
+		t.Fatalf("unexpected update / fallback fields: %+v", snap)
 	}
 
 	opts := RunOptions{

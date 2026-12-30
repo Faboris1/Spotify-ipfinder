@@ -6,20 +6,21 @@ body:
   - type: textarea
     id: problem
     attributes:
-      label: What problem would this solve?
-      description: Briefly describe the limitation or use case.
+      label: Problem
+      description: What limitation or annoyance are you running into?
     validations:
       required: true
   - type: textarea
     id: solution
     attributes:
       label: Proposed solution
-      description: Describe the behavior, flag, or change you would like.
+      description: Describe the behavior, UI change, or flag you want.
     validations:
       required: true
   - type: textarea
-    id: context
+    id: resource_impact
     attributes:
-      label: Additional context
+      label: Resource impact
+      description: Note any expected effect on idle CPU, memory, network requests, binary size, or dependencies.
     validations:
       required: false

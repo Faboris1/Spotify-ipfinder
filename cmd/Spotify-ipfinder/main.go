@@ -29,10 +29,11 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 	"github.com/Faboris1/Spotify-ipfinder/internal/tray"
 	"github.com/Faboris1/Spotify-ipfinder/internal/ui"
+	"github.com/Faboris1/Spotify-ipfinder/internal/updater"
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
 )
 
-var appVersion = "2.2.1"
+var appVersion = "2.3.0"
 
 var errEmptyState = errors.New("empty state")
 
@@ -81,6 +82,7 @@ type config struct {
 	ElevatedRemove       string
 	ElevatedRestore      string
 	ElevatedAutostart    string
+	ElevatedUpdate       string
 	ElevatedResult       string
 	FromElevationRestart bool
 }
@@ -95,57 +97,58 @@ type runConfirmFunc func(ctx context.Context, in io.Reader, out io.Writer, t ui.
 type runWatchUIFunc func(ctx context.Context, in io.Reader, out io.Writer, t ui.Theme, snapFn func() watchdog.Snapshot, onAction func(string)) error
 
 type deps struct {
-	baseDir             string
-	hostsPath           string
-	theme               ui.Theme
-	lang                string
-	explicitLang        bool
-	configLoadErr       error
-	saveConfig          func(string, appcfg.Config) error
-	isStandalone        func() bool
-	isInputTTY          func() bool
-	isAdmin             func() bool
-	relaunchAdmin       func() error
-	relaunchWithArgs    func(args []string) error
-	runElevatedWait     func(args []string, timeout time.Duration) (int, error)
-	runElevatedWaitCtx  func(ctx context.Context, args []string, timeout time.Duration) (int, error)
-	readStatus          func(hostsPath, backupDir string) (hosts.Status, error)
-	spotifyRunning      func() bool
-	restartSpotify      func(ctx context.Context) error
-	loadIPs             func(path string) ([]string, error)
-	fetchOnlineIPs      func(ctx context.Context, urls []string, client *http.Client, concurrency int) ([]string, []string)
-	checkStage1         stage1Func
-	fullCheck           fullCheckFunc
-	checkSingleIP       func(ctx context.Context, ip string, checks []domains.DomainCheck) (probe.IPResult, error)
-	runStep             runStepFunc
-	runMenu             runMenuFunc
-	runLangPicker       runLangPickerFunc
-	runSelectIP         runSelectIPFunc
-	runConfirm          runConfirmFunc
-	runWatchUI          runWatchUIFunc
-	saveIPs             func(path string, existing, working []string, pruneDead bool) error
-	writeResults        func(path string, generatedAt time.Time, results []storage.ResultEntry, totalDomains int, minPass int) error
-	saveResultsJSON     func(path string, snap storage.ResultsSnapshot) error
-	loadResultsJSON     func(path string) (storage.ResultsSnapshot, error)
-	updateHosts         func(hostsPath, backupDir, ip string, passedDomains, managedHosts []string) error
-	updateHostsOpts     func(hostsPath, backupDir, ip string, passedDomains, managedHosts []string, keep int, force bool) (bool, error)
-	removeManaged       func(hostsPath, backupDir string, managedHosts []string) error
-	removeManagedResult func(hostsPath, backupDir string, managedHosts []string) (bool, error)
-	restoreHosts        func(hostsPath, backupPath string) error
-	flushDNS            func(ctx context.Context) error
-	launchTrayDetached  func(exePath string, args []string) error
-	autostartInstall    func(ctx context.Context, exePath string) error
-	autostartUninstall  func(ctx context.Context) error
-	autostartQuery      func(ctx context.Context) (bool, error)
-	openTarget          func(target string) error
-	checkUpdate         func(ctx context.Context) (watchdog.UpdateInfo, error)
-	doctorDeps          doctor.Deps
-	fileExists          func(path string) bool
-	now                 func() time.Time
-	stdin               io.Reader
-	stdout              io.Writer
-	stderr              io.Writer
-	sourceURLs          []string
+	baseDir              string
+	hostsPath            string
+	theme                ui.Theme
+	lang                 string
+	explicitLang         bool
+	configLoadErr        error
+	saveConfig           func(string, appcfg.Config) error
+	isStandalone         func() bool
+	isInputTTY           func() bool
+	isAdmin              func() bool
+	relaunchAdmin        func() error
+	relaunchWithArgs     func(args []string) error
+	runElevatedWait      func(args []string, timeout time.Duration) (int, error)
+	runElevatedWaitCtx   func(ctx context.Context, args []string, timeout time.Duration) (int, error)
+	readStatus           func(hostsPath, backupDir string) (hosts.Status, error)
+	spotifyRunning       func() bool
+	restartSpotify       func(ctx context.Context) error
+	loadIPs              func(path string) ([]string, error)
+	fetchOnlineIPs       func(ctx context.Context, urls []string, client *http.Client, concurrency int) ([]string, []string)
+	checkStage1          stage1Func
+	fullCheck            fullCheckFunc
+	checkSingleIP        func(ctx context.Context, ip string, checks []domains.DomainCheck) (probe.IPResult, error)
+	runStep              runStepFunc
+	runMenu              runMenuFunc
+	runLangPicker        runLangPickerFunc
+	runSelectIP          runSelectIPFunc
+	runConfirm           runConfirmFunc
+	runWatchUI           runWatchUIFunc
+	saveIPs              func(path string, existing, working []string, pruneDead bool) error
+	writeResults         func(path string, generatedAt time.Time, results []storage.ResultEntry, totalDomains int, minPass int) error
+	saveResultsJSON      func(path string, snap storage.ResultsSnapshot) error
+	loadResultsJSON      func(path string) (storage.ResultsSnapshot, error)
+	updateHosts          func(hostsPath, backupDir, ip string, passedDomains, managedHosts []string) error
+	updateHostsOpts      func(hostsPath, backupDir, ip string, passedDomains, managedHosts []string, keep int, force bool) (bool, error)
+	updateHostsDomainIPs func(hostsPath, backupDir, ip string, passedDomains []string, domainOverrides map[string]string, managedHosts []string, keep int, force bool) (bool, error)
+	removeManaged        func(hostsPath, backupDir string, managedHosts []string) error
+	removeManagedResult  func(hostsPath, backupDir string, managedHosts []string) (bool, error)
+	restoreHosts         func(hostsPath, backupPath string) error
+	flushDNS             func(ctx context.Context) error
+	launchTrayDetached   func(exePath string, args []string) error
+	autostartInstall     func(ctx context.Context, exePath string) error
+	autostartUninstall   func(ctx context.Context) error
+	autostartQuery       func(ctx context.Context) (bool, error)
+	openTarget           func(target string) error
+	checkUpdate          func(ctx context.Context) (watchdog.UpdateInfo, error)
+	doctorDeps           doctor.Deps
+	fileExists           func(path string) bool
+	now                  func() time.Time
+	stdin                io.Reader
+	stdout               io.Writer
+	stderr               io.Writer
+	sourceURLs           []string
 }
 
 func makeProber(cfg config, onStage1 func(done, total, alive int), onStage2 func(done, total int)) *probe.Prober {
@@ -232,7 +235,7 @@ func defaultDepsWithConfig(cfg config, appCfg appcfg.Config, dataDir string, con
 		runStep: ui.RunStep, runMenu: ui.RunMenu, runLangPicker: ui.RunLanguagePicker,
 		runSelectIP: ui.RunSelectIP, runConfirm: ui.RunConfirm, runWatchUI: ui.RunWatchDashboard,
 		saveIPs: storage.SaveIPs, writeResults: storage.WriteResults, saveResultsJSON: storage.SaveResultsJSON, loadResultsJSON: storage.LoadResultsJSON,
-		updateHosts: hosts.Update, updateHostsOpts: hosts.UpdateWithOptions,
+		updateHosts: hosts.Update, updateHostsOpts: hosts.UpdateWithOptions, updateHostsDomainIPs: hosts.UpdateWithDomainIPs,
 		removeManaged: hosts.RemoveManaged, removeManagedResult: hosts.RemoveManagedWithResult,
 		restoreHosts: hosts.Restore, flushDNS: hosts.FlushDNS,
 		launchTrayDetached: tray.LaunchTrayDetached, autostartInstall: autostart.InstallElevated,
@@ -292,7 +295,7 @@ func validateActionCombinations(cfg config) error {
 
 func countElevatedModes(cfg config) int {
 	n := 0
-	for _, v := range []string{cfg.ElevatedApply, cfg.ElevatedRemove, cfg.ElevatedRestore, cfg.ElevatedAutostart} {
+	for _, v := range []string{cfg.ElevatedApply, cfg.ElevatedRemove, cfg.ElevatedRestore, cfg.ElevatedAutostart, cfg.ElevatedUpdate} {
 		if v != "" {
 			n++
 		}
@@ -385,6 +388,7 @@ func registerFlags(fs *flag.FlagSet, cfg *config) {
 	fs.StringVar(&cfg.ElevatedRemove, "elevated-remove", "", "")
 	fs.StringVar(&cfg.ElevatedRestore, "elevated-restore", "", "")
 	fs.StringVar(&cfg.ElevatedAutostart, "elevated-autostart", "", "")
+	fs.StringVar(&cfg.ElevatedUpdate, "elevated-update", "", "")
 	fs.StringVar(&cfg.ElevatedResult, "elevated-result", "", "")
 	fs.BoolVar(&cfg.FromElevationRestart, "from-elevation-restart", false, "")
 }
@@ -523,6 +527,9 @@ func dispatchElevated(cfg config) (bool, int) {
 	if cfg.ElevatedAutostart != "" {
 		return true, handleElevatedAutostart(cfg.ElevatedAutostart, cfg.ElevatedResult)
 	}
+	if cfg.ElevatedUpdate != "" {
+		return true, handleElevatedUpdate(cfg.ElevatedUpdate)
+	}
 	return false, 0
 }
 
@@ -619,6 +626,15 @@ func shouldHideConsole(args []string) bool {
 	return false
 }
 
+func cleanupOldBinaryIfNeeded(cfg config) {
+	if cfg.DryRun || cfg.Version {
+		return
+	}
+	if exe, exeErr := resolveExecutablePath(); exeErr == nil {
+		updater.CleanupOldBinary(exe)
+	}
+}
+
 func main() {
 	flyout.EnableDPIAwareness()
 	if shouldHideConsole(os.Args[1:]) {
@@ -641,6 +657,7 @@ func main() {
 		restoreConsole()
 		os.Exit(code)
 	}
+	cleanupOldBinaryIfNeeded(cfg)
 	allowCreate := !isReadOnlyMode(cfg) && hasActionFlag(cfg)
 	dataDir := appcfg.ResolveDataDir(cfg.DataDir, allowCreate)
 	appCfg, loadErr := appcfg.Load(filepath.Join(dataDir, configFileName), allowCreate)

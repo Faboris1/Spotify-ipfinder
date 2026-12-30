@@ -62,8 +62,9 @@ func newDefaultClient() *http.Client {
 	return &http.Client{
 		Timeout: defaultRequestTimeout,
 		Transport: &http.Transport{
-			Proxy:       http.ProxyFromEnvironment,
-			DialContext: newSafeDialContext(net.DefaultResolver.LookupNetIP, dialer.DialContext),
+			Proxy:             http.ProxyFromEnvironment,
+			DialContext:       newSafeDialContext(net.DefaultResolver.LookupNetIP, dialer.DialContext),
+			DisableKeepAlives: true,
 			TLSClientConfig: &tls.Config{
 				MinVersion: tls.VersionTLS12,
 			},

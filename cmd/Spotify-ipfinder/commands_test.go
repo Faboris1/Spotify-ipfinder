@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -335,4 +336,114 @@ func TestTrayAdapterRotatingLogAndWatchdogService(t *testing.T) {
 	if code := run(context.Background(), []string{"--apply", "--auto", "--no-color"}, d3); code != 0 || !jsonSaved {
 		t.Fatalf("code=%d jsonSaved=%v", code, jsonSaved)
 	}
+}
+
+func TestAttachElevatedHelpersDomainIPs(t *testing.T) {
+	d, _, _ := newTestDeps(t)
+	var gotReq elevate.ElevatedApplyRequest
+	d.runElevatedWaitCtx = func(_ context.Context, args []string, _ time.Duration) (int, error) {
+		idx := slices.Index(args, "--elevated-apply")
+		resIdx := slices.Index(args, "--elevated-result")
+		if idx < 0 || resIdx < 0 || idx+1 >= len(args) || resIdx+1 >= len(args) {
+			t.Fatalf("unexpected helper args: %v", args)
+		}
+		if err := elevate.ReadJSONBounded(args[idx+1], elevate.DefaultMaxJSONBytes, &gotReq); err != nil {
+			t.Fatalf("read apply request: %v", err)
+		}
+		if err := elevate.WriteJSONAtomic(args[resIdx+1], elevate.ElevatedResult{OK: true, Changed: true, Message: "warning: dns flush skipped"}); err != nil {
+			t.Fatalf("write apply result: %v", err)
+		}
+		return 0, nil
+	}
+	var wd watchdog.Deps
+	var warned string
+	appCfg := appcfg.Default().Normalize()
+	attachElevatedHelpers(&wd, d, appCfg, func(msg string) { warned = msg })
+	if wd.ElevatedApplyDomainIPs == nil {
+		t.Fatal("expected ElevatedApplyDomainIPs to be wired")
+	}
+	ov := map[string]string{"misc.scdn.co": "8.8.8.8"}
+	changed, err := wd.ElevatedApplyDomainIPs(context.Background(), "1.1.1.1", []string{"open.spotify.com"}, ov, []string{"open.spotify.com", "misc.scdn.co"})
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	ov["misc.scdn.co"] = "9.9.9.9"
+	if gotReq.DomainOverrides["misc.scdn.co"] != "8.8.8.8" {
+		t.Fatalf("expected cloned DomainOverrides in request, got %v", gotReq.DomainOverrides)
+	}
+	if !strings.Contains(warned, "dns flush") {
+		t.Fatalf("expected warning surfaced, got %q", warned)
+	}
+	disableWatchdogWrites(&wd)
+	if wd.ElevatedApplyDomainIPs != nil {
+		t.Fatal("expected disableWatchdogWrites to clear ElevatedApplyDomainIPs")
+	}
+}
+
+func TestNewWatchdogServiceWiresUpdateHostsDomainIPs(t *testing.T) {
+	d, _, _ := newTestDeps(t)
+	d.isAdmin = func() bool { return true }
+	var called bool
+	var gotOverrides map[string]string
+	d.updateHostsDomainIPs = func(_, _, _ string, _ []string, ov map[string]string, _ []string, _ int, _ bool) (bool, error) {
+		called = true
+		gotOverrides = ov
+		return true, nil
+	}
+	d.updateHostsOpts = func(string, string, string, []string, []string, int, bool) (bool, error) {
+		t.Fatal("must not fall back to updateHostsOpts when updateHostsDomainIPs is wired")
+		return false, nil
+	}
+	appCfg := appcfg.Default().Normalize()
+	appCfg.FlushDNSOnChange = false
+	cfg := config{DryRun: false, Concurrency: 4, Timeout: time.Second, MinPass: 1}
+	wd := buildWatchdogDeps(cfg, appCfg, d, nil, nil, nil)
+	if wd.UpdateHostsDomainIPs == nil {
+		t.Fatal("expected buildWatchdogDeps to wire UpdateHostsDomainIPs")
+	}
+	wd.Prober = fakeScanProber{}
+	wd.FetchOnlineIPs = func(context.Context, []string, *http.Client, int) ([]string, []string) {
+		return []string{"1.1.1.1", "8.8.8.8"}, nil
+	}
+	wd.FetchSmartCandidates = func(context.Context, *http.Client) ([]string, []string) { return nil, nil }
+	wd.FetchRegionalDomains = func(context.Context, *http.Client) []domains.DomainCheck { return nil }
+	wd.SaveIPs = func(string, []string, []string, bool) error { return nil }
+	wd.WriteResults = func(string, time.Time, []storage.ResultEntry, int, int) error { return nil }
+	wd.SaveResultsJSON = func(string, storage.ResultsSnapshot) error { return nil }
+	wd.LoadIPs = func(string) ([]string, error) { return []string{"1.1.1.1", "8.8.8.8"}, nil }
+	svc := watchdog.NewService(wd)
+	svc.FullScanAndApply(context.Background(), "manual", false, false)
+	if !called || gotOverrides["misc.scdn.co"] != "8.8.8.8" {
+		t.Fatalf("called=%v ov=%v", called, gotOverrides)
+	}
+
+	called = false
+	cfg.DryRun = true
+	wdDry := buildWatchdogDeps(cfg, appCfg, d, nil, nil, nil)
+	if wdDry.UpdateHostsDomainIPs == nil {
+		t.Fatal("expected dry-run UpdateHostsDomainIPs to be a no-op stub, not nil")
+	}
+	changed, err := wdDry.UpdateHostsDomainIPs(d.hostsPath, d.baseDir, "1.1.1.1", []string{"open.spotify.com"}, map[string]string{"misc.scdn.co": "8.8.8.8"}, []string{"open.spotify.com"}, 5, false)
+	if err != nil || changed || called {
+		t.Fatalf("dry-run must suppress updateHostsDomainIPs: changed=%v err=%v called=%v", changed, err, called)
+	}
+}
+
+type fakeScanProber struct{}
+
+func (fakeScanProber) LightCheck(context.Context, string, []domains.DomainCheck) (bool, time.Duration) {
+	return true, 10 * time.Millisecond
+}
+func (fakeScanProber) InternetAvailable(context.Context, []string) bool { return true }
+func (fakeScanProber) CheckStage1(_ context.Context, ips []string) ([]string, error) {
+	return ips, nil
+}
+func (fakeScanProber) FullCheck(context.Context, []string, []domains.DomainCheck) ([]probe.IPResult, error) {
+	return []probe.IPResult{
+		{IP: "1.1.1.1", PassedCount: 10, PassedDomains: []string{"open.spotify.com"}, Latency: 20 * time.Millisecond},
+		{IP: "8.8.8.8", PassedCount: 9, PassedDomains: []string{"open.spotify.com", "misc.scdn.co"}, Latency: 40 * time.Millisecond},
+	}, nil
+}
+func (fakeScanProber) CheckSingleIP(context.Context, string, []domains.DomainCheck) (probe.IPResult, error) {
+	return probe.IPResult{}, nil
 }

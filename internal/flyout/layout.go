@@ -82,6 +82,8 @@ type Layout struct {
 
 	HeroCard          Rect
 	SparklineBox      Rect
+	UpdateCard        Rect
+	UpdateApplyBtn    Rect
 	PendingCard       Rect
 	PendingApplyBtn   Rect
 	PrimaryCTA        Rect
@@ -118,7 +120,7 @@ type Layout struct {
 	Hits []HitTarget
 }
 
-// ComputeLayout builds the exact 372x512 logical geometry for the given state.
+// ComputeLayout builds the exact 400x548 logical geometry for the given state.
 func ComputeLayout(snap Snapshot, tab Tab, scrollY float32) Layout {
 	var l Layout
 	layoutChrome(&l, tab)
@@ -137,19 +139,19 @@ func layoutChrome(l *Layout, tab Tab) {
 	l.Window = Rect{0, 0, LogicalWidth, LogicalHeight}
 	l.Header = Rect{0, 0, LogicalWidth, HeaderHeight}
 	l.StatusEmblem = Rect{16, 14, 28, 28}
-	l.BrandTitle = Rect{52, 19, 166, 18}
+	l.BrandTitle = Rect{52, 19, 186, 18}
 
-	l.VersionPill = Rect{226, 16, 50, 24}
-	l.VersionHit = Rect{224, 10, 54, 36}
-	l.LangPill = Rect{284, 16, 36, 24}
-	l.LangHit = Rect{282, 10, 40, 36}
-	l.CloseBtn = Rect{328, 14, 28, 28}
-	l.CloseHit = Rect{324, 10, 36, 36}
+	l.VersionPill = Rect{248, 16, 52, 24}
+	l.VersionHit = Rect{246, 10, 56, 36}
+	l.LangPill = Rect{308, 16, 38, 24}
+	l.LangHit = Rect{306, 10, 42, 36}
+	l.CloseBtn = Rect{356, 14, 28, 28}
+	l.CloseHit = Rect{352, 10, 36, 36}
 
 	l.TabBar = Rect{0, HeaderHeight, LogicalWidth, TabBarHeight}
-	l.TabRects[0] = Rect{16, HeaderHeight, 113, TabBarHeight}
-	l.TabRects[1] = Rect{129, HeaderHeight, 114, TabBarHeight}
-	l.TabRects[2] = Rect{243, HeaderHeight, 113, TabBarHeight}
+	l.TabRects[0] = Rect{16, HeaderHeight, 123, TabBarHeight}
+	l.TabRects[1] = Rect{139, HeaderHeight, 122, TabBarHeight}
+	l.TabRects[2] = Rect{261, HeaderHeight, 123, TabBarHeight}
 
 	activeIdx := int(tab)
 	if activeIdx < 0 || activeIdx > 2 {
@@ -176,42 +178,85 @@ func layoutChrome(l *Layout, tab Tab) {
 }
 
 func layoutOverview(l *Layout, snap Snapshot) {
-	if snap.HasPending {
-		l.HeroCard = Rect{OuterMargin, 108, ContentWidth, 116}
-		l.SparklineBox = Rect{32, 188, 308, 24}
-		l.PendingCard = Rect{OuterMargin, 232, ContentWidth, 60}
-		l.PendingApplyBtn = Rect{240, 246, 104, 32}
-		l.PrimaryCTA = Rect{OuterMargin, 300, ContentWidth, 42}
-		l.QuickCheckBtn = Rect{OuterMargin, 350, 166, 36}
-		l.QuickCheckHit = Rect{OuterMargin, 348, 166, 40}
-		l.RestartSpotifyBtn = Rect{190, 350, 166, 36}
-		l.RestartSpotifyHit = Rect{190, 348, 166, 40}
-		l.ActivityCard = Rect{OuterMargin, 394, ContentWidth, 102}
-		l.ActivityOpenLog = Rect{280, 398, 68, 24}
-		l.ActivityRowCount = 2
-		l.ActivityRows[0] = Rect{28, 426, 316, 32}
-		l.ActivityRows[1] = Rect{28, 458, 316, 32}
-		l.Hits = append(l.Hits, HitTarget{ID: ControlPendingApply, Rect: l.PendingApplyBtn, VisualRect: l.PendingApplyBtn, ServerIndex: -1})
-	} else {
-		l.HeroCard = Rect{OuterMargin, 108, ContentWidth, 144}
-		l.SparklineBox = Rect{32, 196, 308, 40}
-		l.PrimaryCTA = Rect{OuterMargin, 264, ContentWidth, 42}
-		l.QuickCheckBtn = Rect{OuterMargin, 314, 166, 36}
-		l.QuickCheckHit = Rect{OuterMargin, 312, 166, 40}
-		l.RestartSpotifyBtn = Rect{190, 314, 166, 36}
-		l.RestartSpotifyHit = Rect{190, 312, 166, 40}
-		l.ActivityCard = Rect{OuterMargin, 362, ContentWidth, 134}
-		l.ActivityOpenLog = Rect{280, 366, 68, 24}
-		l.ActivityRowCount = 3
-		l.ActivityRows[0] = Rect{28, 394, 316, 32}
-		l.ActivityRows[1] = Rect{28, 426, 316, 32}
-		l.ActivityRows[2] = Rect{28, 458, 316, 32}
+	hasUpdate := HasUpdateBanner(snap)
+	switch {
+	case hasUpdate && snap.HasPending:
+		layoutOverviewBothBanners(l)
+	case hasUpdate:
+		layoutOverviewSingleBanner(l, true)
+	case snap.HasPending:
+		layoutOverviewSingleBanner(l, false)
+	default:
+		layoutOverviewNormal(l)
 	}
 	l.Hits = append(l.Hits,
 		HitTarget{ID: ControlPrimaryCTA, Rect: l.PrimaryCTA, VisualRect: l.PrimaryCTA, ServerIndex: -1},
 		HitTarget{ID: ControlQuickCheck, Rect: l.QuickCheckHit, VisualRect: l.QuickCheckBtn, ServerIndex: -1},
 		HitTarget{ID: ControlRestartSpotify, Rect: l.RestartSpotifyHit, VisualRect: l.RestartSpotifyBtn, ServerIndex: -1},
 		HitTarget{ID: ControlOpenLog, Rect: l.ActivityOpenLog, VisualRect: l.ActivityOpenLog, ServerIndex: -1},
+	)
+}
+
+func layoutOverviewNormal(l *Layout) {
+	l.HeroCard = Rect{OuterMargin, 108, ContentWidth, 150}
+	l.SparklineBox = Rect{32, 202, 336, 44}
+	l.PrimaryCTA = Rect{OuterMargin, 270, ContentWidth, 42}
+	l.QuickCheckBtn = Rect{OuterMargin, 322, 180, 36}
+	l.QuickCheckHit = Rect{OuterMargin, 320, 180, 40}
+	l.RestartSpotifyBtn = Rect{204, 322, 180, 36}
+	l.RestartSpotifyHit = Rect{204, 320, 180, 40}
+	l.ActivityCard = Rect{OuterMargin, 370, ContentWidth, 162}
+	l.ActivityOpenLog = Rect{304, 374, 68, 24}
+	l.ActivityRowCount = 3
+	l.ActivityRows[0] = Rect{28, 406, 344, 36}
+	l.ActivityRows[1] = Rect{28, 444, 344, 36}
+	l.ActivityRows[2] = Rect{28, 482, 344, 36}
+}
+
+func layoutOverviewSingleBanner(l *Layout, isUpdate bool) {
+	l.HeroCard = Rect{OuterMargin, 106, ContentWidth, 126}
+	l.SparklineBox = Rect{32, 194, 336, 28}
+	if isUpdate {
+		l.UpdateCard = Rect{OuterMargin, 240, ContentWidth, 56}
+		l.UpdateApplyBtn = Rect{238, 252, 134, 32}
+		l.Hits = append(l.Hits, HitTarget{ID: ControlUpdateApply, Rect: l.UpdateApplyBtn, VisualRect: l.UpdateApplyBtn, ServerIndex: -1})
+	} else {
+		l.PendingCard = Rect{OuterMargin, 240, ContentWidth, 56}
+		l.PendingApplyBtn = Rect{260, 252, 112, 32}
+		l.Hits = append(l.Hits, HitTarget{ID: ControlPendingApply, Rect: l.PendingApplyBtn, VisualRect: l.PendingApplyBtn, ServerIndex: -1})
+	}
+	l.PrimaryCTA = Rect{OuterMargin, 304, ContentWidth, 42}
+	l.QuickCheckBtn = Rect{OuterMargin, 354, 180, 36}
+	l.QuickCheckHit = Rect{OuterMargin, 352, 180, 40}
+	l.RestartSpotifyBtn = Rect{204, 354, 180, 36}
+	l.RestartSpotifyHit = Rect{204, 352, 180, 40}
+	l.ActivityCard = Rect{OuterMargin, 398, ContentWidth, 134}
+	l.ActivityOpenLog = Rect{304, 402, 68, 24}
+	l.ActivityRowCount = 2
+	l.ActivityRows[0] = Rect{28, 436, 344, 38}
+	l.ActivityRows[1] = Rect{28, 478, 344, 38}
+}
+
+func layoutOverviewBothBanners(l *Layout) {
+	l.HeroCard = Rect{OuterMargin, 104, ContentWidth, 112}
+	l.SparklineBox = Rect{32, 188, 336, 18}
+	l.UpdateCard = Rect{OuterMargin, 222, ContentWidth, 50}
+	l.UpdateApplyBtn = Rect{238, 231, 134, 32}
+	l.PendingCard = Rect{OuterMargin, 278, ContentWidth, 52}
+	l.PendingApplyBtn = Rect{260, 288, 112, 32}
+	l.PrimaryCTA = Rect{OuterMargin, 336, ContentWidth, 40}
+	l.QuickCheckBtn = Rect{OuterMargin, 382, 180, 34}
+	l.QuickCheckHit = Rect{OuterMargin, 381, 180, 36}
+	l.RestartSpotifyBtn = Rect{204, 382, 180, 34}
+	l.RestartSpotifyHit = Rect{204, 381, 180, 36}
+	l.ActivityCard = Rect{OuterMargin, 422, ContentWidth, 110}
+	l.ActivityOpenLog = Rect{304, 426, 68, 24}
+	l.ActivityRowCount = 2
+	l.ActivityRows[0] = Rect{28, 456, 344, 30}
+	l.ActivityRows[1] = Rect{28, 490, 344, 30}
+	l.Hits = append(l.Hits,
+		HitTarget{ID: ControlUpdateApply, Rect: l.UpdateApplyBtn, VisualRect: l.UpdateApplyBtn, ServerIndex: -1},
+		HitTarget{ID: ControlPendingApply, Rect: l.PendingApplyBtn, VisualRect: l.PendingApplyBtn, ServerIndex: -1},
 	)
 }
 
@@ -222,7 +267,7 @@ func layoutServers(l *Layout, snap Snapshot, scrollY float32) {
 
 	working := WorkingServers(snap)
 	if len(working) == 0 {
-		l.ServersEmptyCTA = Rect{96, 340, 180, 38}
+		l.ServersEmptyCTA = Rect{106, 356, 188, 38}
 		l.Hits = append(l.Hits, HitTarget{ID: ControlServersEmptyCTA, Rect: l.ServersEmptyCTA, VisualRect: l.ServersEmptyCTA, ServerIndex: -1})
 		return
 	}
@@ -249,9 +294,13 @@ func layoutServers(l *Layout, snap Snapshot, scrollY float32) {
 		if ry+ServerRowPillHeight <= ServerListTop || ry >= ServerListBottom {
 			continue
 		}
+		clipped := clipVertical(row.Visual, ServerListTop, ServerListBottom)
+		if clipped.H < 24 {
+			continue
+		}
 		l.Hits = append(l.Hits, HitTarget{
 			ID:          ControlServerRowBase + ControlID(i),
-			Rect:        clipVertical(row.Visual, ServerListTop, ServerListBottom),
+			Rect:        clipped,
 			VisualRect:  row.Visual,
 			ServerIndex: i,
 		})
@@ -266,9 +315,9 @@ func buildServerRow(idx int, srv ServerItem, ry float32) ServerRowLayout {
 		Hit:        vis,
 		Visual:     vis,
 		ColIndex:   Rect{16, ry, 36, ServerRowPillHeight},
-		ColInfo:    Rect{52, ry, 172, ServerRowPillHeight},
-		ColDomains: Rect{224, ry, 56, ServerRowPillHeight},
-		ColPing:    Rect{280, ry, 66, ServerRowPillHeight},
+		ColInfo:    Rect{52, ry, 200, ServerRowPillHeight},
+		ColDomains: Rect{252, ry, 58, ServerRowPillHeight},
+		ColPing:    Rect{310, ry, 74, ServerRowPillHeight},
 	}
 }
 
@@ -299,24 +348,24 @@ func clipVertical(r Rect, top, bottom float32) Rect {
 }
 
 func layoutSettings(l *Layout, snap Snapshot) {
-	l.TogglesCard = Rect{OuterMargin, 108, ContentWidth, 208}
+	l.TogglesCard = Rect{OuterMargin, 106, ContentWidth, 236}
 	toggleIDs := [SettingsToggleCount]ControlID{
 		ControlToggleWatchdog, ControlTogglePause, ControlToggleAutoRestart,
-		ControlToggleNotifications, ControlToggleAutostart,
+		ControlToggleNotifications, ControlToggleAutostart, ControlToggleAutoUpdate,
 	}
 	for i := 0; i < SettingsToggleCount; i++ {
-		ry := 108 + SettingsCardPadV + float32(i)*SettingsRowHeight
+		ry := 106 + SettingsCardPadV + float32(i)*SettingsRowHeight
 		rowRect := Rect{OuterMargin + 4, ry, ContentWidth - 8, SettingsRowHeight}
-		swRect := Rect{304, ry + (SettingsRowHeight-SwitchHeight)/2, SwitchWidth, SwitchHeight}
+		swRect := Rect{332, ry + (SettingsRowHeight-SwitchHeight)/2, SwitchWidth, SwitchHeight}
 		l.ToggleRows[i] = rowRect
 		l.ToggleSwitches[i] = swRect
 		l.Hits = append(l.Hits, HitTarget{ID: toggleIDs[i], Rect: rowRect, VisualRect: rowRect, ServerIndex: -1})
 	}
 
-	l.SystemCard = Rect{OuterMargin, 328, ContentWidth, 116}
-	l.RemoveHostsBtn = Rect{28, 362, 154, 34}
-	l.RestoreHostsBtn = Rect{190, 362, 154, 34}
-	l.ElevateBtn = Rect{28, 402, 316, 34}
+	l.SystemCard = Rect{OuterMargin, 352, ContentWidth, 122}
+	l.RemoveHostsBtn = Rect{28, 386, 168, 34}
+	l.RestoreHostsBtn = Rect{204, 386, 168, 34}
+	l.ElevateBtn = Rect{28, 428, 344, 34}
 	l.Hits = append(l.Hits,
 		HitTarget{ID: ControlRemoveHosts, Rect: l.RemoveHostsBtn, VisualRect: l.RemoveHostsBtn, ServerIndex: -1},
 		HitTarget{ID: ControlRestoreHosts, Rect: l.RestoreHostsBtn, VisualRect: l.RestoreHostsBtn, ServerIndex: -1},
@@ -325,10 +374,10 @@ func layoutSettings(l *Layout, snap Snapshot) {
 		l.Hits = append(l.Hits, HitTarget{ID: ControlElevate, Rect: l.ElevateBtn, VisualRect: l.ElevateBtn, ServerIndex: -1})
 	}
 
-	l.UtilFolderBtn = Rect{16, 456, 80, 40}
-	l.UtilLogBtn = Rect{102, 456, 76, 40}
-	l.UtilUpdateBtn = Rect{184, 456, 94, 40}
-	l.UtilQuitBtn = Rect{284, 456, 72, 40}
+	l.UtilFolderBtn = Rect{16, 486, 88, 46}
+	l.UtilLogBtn = Rect{110, 486, 86, 46}
+	l.UtilUpdateBtn = Rect{202, 486, 102, 46}
+	l.UtilQuitBtn = Rect{310, 486, 74, 46}
 	l.Hits = append(l.Hits,
 		HitTarget{ID: ControlUtilFolder, Rect: l.UtilFolderBtn, VisualRect: l.UtilFolderBtn, ServerIndex: -1},
 		HitTarget{ID: ControlUtilLog, Rect: l.UtilLogBtn, VisualRect: l.UtilLogBtn, ServerIndex: -1},

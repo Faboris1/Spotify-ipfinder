@@ -125,7 +125,6 @@ func applyBlockEntries(st *Status, entries []blockEntry) {
 		if !hasFirstAddr {
 			firstAddr = entry.addr
 			hasFirstAddr = true
-			st.IP = entry.ip
 		} else if entry.addr != firstAddr {
 			st.MixedIPs = true
 		}
@@ -140,9 +139,43 @@ func applyBlockEntries(st *Status, entries []blockEntry) {
 			}
 		}
 	}
+	st.IP = primaryBlockIP(entries)
 	if len(st.Domains) > 0 {
 		st.Active = true
 	}
+}
+
+func primaryBlockIP(entries []blockEntry) string {
+	byDomain := make(map[string]string)
+	counts := make(map[string]int)
+	var ipOrder []string
+	for _, entry := range entries {
+		for _, domain := range entry.domains {
+			if _, seen := byDomain[domain]; seen {
+				continue
+			}
+			byDomain[domain] = entry.ip
+			if counts[entry.ip] == 0 {
+				ipOrder = append(ipOrder, entry.ip)
+			}
+			counts[entry.ip]++
+		}
+	}
+	if ip, ok := byDomain["api.spotify.com"]; ok {
+		return ip
+	}
+	if ip, ok := byDomain["open.spotify.com"]; ok {
+		return ip
+	}
+	bestIP := entries[0].ip
+	bestCount := 0
+	for _, ip := range ipOrder {
+		if counts[ip] > bestCount {
+			bestIP = ip
+			bestCount = counts[ip]
+		}
+	}
+	return bestIP
 }
 
 func hasShadowedEntry(entries []blockEntry, first map[string]netip.Addr) bool {

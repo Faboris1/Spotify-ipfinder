@@ -23,6 +23,11 @@ const (
 	CTAErrorFlashDur    = 0.120
 	CTAShakeDur         = 0.320
 	CTAErrorHold        = 1.600
+	QuickHoldDur        = 1.800
+	QuickSettleDur      = 0.160
+	QuickShakeDur       = 0.280
+	QuickShakeAmp       = 5.0
+	UpdateProgressDur   = 0.160
 	PendingShowDur      = 0.200
 	PendingHideDur      = 0.140
 	ScrollDur           = 0.120
@@ -55,6 +60,16 @@ const (
 	CTALoading
 	CTASuccess
 	CTAError
+)
+
+// QuickPhase represents the Quick Check button feedback state machine phase.
+type QuickPhase uint8
+
+const (
+	QuickIdle QuickPhase = iota
+	QuickChecking
+	QuickOK
+	QuickFail
 )
 
 // Clamp01 clamps t to [0, 1].
@@ -114,12 +129,17 @@ func EaseOutBack(t float64) float64 {
 	return 1 + 2.25*u*u*u + 1.25*u*u
 }
 
-// DampedShake returns a 2.5-cycle damped horizontal offset (±8px -> 0px).
-func DampedShake(t float64) float64 {
+// DampedShakeAmp returns a 2.5-cycle damped horizontal offset (±amp -> 0px).
+func DampedShakeAmp(t, amp float64) float64 {
 	if t <= 0 || t >= 1 {
 		return 0
 	}
-	return math.Sin(5*math.Pi*t) * (1 - t) * 8.0
+	return math.Sin(5*math.Pi*t) * (1 - t) * amp
+}
+
+// DampedShake returns a 2.5-cycle damped horizontal offset (±8px -> 0px).
+func DampedShake(t float64) float64 {
+	return DampedShakeAmp(t, 8.0)
 }
 
 // ApplyEase evaluates the selected easing curve at t.
@@ -249,23 +269,32 @@ type AnimState struct {
 	CTAScale    Tween
 	CTAErrorMix Tween
 
+	QuickPhase     QuickPhase
+	QuickElapsed   float64
+	QuickPulseTime float64
+	QuickMix       Tween
+
+	UpdateProgressTween Tween
+
 	EQTime float64
 }
 
 // NewAnimState constructs an initialized AnimState in its resting state.
 func NewAnimState() *AnimState {
 	a := &AnimState{
-		WinAlpha:    NewTween(0),
-		WinDY:       NewTween(0),
-		TabIndX:     NewTween(float64(OuterMargin)),
-		TabIndW:     NewTween(float64(TabIndicatorMinW)),
-		TabFade:     NewTween(1),
-		TabSlideX:   NewTween(0),
-		HoverTweens: make(map[ControlID]*Tween),
-		PressTweens: make(map[ControlID]*Tween),
-		CTAScale:    NewTween(1),
-		CTAErrorMix: NewTween(0),
-		FocusAlpha:  NewTween(0),
+		WinAlpha:            NewTween(0),
+		WinDY:               NewTween(0),
+		TabIndX:             NewTween(float64(OuterMargin)),
+		TabIndW:             NewTween(float64(TabIndicatorMinW)),
+		TabFade:             NewTween(1),
+		TabSlideX:           NewTween(0),
+		HoverTweens:         make(map[ControlID]*Tween),
+		PressTweens:         make(map[ControlID]*Tween),
+		CTAScale:            NewTween(1),
+		CTAErrorMix:         NewTween(0),
+		QuickMix:            NewTween(0),
+		UpdateProgressTween: NewTween(0),
+		FocusAlpha:          NewTween(0),
 	}
 	for i := range a.SwitchPos {
 		a.SwitchPos[i] = NewTween(0)
@@ -533,6 +562,48 @@ func (a *AnimState) SetCTAPhase(phase CTAPhase) {
 	}
 }
 
+// SetQuickPhase transitions the Quick Check feedback state machine.
+func (a *AnimState) SetQuickPhase(phase QuickPhase) {
+	if a.QuickPhase == phase {
+		return
+	}
+	a.QuickPhase = phase
+	a.QuickElapsed = 0
+	switch phase {
+	case QuickChecking:
+		a.QuickPulseTime = 0
+		a.QuickMix.Retarget(0, CTALoadingDur, EaseOutCubicKind)
+	case QuickOK:
+		if a.ReducedMotion {
+			a.QuickMix.Snap(1)
+		} else {
+			a.QuickMix.Retarget(1, CTALoadingDur, EaseOutCubicKind)
+		}
+	case QuickFail:
+		if a.ReducedMotion {
+			a.QuickMix.Snap(1)
+		} else {
+			a.QuickMix.Retarget(1, CTAErrorFlashDur, EaseOutCubicKind)
+		}
+	default:
+		if a.ReducedMotion {
+			a.QuickMix.Snap(0)
+		} else {
+			a.QuickMix.Retarget(0, QuickSettleDur, EaseOutCubicKind)
+		}
+	}
+}
+
+// SetUpdateProgress smoothly eases the update progress bar in [0, 1].
+func (a *AnimState) SetUpdateProgress(pct int, immediate bool) {
+	target := Clamp01(float64(pct) / 100.0)
+	if immediate || a.ReducedMotion {
+		a.UpdateProgressTween.Snap(target)
+		return
+	}
+	a.UpdateProgressTween.Retarget(target, UpdateProgressDur, EaseOutCubicKind)
+}
+
 // CheckmarkProgress returns the stroke-draw completion [0, 1] with 60ms delay.
 func (a *AnimState) CheckmarkProgress() float64 {
 	if a.CTAPhase != CTASuccess {
@@ -552,6 +623,14 @@ func (a *AnimState) ShakeOffsetX() float64 {
 	return DampedShake(a.CTAElapsed / CTAShakeDur)
 }
 
+// QuickShakeOffsetX returns the Quick Check fail shake offset (±5px -> 0px).
+func (a *AnimState) QuickShakeOffsetX() float64 {
+	if a.QuickPhase != QuickFail || a.ReducedMotion {
+		return 0
+	}
+	return DampedShakeAmp(a.QuickElapsed/QuickShakeDur, QuickShakeAmp)
+}
+
 // EQBars returns 3 normalized equalizer bar heights in [0.28, 1.0].
 func (a *AnimState) EQBars() [3]float64 {
 	if a.ReducedMotion {
@@ -568,7 +647,7 @@ func (a *AnimState) EQBars() [3]float64 {
 }
 
 // Advance steps all active tweens and returns whether another frame is needed
-// and the recommended Win32 timer interval (16ms active, 33ms EQ-only, 0 idle).
+// and the recommended Win32 timer interval (16ms active, 33ms ambient, 0 idle).
 func (a *AnimState) Advance(dtSec float64, scanning bool) (bool, uint32) {
 	if dtSec < 0 {
 		dtSec = 0
@@ -586,6 +665,9 @@ func (a *AnimState) Advance(dtSec float64, scanning bool) (bool, uint32) {
 	if a.advanceCTA(dtSec) {
 		active = true
 	}
+	if a.advanceQuick(dtSec) {
+		active = true
+	}
 	if a.Hiding && !a.WinAlpha.Active && !a.WinDY.Active {
 		a.Visible = false
 		a.Hiding = false
@@ -595,10 +677,14 @@ func (a *AnimState) Advance(dtSec float64, scanning bool) (bool, uint32) {
 	if eqActive {
 		a.EQTime += dtSec
 	}
+	quickPulse := a.QuickPhase == QuickChecking && !a.ReducedMotion
+	if quickPulse {
+		a.QuickPulseTime += dtSec
+	}
 	if active {
 		return true, FrameIntervalActiveMs
 	}
-	if eqActive {
+	if eqActive || quickPulse {
 		return true, FrameIntervalEQMs
 	}
 	return false, 0
@@ -621,7 +707,7 @@ func (a *AnimState) advanceCoreTweens(dtSec float64) bool {
 	tws := []*Tween{
 		&a.WinAlpha, &a.WinDY, &a.TabIndX, &a.TabIndW, &a.TabSlideX,
 		&a.PendingAlpha, &a.PendingReveal, &a.ScrollY, &a.FocusAlpha,
-		&a.CTAScale, &a.CTAErrorMix,
+		&a.CTAScale, &a.CTAErrorMix, &a.QuickMix, &a.UpdateProgressTween,
 	}
 	for _, tw := range tws {
 		if tw.Advance(dtSec, rm) {
@@ -677,6 +763,18 @@ func (a *AnimState) advanceCTA(dtSec float64) bool {
 	if a.CTAPhase == CTAError && a.CTAElapsed >= CTAErrorHold {
 		a.SetCTAPhase(CTAIdle)
 		return a.CTAScale.Active || a.CTAErrorMix.Active
+	}
+	return true
+}
+
+func (a *AnimState) advanceQuick(dtSec float64) bool {
+	if a.QuickPhase != QuickOK && a.QuickPhase != QuickFail {
+		return false
+	}
+	a.QuickElapsed += dtSec
+	if a.QuickElapsed >= QuickHoldDur {
+		a.SetQuickPhase(QuickIdle)
+		return a.QuickMix.Active
 	}
 	return true
 }

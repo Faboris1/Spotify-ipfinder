@@ -177,6 +177,12 @@ func newHarness(t *testing.T, mutateCfg func(*config.Config)) *harness {
 		FetchOnlineIPs: func(context.Context, []string, *http.Client, int) ([]string, []string) {
 			return slices.Clone(h.onlineIPs), nil
 		},
+		FetchSmartCandidates: func(context.Context, *http.Client) ([]string, []string) {
+			return nil, nil
+		},
+		FetchRegionalDomains: func(context.Context, *http.Client) []domains.DomainCheck {
+			return nil
+		},
 		LoadIPs: func(string) ([]string, error) { return slices.Clone(h.loadedIPs), nil },
 		SaveIPs: func(string, []string, []string, bool) error {
 			h.mu.Lock()

@@ -166,24 +166,35 @@ func (l *rotatingLog) Close() {
 }
 
 type trayAdapter struct {
-	ctx           context.Context
-	cancel        context.CancelFunc
-	cfgMu         sync.Mutex
-	cfg           config
-	explicit      map[string]bool
-	appCfg        appcfg.Config
-	dataDir       string
-	logPath       string
-	log           *rotatingLog
-	svc           *watchdog.Service
-	autostart     atomic.Bool
-	autostartBusy atomic.Bool
-	spawnMu       sync.Mutex
-	closing       bool
-	wg            sync.WaitGroup
-	ctrlMu        sync.RWMutex
-	ctrl          *tray.Controller
-	d             deps
+	ctx            context.Context
+	cancel         context.CancelFunc
+	cfgMu          sync.Mutex
+	cfg            config
+	explicit       map[string]bool
+	appCfg         appcfg.Config
+	dataDir        string
+	logPath        string
+	log            *rotatingLog
+	svc            *watchdog.Service
+	autostart      atomic.Bool
+	autostartBusy  atomic.Bool
+	updateBusy     atomic.Bool
+	updateMu       sync.RWMutex
+	updateState    string
+	updateProgress int
+	updateError    string
+	updateHooks    trayUpdateHooks
+	quickBusy      atomic.Bool
+	quickMu        sync.RWMutex
+	quickState     string
+	quickPingMs    int
+	quickSeq       uint64
+	spawnMu        sync.Mutex
+	closing        bool
+	wg             sync.WaitGroup
+	ctrlMu         sync.RWMutex
+	ctrl           *tray.Controller
+	d              deps
 }
 
 func (a *trayAdapter) setController(ctrl *tray.Controller) {
@@ -258,6 +269,7 @@ func mapWatchdogToTray(s watchdog.Snapshot, autostartInstalled bool) tray.StateS
 		NextCheckAt: s.NextCheckAt, Failures: s.Failures, FailThreshold: s.FailThreshold,
 		WatchdogEnabled: s.WatchdogEnabled, ManualPaused: s.ManualPaused,
 		AutoRestartSpotify: s.AutoRestartSpotify, NotificationsEnabled: s.NotificationsEnabled,
+		AutoUpdateCheck: s.AutoUpdateCheck, CoverFallbackIP: s.CoverFallbackIP,
 		IsAdmin: s.IsAdmin, HasPending: s.PendingApply != nil,
 		AutostartInstalled: autostartInstalled, Version: appVersion,
 		Lang:             strings.ToUpper(string(i18n.Current())),
@@ -306,8 +318,25 @@ func mapWatchdogChoices(results []storage.ResultEntry, activeIP string) []tray.I
 	return out
 }
 
+func (a *trayAdapter) setQuickState(state string, pingMs int) {
+	a.quickMu.Lock()
+	a.quickState = state
+	a.quickPingMs = pingMs
+	a.quickSeq++
+	a.quickMu.Unlock()
+}
+
+func (a *trayAdapter) quickStatus() (string, int, uint64) {
+	a.quickMu.RLock()
+	defer a.quickMu.RUnlock()
+	return a.quickState, a.quickPingMs, a.quickSeq
+}
+
 func (a *trayAdapter) Snapshot() tray.StateSnapshot {
-	return mapWatchdogToTray(a.svc.Snapshot(), a.autostart.Load())
+	snap := mapWatchdogToTray(a.svc.Snapshot(), a.autostart.Load())
+	snap.QuickCheckState, snap.QuickCheckPingMs, snap.QuickCheckSeq = a.quickStatus()
+	snap.UpdateState, snap.UpdateProgress, snap.UpdateError = a.updateStatus()
+	return snap
 }
 
 func (a *trayAdapter) ScanNow() {
@@ -321,13 +350,29 @@ func (a *trayAdapter) ScanNow() {
 }
 
 func (a *trayAdapter) LightCheck() {
-	a.spawn(func() {
-		ok, msg, lat := a.svc.RunLightCheck(a.ctx)
+	if !a.quickBusy.CompareAndSwap(false, true) {
+		return
+	}
+	a.setQuickState("checking", 0)
+	a.refresh()
+	started := a.spawn(func() {
+		defer a.quickBusy.Store(false)
+		ok, msg, lat := a.svc.RunManualLightCheck(a.ctx)
 		a.log.Printf("light check: ok=%v latency=%s msg=%s", ok, lat.Round(time.Millisecond), msg)
-		if !ok && msg != "" {
-			a.notify(i18n.T("cli.tray.notify_check"), msg)
+		if ok {
+			ms := int(lat.Round(time.Millisecond).Milliseconds())
+			if lat > 0 && ms < 1 {
+				ms = 1
+			}
+			a.setQuickState("ok", ms)
+			return
 		}
+		a.setQuickState("fail", 0)
+		a.notify(i18n.T("cli.tray.notify_check"), i18n.T("watchdog.event_quick_fail"))
 	})
+	if !started {
+		a.quickBusy.Store(false)
+	}
 }
 
 func (a *trayAdapter) ApplyPending() {
@@ -367,6 +412,11 @@ func (a *trayAdapter) ToggleAutoRestart() {
 
 func (a *trayAdapter) ToggleNotifications() {
 	a.svc.SetNotificationsEnabled(!a.svc.Snapshot().NotificationsEnabled)
+	a.refresh()
+}
+
+func (a *trayAdapter) ToggleAutoUpdate() {
+	a.svc.SetAutoUpdateCheck(!a.svc.Snapshot().AutoUpdateCheck)
 	a.refresh()
 }
 

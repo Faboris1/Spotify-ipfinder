@@ -61,8 +61,7 @@ func TestFindConflicts_MixedBlockAndSinkholeLoopback(t *testing.T) {
 	want := []Conflict{
 		{Line: 1, IP: "127.0.0.2", Host: "open.spotify.com"},
 		{Line: 2, IP: "127.0.0.1", Host: "open.spotify.com"},
-		{Line: 5, IP: "1.2.3.4", Host: "api.spotify.com"},
-		{Line: 5, IP: "1.2.3.4", Host: "accounts.spotify.com"},
+		{Line: 4, IP: "35.186.224.25", Host: "open.spotify.com"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %+v; want %+v", got, want)

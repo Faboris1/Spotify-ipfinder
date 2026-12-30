@@ -22,14 +22,25 @@ const (
 
 // ElevatedApplyRequest describes a hosts update performed by an elevated helper.
 type ElevatedApplyRequest struct {
-	HostsPath    string   `json:"hosts_path"`
-	BackupDir    string   `json:"backup_dir"`
-	IP           string   `json:"ip"`
-	Domains      []string `json:"domains"`
-	ManagedHosts []string `json:"managed_hosts"`
-	KeepBackups  int      `json:"keep_backups"`
-	FlushDNS     bool     `json:"flush_dns"`
-	ResultPath   string   `json:"result_path"`
+	HostsPath       string            `json:"hosts_path"`
+	BackupDir       string            `json:"backup_dir"`
+	IP              string            `json:"ip"`
+	Domains         []string          `json:"domains"`
+	DomainOverrides map[string]string `json:"domain_overrides,omitempty"`
+	ManagedHosts    []string          `json:"managed_hosts"`
+	KeepBackups     int               `json:"keep_backups"`
+	FlushDNS        bool              `json:"flush_dns"`
+	ResultPath      string            `json:"result_path"`
+}
+
+// ElevatedUpdateRequest describes a self-update replacement performed by an
+// elevated helper.
+type ElevatedUpdateRequest struct {
+	TargetExe          string `json:"target_exe"`
+	SecondaryTargetExe string `json:"secondary_target_exe,omitempty"`
+	StagedExe          string `json:"staged_exe"`
+	ExpectedSHA256     string `json:"expected_sha256"`
+	ResultPath         string `json:"result_path"`
 }
 
 // ElevatedActionRequest describes a hosts cleanup/restore/autostart action

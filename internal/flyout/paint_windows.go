@@ -183,10 +183,11 @@ func paintStateToDC(hdc uintptr, scale float64, s *State, now time.Time) error {
 func paintHeader(gp *gpGraphics, s *State, lay Layout) {
 	accent := statusColor(s.Snap.State)
 	if s.Snap.State == "scanning" {
-		cx := lay.StatusEmblem.X + lay.StatusEmblem.W/2
-		cy := lay.StatusEmblem.Y + lay.StatusEmblem.H/2
-		gp.fillEllipse(cx, cy, 14, 14, ColorBgCanvas)
-		drawIconEQ(gp, cx, cy, 16, ColorBrandGreenHover, s.Anim.EQBars())
+		if s.Anim.ReducedMotion {
+			drawIconStatusEmblem(gp, lay.StatusEmblem, ColorBrandGreenHover)
+		} else {
+			drawIconSignalWaveScan(gp, lay.StatusEmblem, s.Anim.EQTime)
+		}
 	} else {
 		drawIconStatusEmblem(gp, lay.StatusEmblem, accent)
 	}
@@ -222,7 +223,7 @@ func paintVersionPill(gp *gpGraphics, s *State, lay Layout) {
 	}
 	ver := s.Snap.Version
 	if ver == "" {
-		ver = "2.2.1"
+		ver = "2.3.0"
 	}
 	if ver[0] != 'v' && ver[0] != 'V' {
 		ver = "v" + ver

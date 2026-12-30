@@ -27,31 +27,43 @@ func makeServers(n int) []ServerItem {
 
 func TestSyncSnapshotAndTransitions(t *testing.T) {
 	s := NewState(Callbacks{})
-	// First sync snaps switches and pending immediately.
+	// First sync snaps switches, pending, and update progress immediately.
 	s.SyncSnapshot(Snapshot{
 		State:              "ok",
 		WatchdogEnabled:    true,
 		ManualPaused:       false,
 		AutoRestartSpotify: true,
+		AutoUpdateCheck:    true,
 		HasPending:         true,
+		UpdateProgress:     50,
 		Servers:            nil,
 	})
 	if s.Anim.SwitchPos[0].Active || s.Anim.SwitchPos[0].Current != 1 {
 		t.Fatalf("expected immediate switch snap on first sync")
 	}
+	if s.Anim.SwitchPos[5].Active || s.Anim.SwitchPos[5].Current != 1 {
+		t.Fatalf("expected immediate AutoUpdateCheck switch snap on first sync")
+	}
 	if s.Anim.PendingAlpha.Active || s.Anim.PendingAlpha.Current != 1 {
 		t.Fatalf("expected immediate pending snap on first sync")
 	}
+	if s.Anim.UpdateProgressTween.Active || s.Anim.UpdateProgressTween.Current != 0.5 {
+		t.Fatalf("expected immediate update progress snap to 0.5, got %v", s.Anim.UpdateProgressTween.Current)
+	}
 
 	// Start scan -> CTALoading, then finish ok -> CTASuccess + row stagger.
-	s.SyncSnapshot(Snapshot{State: "scanning", WatchdogEnabled: true})
+	s.SyncSnapshot(Snapshot{State: "scanning", WatchdogEnabled: true, UpdateProgress: 80})
 	if s.Anim.CTAPhase != CTALoading {
 		t.Fatalf("expected CTALoading while scanning")
+	}
+	if !s.Anim.UpdateProgressTween.Active {
+		t.Fatalf("expected animated UpdateProgressTween on subsequent sync")
 	}
 	s.SyncSnapshot(Snapshot{
 		State:           "ok",
 		WatchdogEnabled: false,
-		Servers:         makeServers(12),
+		AutoUpdateCheck: false,
+		Servers:         makeServers(14),
 	})
 	if s.Anim.CTAPhase != CTASuccess {
 		t.Fatalf("expected CTASuccess after scan->ok")
@@ -59,15 +71,36 @@ func TestSyncSnapshotAndTransitions(t *testing.T) {
 	if !s.Anim.StaggerActive || s.Anim.StaggerCount != RowStaggerCap {
 		t.Fatalf("expected first-scan row stagger triggered")
 	}
-	if !s.Anim.SwitchPos[0].Active {
-		t.Fatalf("expected animated switch transition on subsequent sync")
+	if !s.Anim.SwitchPos[0].Active || !s.Anim.SwitchPos[5].Active {
+		t.Fatalf("expected animated switch transitions on subsequent sync")
 	}
 
 	// Scan -> error triggers CTAError.
-	s.SyncSnapshot(Snapshot{State: "scanning", Servers: makeServers(12)})
-	s.SyncSnapshot(Snapshot{State: "error", Servers: makeServers(12)})
+	s.SyncSnapshot(Snapshot{State: "scanning", Servers: makeServers(14)})
+	s.SyncSnapshot(Snapshot{State: "error", Servers: makeServers(14)})
 	if s.Anim.CTAPhase != CTAError {
 		t.Fatalf("expected CTAError after scan->error")
+	}
+
+	// Quick Check transitions via QuickCheckState + QuickCheckSeq.
+	s.SyncSnapshot(Snapshot{State: "ok", QuickCheckState: "checking", QuickCheckSeq: 1, Servers: makeServers(14)})
+	if s.Anim.QuickPhase != QuickChecking {
+		t.Fatalf("expected QuickChecking, got %v", s.Anim.QuickPhase)
+	}
+	s.SyncSnapshot(Snapshot{State: "ok", QuickCheckState: "ok", QuickCheckPingMs: 42, QuickCheckSeq: 2, Servers: makeServers(14)})
+	if s.Anim.QuickPhase != QuickOK {
+		t.Fatalf("expected QuickOK, got %v", s.Anim.QuickPhase)
+	}
+	s.Anim.Advance(1.0, false)
+	// Same seq must not reset hold timer.
+	s.SyncSnapshot(Snapshot{State: "ok", QuickCheckState: "ok", QuickCheckPingMs: 42, QuickCheckSeq: 2, Servers: makeServers(14)})
+	if s.Anim.QuickElapsed < 0.9 {
+		t.Fatalf("unchanged QuickCheckSeq must not reset QuickElapsed, got %v", s.Anim.QuickElapsed)
+	}
+	// New seq with fail transitions immediately to QuickFail.
+	s.SyncSnapshot(Snapshot{State: "ok", QuickCheckState: "fail", QuickCheckSeq: 3, Servers: makeServers(14)})
+	if s.Anim.QuickPhase != QuickFail {
+		t.Fatalf("expected QuickFail, got %v", s.Anim.QuickPhase)
 	}
 
 	// Shrinking server list clamps TargetScrollY.
@@ -88,34 +121,35 @@ func TestKeyboardNavigationAndActions(t *testing.T) {
 	confirmResult := true
 
 	s := NewState(Callbacks{
-		Hide:           func() { called = append(called, "hide") },
-		ScanNow:        func() { called = append(called, "scan") },
-		LightCheck:     func() { called = append(called, "light") },
-		RestartSpotify: func() { called = append(called, "restart") },
-		ApplyPending:   func() { called = append(called, "apply") },
-		RemoveHosts:    func() { called = append(called, "remove") },
-		RestoreHosts:   func() { called = append(called, "restore") },
-		Elevate:        func() { called = append(called, "elevate") },
-		OpenDataDir:    func() { called = append(called, "folder") },
-		OpenLog:        func() { called = append(called, "log") },
-		CheckUpdate:    func() { called = append(called, "update") },
-		ToggleLanguage: func() { called = append(called, "lang") },
-		ToggleWatchdog: func() { called = append(called, "watchdog") },
-		TogglePause:    func() { called = append(called, "pause") },
-		ToggleAutoRestart: func() {
-			called = append(called, "autorestart")
-		},
+		Hide:                func() { called = append(called, "hide") },
+		ScanNow:             func() { called = append(called, "scan") },
+		LightCheck:          func() { called = append(called, "light") },
+		RestartSpotify:      func() { called = append(called, "restart") },
+		ApplyPending:        func() { called = append(called, "apply") },
+		RemoveHosts:         func() { called = append(called, "remove") },
+		RestoreHosts:        func() { called = append(called, "restore") },
+		Elevate:             func() { called = append(called, "elevate") },
+		OpenDataDir:         func() { called = append(called, "folder") },
+		OpenLog:             func() { called = append(called, "log") },
+		CheckUpdate:         func() { called = append(called, "update") },
+		InstallUpdate:       func() { called = append(called, "install") },
+		ToggleLanguage:      func() { called = append(called, "lang") },
+		ToggleWatchdog:      func() { called = append(called, "watchdog") },
+		TogglePause:         func() { called = append(called, "pause") },
+		ToggleAutoRestart:   func() { called = append(called, "autorestart") },
 		ToggleNotifications: func() { called = append(called, "notif") },
 		ToggleAutostart:     func() { called = append(called, "autostart") },
+		ToggleAutoUpdate:    func() { called = append(called, "autoupdate") },
 		Quit:                func() { called = append(called, "quit") },
 		PickIP:              func(ip string) { picked = ip },
 		Confirm:             func(_, _ string) bool { return confirmResult },
 	})
 	s.SyncSnapshot(Snapshot{
-		State:      "ok",
-		HasPending: true,
-		IsAdmin:    false,
-		Servers:    makeServers(10),
+		State:            "ok",
+		HasPending:       true,
+		LatestReleaseTag: "v2.4.0",
+		IsAdmin:          false,
+		Servers:          makeServers(12),
 	})
 
 	if s.HandleKey(KeyNone) {
@@ -134,6 +168,17 @@ func TestKeyboardNavigationAndActions(t *testing.T) {
 	s.HandleKey(KeyShiftTab)
 	if s.Focused != ControlOpenLog {
 		t.Fatalf("expected Shift+Tab wrap to OpenLog, got %v", s.Focused)
+	}
+
+	// FocusableControls includes UpdateApply when update banner is visible.
+	hasUpdateFocus := false
+	for _, id := range s.FocusableControls() {
+		if id == ControlUpdateApply {
+			hasUpdateFocus = true
+		}
+	}
+	if !hasUpdateFocus {
+		t.Fatalf("expected ControlUpdateApply in Overview focusable controls")
 	}
 
 	// Tab bar left/right switches tabs.
@@ -158,18 +203,18 @@ func TestKeyboardNavigationAndActions(t *testing.T) {
 		t.Fatalf("expected Home -> first server row")
 	}
 	s.HandleKey(KeyEnd)
-	if s.Focused != ControlServerRowBase+9 || s.TargetScrollY <= 0 {
+	if s.Focused != ControlServerRowBase+11 || s.TargetScrollY <= 0 {
 		t.Fatalf("expected End -> last row and scrolled down, focused=%v scroll=%v", s.Focused, s.TargetScrollY)
 	}
 	s.HandleKey(KeyPageUp)
-	if s.Focused != ControlServerRowBase+2 {
-		t.Fatalf("expected PageUp to jump 7 rows, got %v", s.Focused)
+	if s.Focused != ControlServerRowBase+3 {
+		t.Fatalf("expected PageUp to jump 8 rows, got %v", s.Focused)
 	}
 	s.HandleKey(KeyUp)
 	s.HandleKey(KeyDown)
 	s.HandleKey(KeyEnter)
-	if picked != "10.0.0.3" {
-		t.Fatalf("expected PickIP(10.0.0.3), got %q", picked)
+	if picked != "10.0.0.4" {
+		t.Fatalf("expected PickIP(10.0.0.4), got %q", picked)
 	}
 
 	// Horizontal paired groups & confirm guard on Settings.
@@ -196,16 +241,34 @@ func TestKeyboardNavigationAndActions(t *testing.T) {
 	// Activate remaining controls.
 	for _, id := range []ControlID{
 		ControlVersionPill, ControlLangPill, ControlPrimaryCTA, ControlQuickCheck,
-		ControlRestartSpotify, ControlPendingApply, ControlOpenLog,
+		ControlRestartSpotify, ControlUpdateApply, ControlPendingApply, ControlOpenLog,
 		ControlToggleWatchdog, ControlTogglePause, ControlToggleAutoRestart,
-		ControlToggleNotifications, ControlToggleAutostart, ControlElevate,
-		ControlUtilFolder, ControlUtilQuit,
+		ControlToggleNotifications, ControlToggleAutostart, ControlToggleAutoUpdate,
+		ControlElevate, ControlUtilFolder, ControlUtilUpdate, ControlUtilQuit,
 	} {
 		s.Focused = id
 		s.HandleKey(KeyEnter)
 	}
-	if len(called) < 18 {
-		t.Fatalf("expected all callbacks invoked, got %v", called)
+	// With LatestReleaseTag set, VersionPill / UpdateApply / UtilUpdate must call InstallUpdate.
+	installCount := 0
+	for _, c := range called {
+		if c == "install" {
+			installCount++
+		}
+		if c == "update" {
+			t.Fatalf("CheckUpdate must not be called when LatestReleaseTag is set")
+		}
+	}
+	if installCount != 3 {
+		t.Fatalf("expected InstallUpdate called 3 times, got %d (%v)", installCount, called)
+	}
+
+	// Without LatestReleaseTag, UtilUpdate calls CheckUpdate.
+	s.Snap.LatestReleaseTag = ""
+	s.Focused = ControlUtilUpdate
+	s.HandleKey(KeyEnter)
+	if called[len(called)-1] != "update" {
+		t.Fatalf("expected CheckUpdate when no release tag, got %q", called[len(called)-1])
 	}
 
 	// Scanning suppresses ScanNow.
@@ -215,6 +278,33 @@ func TestKeyboardNavigationAndActions(t *testing.T) {
 	s.HandleKey(KeyEnter)
 	if len(called) != before {
 		t.Fatalf("ScanNow must be suppressed while scanning")
+	}
+}
+
+func TestInstantLanguageSwitch(t *testing.T) {
+	lang := "en"
+	var s *State
+	s = NewState(Callbacks{
+		ToggleLanguage: func() {
+			if lang == "en" {
+				lang = "ru"
+			} else {
+				lang = "en"
+			}
+		},
+		Snapshot: func() Snapshot {
+			return Snapshot{Lang: lang, State: "ok"}
+		},
+	})
+	s.SyncSnapshot(Snapshot{Lang: "en", State: "ok"})
+	s.Focused = ControlLangPill
+	s.HandleKey(KeyEnter)
+	if s.Snap.Lang != "ru" {
+		t.Fatalf("expected synchronous snapshot refresh to 'ru', got %q", s.Snap.Lang)
+	}
+	s.HandleKey(KeySpace)
+	if s.Snap.Lang != "en" {
+		t.Fatalf("expected synchronous snapshot refresh back to 'en', got %q", s.Snap.Lang)
 	}
 }
 

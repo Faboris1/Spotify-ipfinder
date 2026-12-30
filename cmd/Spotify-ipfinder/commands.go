@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -103,22 +104,41 @@ func surfaceHelperWarning(res elevate.ElevatedResult, onWarn func(string)) {
 	}
 }
 
+func runElevatedApplyHelper(
+	ctx context.Context,
+	baseRunner func(context.Context, []string, time.Duration) (int, error),
+	d deps,
+	appCfg appcfg.Config,
+	keep int,
+	ip string,
+	passed []string,
+	overrides map[string]string,
+	managed []string,
+	onWarn func(string),
+) (bool, error) {
+	runner := func(args []string, timeout time.Duration) (int, error) { return baseRunner(ctx, args, timeout) }
+	req := elevate.ElevatedApplyRequest{
+		HostsPath: d.hostsPath, BackupDir: d.baseDir, IP: ip,
+		Domains: passed, DomainOverrides: maps.Clone(overrides),
+		ManagedHosts: managed, KeepBackups: keep, FlushDNS: appCfg.FlushDNSOnChange,
+	}
+	res, err := elevate.RunHelperWithResult("", "apply", runner, func(reqP, resP string) []string {
+		return []string{"--elevated-apply", reqP, "--elevated-result", resP}
+	}, req, elevatedHelperTimeout)
+	if err == nil {
+		surfaceHelperWarning(res, onWarn)
+	}
+	return res.Changed, err
+}
+
 func attachElevatedHelpers(wd *watchdog.Deps, d deps, appCfg appcfg.Config, onWarn func(string)) {
 	baseRunner := resolveElevatedRunner(d)
 	keep := normalizeKeepBackups(appCfg.KeepBackups)
 	wd.ElevatedApply = func(ctx context.Context, ip string, passed, managed []string) (bool, error) {
-		runner := func(args []string, timeout time.Duration) (int, error) { return baseRunner(ctx, args, timeout) }
-		req := elevate.ElevatedApplyRequest{
-			HostsPath: d.hostsPath, BackupDir: d.baseDir, IP: ip,
-			Domains: passed, ManagedHosts: managed, KeepBackups: keep, FlushDNS: appCfg.FlushDNSOnChange,
-		}
-		res, err := elevate.RunHelperWithResult("", "apply", runner, func(reqP, resP string) []string {
-			return []string{"--elevated-apply", reqP, "--elevated-result", resP}
-		}, req, elevatedHelperTimeout)
-		if err == nil {
-			surfaceHelperWarning(res, onWarn)
-		}
-		return res.Changed, err
+		return runElevatedApplyHelper(ctx, baseRunner, d, appCfg, keep, ip, passed, nil, managed, onWarn)
+	}
+	wd.ElevatedApplyDomainIPs = func(ctx context.Context, ip string, passed []string, domainOverrides map[string]string, managed []string) (bool, error) {
+		return runElevatedApplyHelper(ctx, baseRunner, d, appCfg, keep, ip, passed, domainOverrides, managed, onWarn)
 	}
 	wd.ElevatedRemove = func(ctx context.Context, managed []string) error {
 		runner := func(args []string, timeout time.Duration) (int, error) { return baseRunner(ctx, args, timeout) }
@@ -176,7 +196,7 @@ func overlayWatchdogConfig(cfg config, appCfg appcfg.Config) appcfg.Config {
 	return out
 }
 
-func newWatchdogService(cfg config, appCfg appcfg.Config, d deps, onUpdate func(watchdog.Snapshot), onNotify func(title, msg string), onEvent func(watchdog.Event)) *watchdog.Service {
+func buildWatchdogDeps(cfg config, appCfg appcfg.Config, d deps, onUpdate func(watchdog.Snapshot), onNotify func(title, msg string), onEvent func(watchdog.Event)) watchdog.Deps {
 	checkUpdate := d.checkUpdate
 	if checkUpdate == nil {
 		checkUpdate = defaultCheckUpdate
@@ -191,7 +211,7 @@ func newWatchdogService(cfg config, appCfg appcfg.Config, d deps, onUpdate func(
 		Prober: makeProber(cfg, nil, nil), Now: d.now, FetchOnlineIPs: d.fetchOnlineIPs,
 		LoadIPs: d.loadIPs, SaveIPs: d.saveIPs, WriteResults: d.writeResults,
 		SaveResultsJSON: d.saveResultsJSON, LoadResultsJSON: d.loadResultsJSON,
-		ReadStatus: d.readStatus, UpdateHosts: d.updateHostsOpts,
+		ReadStatus: d.readStatus, UpdateHosts: d.updateHostsOpts, UpdateHostsDomainIPs: d.updateHostsDomainIPs,
 		RemoveManaged: d.removeManaged, RemoveManagedResult: removeResult,
 		RestoreHosts: d.restoreHosts, FlushDNS: d.flushDNS,
 		RestartSpotify: d.restartSpotify, SpotifyRunning: d.spotifyRunning, IsAdmin: d.isAdmin,
@@ -208,7 +228,11 @@ func newWatchdogService(cfg config, appCfg appcfg.Config, d deps, onUpdate func(
 	if cfg.DryRun {
 		disableWatchdogWrites(&wd)
 	}
-	return watchdog.NewService(wd)
+	return wd
+}
+
+func newWatchdogService(cfg config, appCfg appcfg.Config, d deps, onUpdate func(watchdog.Snapshot), onNotify func(title, msg string), onEvent func(watchdog.Event)) *watchdog.Service {
+	return watchdog.NewService(buildWatchdogDeps(cfg, appCfg, d, onUpdate, onNotify, onEvent))
 }
 
 func disableWatchdogWrites(wd *watchdog.Deps) {
@@ -217,6 +241,9 @@ func disableWatchdogWrites(wd *watchdog.Deps) {
 	wd.SaveResultsJSON = func(string, storage.ResultsSnapshot) error { return nil }
 	wd.SaveConfig = func(string, appcfg.Config) error { return nil }
 	wd.UpdateHosts = func(string, string, string, []string, []string, int, bool) (bool, error) { return false, nil }
+	wd.UpdateHostsDomainIPs = func(string, string, string, []string, map[string]string, []string, int, bool) (bool, error) {
+		return false, nil
+	}
 	wd.RemoveManaged = func(string, string, []string) error { return nil }
 	wd.RemoveManagedResult = func(string, string, []string) (bool, error) { return false, nil }
 	wd.RestoreHosts = func(string, string) error { return nil }
@@ -224,6 +251,7 @@ func disableWatchdogWrites(wd *watchdog.Deps) {
 	// Use a no-op instead of nil because watchdog.applyDefaultIO replaces nil with spotify.Restart.
 	wd.RestartSpotify = func(context.Context) error { return nil }
 	wd.ElevatedApply = nil
+	wd.ElevatedApplyDomainIPs = nil
 	wd.ElevatedRemove = nil
 	wd.ElevatedRestore = nil
 }

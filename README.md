@@ -4,7 +4,7 @@
 
 **English** | [Русский](./README.ru.md)
 
-Windows utility with a system tray flyout and CLI that finds working proxy IPs for Spotify (including Liked Songs covers) and updates hosts safely.
+Windows utility with a system tray flyout and CLI that finds working proxy IPs for Spotify (including Liked Songs covers) and updates `hosts` safely.
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-1DB954.svg)](./LICENSE)
 [![CI](https://github.com/Faboris1/Spotify-ipfinder/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Faboris1/Spotify-ipfinder/actions/workflows/ci.yml)
@@ -18,17 +18,76 @@ Windows utility with a system tray flyout and CLI that finds working proxy IPs f
 
 ---
 
-Spotify-ipfinder is a single-file native Go `.exe` for Windows (no Python, no `curl.exe`). It collects IPv4 candidates from 7 public GitHub hosts lists, your local `ips.txt`, and the active IP already in `hosts`, then checks Spotify's domains over HTTPS with geo-block response body verification, including `misc.scdn.co` for the Liked Songs cover. Ping is the median of 3 TCP connections to the proxy (typically 80–150 ms). Before changing anything, it saves an immutable `hosts.orig.backup` plus rotating timestamped copies in `backups/` (20 kept by default) and edits only a `# BEGIN Spotify-ipfinder` / `# END Spotify-ipfinder` block so existing `0.0.0.0` adblock rules stay intact.
+Spotify-ipfinder is a single-file native Go `.exe` for Windows (no Python, no `curl.exe`, no WebView2). It gathers IPv4 candidates from 7 public GitHub hosts lists, Smart DNS over HTTPS, DNS pools, your local `ips.txt`, and whatever IP is currently in `hosts`. It then tests Spotify domains over HTTPS and verifies response bodies against geo-blocks, including `misc.scdn.co` and `i.scdn.co` for covers, and resolves regional hosts from `apresolve.spotify.com`. If the fastest server fails on covers, it picks a separate cover fallback IP automatically. Ping is the median of 3 TCP connects (typically 80–150 ms). Before the first edit it saves `hosts.orig.backup`, keeps 20 timestamped copies in `backups/`, and only touches its own `# BEGIN Spotify-ipfinder` / `# END Spotify-ipfinder` block so existing `0.0.0.0` adblock rules stay intact. New releases on GitHub install in place after a SHA-256 check.
 
-## What's inside
+## Quick start
 
-- Native Win32 + GDI+ tray flyout with three tabs: Overview (live Bezier ping graph and recent events), IPs (one-click server list), and Settings (switches for watchdog, pause, auto-restart, notifications, and autostart). It ships without WebView2 or CGO as a single ~9.4 MB `.exe` with 0% idle CPU, handles Per-Monitor DPI scaling (100–200%), respects the Windows reduced-motion setting, and supports full keyboard navigation.
-- Left-clicking the tray icon toggles the flyout, and right-clicking opens a dark Windows context menu. The background 4-domain watchdog (`open.spotify.com`, `api.spotify.com`, `accounts.spotify.com`, `misc.scdn.co`) checks for geo-blocks and dropped internet before switching IPs and skips surprise UAC popups.
-- Arrow-key Bubble Tea terminal menu and live `--watch` dashboard showing a ping sparkline, next-check countdown, recent event log, and hotkeys (`r` full scan, `l` quick 4-domain test, `p` pause/resume, `s` restart Spotify, `q` quit).
-- `--doctor` diagnostics with IPv6 (`AAAA`) leak detection, `hosts` conflict scan, a passive GitHub Releases update check (`auto_update_check` in `config.json`), and a transient write-check probe that cleans up immediately.
-- Optional zero-UAC autostart via Windows Task Scheduler (`/RL HIGHEST`). `--autostart install` copies the binary to `%ProgramFiles%\Spotify-ipfinder\` and runs it with `--tray --silent` at logon so startup stays hidden in the tray.
-- Elevated `hosts` backups live in `%ProgramData%\Spotify-ipfinder\`, and elevated Spotify restarts de-elevate back to the regular user token via Explorer.
-- Persistent settings in `config.json` (including `auto_update_check`, on by default) with automatic fallback to `%LOCALAPPDATA%\Spotify-ipfinder` when the exe folder is read-only. Read-only modes never write to disk.
+1. Download `Spotify-ipfinder.exe` from [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases).
+2. Double-click it. On the first run, pick your language (`RU` or `EN`). You can change it later from the tray header or menu option `6`.
+3. Press `3` in the terminal menu to launch the tray icon and open the flyout panel.
+4. Click **Find Best IP**. Approve the Windows UAC prompt if asked so the app can write to `hosts`.
+5. Restart Spotify (or click **Restart** in the flyout).
+
+If you prefer Go, install with Go 1.27.5+:
+
+```powershell
+go install github.com/Faboris1/Spotify-ipfinder/cmd/Spotify-ipfinder@latest
+```
+
+<details>
+<summary>Build from source</summary>
+
+```powershell
+go build -trimpath -ldflags="-s -w -X main.appVersion=2.3.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
+go test ./...
+```
+
+</details>
+
+## Using the tray app
+
+Left-click the tray icon next to the clock to open or close the flyout panel (arrow keys, Tab, and Esc work too). Right-click it for a dark quick menu with the same core actions. Elevated `hosts` backups go into `%ProgramData%\Spotify-ipfinder\`, and restarting Spotify from an elevated instance drops back to your normal user session via Explorer.
+
+### The three tabs
+
+**Overview** shows the active IP, a live Bezier ping graph, domain count, cover status (with a `Covers · fallback` badge when a separate cover IP is used), and recent events. From here you can run **Find Best IP**, click **Quick Check** (the button animates while probing and prints the ping or failure right on the button and in Recent Activity), or click **Restart** to bounce Spotify. If a scan found a server while auto-apply was off or UAC was skipped, an amber card lets you apply it in one click. When a newer GitHub release is available, an update banner appears with an **Update tool** button that downloads the `.exe`, checks its SHA-256 hash, swaps the file, and restarts the tray.
+
+**IPs** lists every working server from the last scan, sorted by domain pass count and ping, with cover status on each row. Click any server to switch to it immediately.
+
+**Settings** has 6 switches saved to `config.json` (falling back to `%LOCALAPPDATA%\Spotify-ipfinder` if the `.exe` folder is read-only):
+
+- **Background watchdog** checks `open.spotify.com`, `api.spotify.com`, `accounts.spotify.com`, and `misc.scdn.co` in the background, verifies your internet is actually up before blaming a proxy, and avoids surprise UAC popups.
+- **Pause monitoring** holds automatic checks until you resume or scan manually.
+- **Auto-restart Spotify** bounces Spotify after a proxy IP change.
+- **Windows notifications** turns tray balloon notifications on or off.
+- **Autostart (no UAC)** registers a Windows Task Scheduler job (`/RL HIGHEST`) by copying the `.exe` to `%ProgramFiles%\Spotify-ipfinder\` and launching it with `--tray --silent` at logon.
+- **Auto-check updates** passively checks GitHub Releases for newer versions.
+
+Below the switches, **Remove hosts** clears only Spotify-ipfinder's entries, **Restore hosts** rolls back to `hosts.orig.backup`, and the bottom row opens the data folder, log file, manual update check, or quits the app.
+
+### Tray icon colors
+
+| Color | State |
+|---|---|
+| Green | Connected and working |
+| Pulsing bright green | Scanning for working IPs |
+| Amber | Checking connection, pending UAC approval, or offline |
+| Red | Error applying IP or reading/writing `hosts` |
+| Gray | Paused or starting up |
+
+## Troubleshooting
+
+**Covers or Liked Songs not loading?**
+The scanner checks `misc.scdn.co` and `i.scdn.co` and sets a separate cover fallback IP when the fastest API proxy doesn't serve artwork. If playlists still miss images, run a scan with `--extra-cdn` to include 4 more `scdn.co` image hosts.
+
+**Spotify activity missing in Discord?**
+Enable Spotify in Discord under **Settings -> Connections**. Let a scan finish so regional hosts from `apresolve.spotify.com` are updated in `hosts`, then restart both Spotify and Discord.
+
+**Nothing works even after applying an IP?**
+Run menu option `4` or `.\Spotify-ipfinder.exe --doctor`. It checks for IPv6 (`AAAA`) records overriding IPv4 `hosts` entries, conflicting rules from other tools, update status, and runs a quick write test that cleans up after itself.
+
+**How to undo everything?**
+Open **Settings** in the tray and click **Restore hosts**, or run menu option `5` / `.\Spotify-ipfinder.exe --restore`. That restores `hosts.orig.backup` (or removes only the managed block if no backup exists). To remove the managed Spotify entries while keeping the rest of `hosts` and `0.0.0.0` adblock rules intact, use **Remove hosts** or `.\Spotify-ipfinder.exe --remove`.
 
 <details>
 <summary>Terminal UI preview</summary>
@@ -39,27 +98,9 @@ Spotify-ipfinder is a single-file native Go `.exe` for Windows (no Python, no `c
 
 </details>
 
-## Install
+## CLI usage
 
-Download `Spotify-ipfinder.exe` from [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) and double-click it. On first launch it asks for a language (RU/EN) and opens the arrow-key menu; you can switch later via menu option `6` or the tray. It asks for administrator rights only when modifying `hosts` or Task Scheduler, and option `3` launches the tray icon and opens the flyout.
-
-Or install with Go (requires Go 1.27.5+):
-
-```powershell
-go install github.com/Faboris1/Spotify-ipfinder/cmd/Spotify-ipfinder@latest
-```
-
-<details>
-<summary>Build from source</summary>
-
-```powershell
-go build -trimpath -ldflags="-s -w -X main.appVersion=2.2.1" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
-go test ./...
-```
-
-</details>
-
-## Usage
+Double-clicking opens the arrow-key menu. You can also run `--watch` for a live terminal dashboard with a ping sparkline, countdown, and hotkeys (`r` full scan, `l` quick 4-domain check, `p` pause/resume, `s` restart Spotify, `q` quit).
 
 ```powershell
 .\Spotify-ipfinder.exe --check
@@ -68,6 +109,7 @@ go test ./...
 .\Spotify-ipfinder.exe --watch
 .\Spotify-ipfinder.exe --doctor
 .\Spotify-ipfinder.exe --tray
+.\Spotify-ipfinder.exe --tray --silent
 .\Spotify-ipfinder.exe --pick 203.0.113.10
 .\Spotify-ipfinder.exe --remove
 .\Spotify-ipfinder.exe --autostart install
@@ -77,7 +119,7 @@ go test ./...
 | Flag | Default | Description |
 |---|---|---|
 | `--apply` | `false` | Probe IPs, pick one from the table, and update `hosts` (skips the menu) |
-| `--check` | `false` | Probe IPs only, without admin rights or disk writes (exits with code `1` if none work) |
+| `--check` | `false` | Probe IPs only, without admin rights or disk writes (exits `1` if none work) |
 | `--status` | `false` | Show `hosts`, cover, backup, `ips.txt`, and Spotify status (no admin rights) |
 | `--auto` | `false` | Pick the top-ranked working IP without prompting |
 | `--restart-spotify` | `false` | Restart Spotify after updating or restoring `hosts` |
@@ -87,10 +129,10 @@ go test ./...
 | `--tray` | `false` | Run the system tray icon with the background watchdog |
 | `--silent` | `false` | Start the tray hidden without opening the flyout window (requires `--tray`) |
 | `--watch` | `false` | Open the live terminal watchdog dashboard |
-| `--doctor` | `false` | Run system, `hosts`, IPv6, and update diagnostics (runs a transient write-check probe that cleans up immediately) |
+| `--doctor` | `false` | Run system, `hosts`, IPv6, and update diagnostics (cleans up its write-check probe) |
 | `--pick` | `""` | Test and apply a specific public IPv4 address (rejects IPs below `--min-pass`) |
-| `--remove` | `false` | Remove the managed block and any loose non-sinkhole entries for managed Spotify domains from `hosts` |
-| `--dry-run` | `false` | Do not write anything to disk or edit `hosts` (exits with code `1` if no working IPs are found) |
+| `--remove` | `false` | Remove the managed block and loose non-sinkhole entries for managed Spotify domains |
+| `--dry-run` | `false` | Do not write anything to disk or edit `hosts` (exits `1` if no working IPs are found) |
 | `--data-dir` | `""` | Custom directory for `config.json`, `ips.txt`, `backups/`, and logs |
 | `--hosts-path` | `""` | Custom path to the `hosts` file |
 | `--autostart` | `""` | Manage Task Scheduler autostart: `install` or `uninstall` |
@@ -100,12 +142,6 @@ go test ./...
 | `--no-color` | `false` | Disable ANSI colors and spinner animations (also respects `NO_COLOR`) |
 | `--lang` | `""` | UI language: `ru` or `en` (defaults to saved `config.json` or `ru`) |
 | `--version` | `false` | Print version and exit |
-
-## Restore hosts
-
-Run `.\Spotify-ipfinder.exe --remove` to drop the managed `# BEGIN Spotify-ipfinder` / `# END Spotify-ipfinder` block and any loose non-sinkhole entries for managed Spotify domains, while keeping other entries and `0.0.0.0` adblock rules.
-
-To roll back completely, run `.\Spotify-ipfinder.exe --restore` or pick option `5` in the menu. It restores `hosts.orig.backup` if present, or removes only the managed block if no backup exists.
 
 ## Privacy
 

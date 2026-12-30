@@ -113,19 +113,28 @@ func TestRenderSnapshotImageEncoreDarkPixels(t *testing.T) {
 	assertPixelClose(t, img, 30, 114, ColorBgCard, 3, "hero card")
 	assertPixelClose(t, img, 30, 285, ColorBrandGreen, 4, "primary CTA")
 
-	// Pending state renders amber card & pending apply pill.
-	pend := snap
-	pend.HasPending = true
-	pend.PendingIP = "104.199.65.12"
-	pend.PendingPassed = 12
-	pend.PendingTotal = 12
-	pend.PendingPingMs = 54
-	pend.LatestReleaseTag = "v2.3.0"
-	pendImg, err := RenderSnapshotImage(pend, TabOverview, 96, now)
+	// Pending-only state (Mode B) renders amber card & pending apply pill.
+	pendOnly := snap
+	pendOnly.HasPending = true
+	pendOnly.PendingIP = "104.199.65.12"
+	pendOnly.PendingPassed = 12
+	pendOnly.PendingTotal = 12
+	pendOnly.PendingPingMs = 54
+	pendOnlyImg, err := RenderSnapshotImage(pendOnly, TabOverview, 96, now)
 	if err != nil {
-		t.Fatalf("RenderSnapshotImage pending: %v", err)
+		t.Fatalf("RenderSnapshotImage pending-only: %v", err)
 	}
-	assertPixelClose(t, pendImg, 252, 262, ColorWarnAmber, 6, "pending apply pill")
+	assertPixelClose(t, pendOnlyImg, 270, 268, ColorWarnAmber, 6, "mode B pending apply pill")
+
+	// Update + pending state (Mode C) renders green update pill and amber pending pill.
+	both := pendOnly
+	both.LatestReleaseTag = "v2.3.0"
+	bothImg, err := RenderSnapshotImage(both, TabOverview, 96, now)
+	if err != nil {
+		t.Fatalf("RenderSnapshotImage update+pending: %v", err)
+	}
+	assertPixelClose(t, bothImg, 246, 247, ColorBrandGreen, 6, "mode C update apply pill")
+	assertPixelClose(t, bothImg, 270, 304, ColorWarnAmber, 6, "mode C pending apply pill")
 }
 
 func TestRenderAllStatesTabsLanguagesDPI(t *testing.T) {
@@ -560,4 +569,263 @@ func TestDPIAwarenessAndBackbufLifecycle(t *testing.T) {
 	if w.backbuf != nil {
 		t.Fatal("expected backbuf freed on Close()")
 	}
+}
+
+func renderEmblemFrame(t *testing.T, state string, eqTime float64, reduced bool) *image.RGBA {
+	t.Helper()
+	buf, err := newDIBBuffer(int(LogicalWidth), int(LogicalHeight))
+	if err != nil {
+		t.Fatalf("newDIBBuffer: %v", err)
+	}
+	defer buf.close()
+	s := NewState(Callbacks{})
+	snap := sampleRichSnapshot()
+	snap.State = state
+	s.SyncSnapshot(snap)
+	s.SetReducedMotion(reduced)
+	s.Anim.EQTime = eqTime
+	if err := paintStateToDC(buf.hdcMem, 1.0, s, time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("paintStateToDC: %v", err)
+	}
+	return buf.toRGBA()
+}
+
+func countRectPixelDiffs(a, b *image.RGBA, r Rect) int {
+	diffs := 0
+	for y := int(r.Y); y < int(r.Y+r.H); y++ {
+		for x := int(r.X); x < int(r.X+r.W); x++ {
+			if a.RGBAAt(x, y) != b.RGBAAt(x, y) {
+				diffs++
+			}
+		}
+	}
+	return diffs
+}
+
+func TestSignalWaveEmblemAndScan(t *testing.T) {
+	i18n.Set(i18n.LangEN)
+	okImg := renderEmblemFrame(t, "ok", 0, false)
+	// Solid green disc top-left-ish inside r={16,14,28,28} and dark origin dot at (7.2,16.8) -> (24.4, 33.6).
+	assertPixelClose(t, okImg, 21, 20, ColorBrandGreen, 12, "signal wave disc ok")
+	assertPixelClose(t, okImg, 24, 34, ColorBgCanvas, 12, "signal wave origin dot")
+
+	errImg := renderEmblemFrame(t, "error", 0, false)
+	assertPixelClose(t, errImg, 21, 20, ColorErrorRed, 12, "signal wave disc error")
+
+	scanA := renderEmblemFrame(t, "scanning", 0.0, false)
+	scanB := renderEmblemFrame(t, "scanning", 0.5, false)
+	emRect := Rect{16, 14, 28, 28}
+	if diffs := countRectPixelDiffs(scanA, scanB, emRect); diffs == 0 {
+		t.Fatal("expected scanning Signal Wave Emblem arcs to animate across eqTime")
+	}
+	assertPixelClose(t, scanA, 24, 34, ColorBgCanvas, 12, "scanning origin dot stays dark")
+
+	// Under ReducedMotion, scanning emblem renders static crisp #1ED760 emblem regardless of eqTime.
+	rmA := renderEmblemFrame(t, "scanning", 0.0, true)
+	rmB := renderEmblemFrame(t, "scanning", 0.5, true)
+	if diffs := countRectPixelDiffs(rmA, rmB, emRect); diffs != 0 {
+		t.Fatalf("expected ReducedMotion scanning emblem static, got %d diff pixels", diffs)
+	}
+}
+
+func TestQuickCheckFeedbackStates(t *testing.T) {
+	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
+	if cr := ContrastRatio(ColorBrandGreenHover, ColorQuickOKTint); cr < 4.5 {
+		t.Fatalf("QuickOK contrast %.2f < 4.5", cr)
+	}
+	if cr := ContrastRatio(ColorErrorRed, ColorQuickFailTint); cr < 4.5 {
+		t.Fatalf("QuickFail contrast %.2f < 4.5", cr)
+	}
+	if cr := ContrastRatio(ColorTextPrimary, ColorBgUpdateTint); cr < 4.5 {
+		t.Fatalf("QuickChecking contrast %.2f < 4.5", cr)
+	}
+	buf, err := newDIBBuffer(int(LogicalWidth), int(LogicalHeight))
+	if err != nil {
+		t.Fatalf("newDIBBuffer: %v", err)
+	}
+	defer buf.close()
+
+	for _, lang := range []i18n.Lang{i18n.LangEN, i18n.LangRU} {
+		i18n.Set(lang)
+		s := NewState(Callbacks{})
+		snap := sampleRichSnapshot()
+		snap.QuickCheckPingMs = 48
+		s.SyncSnapshot(snap)
+		s.Anim.SetQuickPhase(QuickChecking)
+		s.Anim.QuickPulseTime = 0.35
+		if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
+			t.Fatalf("paint QuickChecking (%s): %v", lang, err)
+		}
+		assertPixelClose(t, buf.toRGBA(), 26, 338, ColorBgUpdateTint, 6, "QuickChecking fill")
+
+		s.Anim.SetQuickPhase(QuickOK)
+		s.Anim.QuickMix.Snap(1)
+		if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
+			t.Fatalf("paint QuickOK (%s): %v", lang, err)
+		}
+		assertPixelClose(t, buf.toRGBA(), 26, 338, ColorQuickOKTint, 6, "QuickOK fill")
+
+		s.Anim.SetQuickPhase(QuickFail)
+		s.Anim.QuickElapsed = 0.05
+		s.Anim.QuickMix.Snap(1)
+		if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
+			t.Fatalf("paint QuickFail (%s): %v", lang, err)
+		}
+		assertPixelClose(t, buf.toRGBA(), 26, 338, ColorQuickFailTint, 6, "QuickFail fill")
+
+		// Verify quickCheckEQBars stays constant under ReducedMotion and varies when active.
+		b0 := quickCheckEQBars(0.0, false)
+		b1 := quickCheckEQBars(0.25, false)
+		if b0 == b1 {
+			t.Fatal("expected quickCheckEQBars to animate when ReducedMotion=false")
+		}
+		if quickCheckEQBars(0.0, true) != quickCheckEQBars(0.5, true) {
+			t.Fatal("expected quickCheckEQBars static under ReducedMotion=true")
+		}
+	}
+	i18n.Set(i18n.LangEN)
+}
+
+func TestUpdateBannerAndCoverFallback(t *testing.T) {
+	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
+	states := []struct {
+		name     string
+		updState string
+		pct      int
+	}{
+		{"ready", "", 0},
+		{"downloading_55", "downloading", 55},
+		{"verifying", "verifying", 100},
+		{"installing", "installing", 100},
+		{"restarting", "restarting", 100},
+		{"error", "error", 0},
+	}
+	for _, lang := range []i18n.Lang{i18n.LangEN, i18n.LangRU} {
+		i18n.Set(lang)
+		for _, tc := range states {
+			snap := sampleRichSnapshot()
+			snap.LatestReleaseTag = "v2.3.0"
+			snap.UpdateState = tc.updState
+			snap.UpdateProgress = tc.pct
+			snap.CoverFallbackIP = "104.199.65.12"
+			snap.Version = "" // exercises v2.3.0 fallback
+			img, err := RenderSnapshotImage(snap, TabOverview, 96, now)
+			if err != nil {
+				t.Fatalf("render update %s (%s): %v", tc.name, lang, err)
+			}
+			// Card fill tint near top-left interior.
+			assertPixelClose(t, img, 24, 248, ColorBgUpdateTint, 6, "update card tint")
+			if tc.updState == "downloading" && tc.pct == 55 {
+				// Bottom progress bar at x=28..372, y=290..293: filled green on left, dark track on right.
+				assertPixelClose(t, img, 80, 291, ColorBrandGreen, 8, "update progress filled")
+				assertPixelClose(t, img, 350, 291, ColorBgElevated, 8, "update progress empty track")
+			}
+			if tc.updState == "" || tc.updState == "error" {
+				assertPixelClose(t, img, 246, 268, ColorBrandGreen, 6, "update CTA green pill")
+			}
+		}
+	}
+	i18n.Set(i18n.LangEN)
+}
+
+func TestSettingsSixTogglesAndCenteredSystemButtons(t *testing.T) {
+	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
+	if SettingsToggleCount != 6 {
+		t.Fatalf("expected SettingsToggleCount=6, got %d", SettingsToggleCount)
+	}
+	for _, lang := range []i18n.Lang{i18n.LangEN, i18n.LangRU} {
+		i18n.Set(lang)
+		snap := sampleRichSnapshot()
+		snap.AutoUpdateCheck = true
+		img, err := RenderSnapshotImage(snap, TabSettings, 96, now)
+		if err != nil {
+			t.Fatalf("render settings (%s): %v", lang, err)
+		}
+		lay := ComputeLayout(snap, TabSettings, 0)
+		sw := lay.ToggleSwitches[5]
+		// 6th toggle ON must paint green switch track.
+		assertPixelClose(t, img, int(sw.X+6), int(sw.Y+10), ColorBrandGreen, 6, "6th toggle switch ON")
+	}
+
+	buf, err := newDIBBuffer(int(LogicalWidth), int(LogicalHeight))
+	if err != nil {
+		t.Fatalf("newDIBBuffer: %v", err)
+	}
+	defer buf.close()
+	gp, err := newGPGraphics(buf.hdcMem, 1.0)
+	if err != nil {
+		t.Fatalf("newGPGraphics: %v", err)
+	}
+	defer gp.close()
+
+	btn := Rect{28, 428, 344, 34}
+	shortX, shortW := centeredIconLabelX(gp, btn, "Admin", 600)
+	wantCenter := btn.X + (btn.W-(14+6+shortW))/2
+	if math.Abs(float64(shortX-wantCenter)) > 0.5 {
+		t.Fatalf("centeredIconLabelX short=%v want=%v", shortX, wantCenter)
+	}
+	if shortX <= btn.X+80 {
+		t.Fatalf("expected centered short label well past left margin, got %v", shortX)
+	}
+	clampedX, _ := centeredIconLabelX(gp, Rect{28, 386, 168, 34}, "Extremely long localization label that overflows", 600)
+	if clampedX != 38 {
+		t.Fatalf("expected clamped startX=38 (r.X+10), got %v", clampedX)
+	}
+	i18n.Set(i18n.LangEN)
+}
+
+func TestInstantLangSwitchSameFrame(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	i18n.Set(i18n.LangEN)
+	makeSnap := func() Snapshot {
+		s := sampleRichSnapshot()
+		s.StatusText = "STALE_CACHED_STATUS"
+		if i18n.Current() == i18n.LangRU {
+			s.Lang = "RU"
+		} else {
+			s.Lang = "EN"
+		}
+		return s
+	}
+	w, err := New(0, Callbacks{
+		Snapshot:       makeSnap,
+		ToggleLanguage: func() { i18n.Toggle() },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+
+	w.Show(1600, 1000)
+	buf, err := newDIBBuffer(int(LogicalWidth), int(LogicalHeight))
+	if err != nil {
+		t.Fatalf("newDIBBuffer: %v", err)
+	}
+	defer buf.close()
+	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
+
+	if err := paintStateToDC(buf.hdcMem, 1.0, w.state, now); err != nil {
+		t.Fatalf("paint EN: %v", err)
+	}
+	enImg := buf.toRGBA()
+
+	// Click LangPill -> synchronous ToggleLanguage + SyncSnapshot + repaintNow.
+	lp := rectCenterLParam(w.state.Layout().LangPill, w.scale)
+	w.handleMessage(wmLButtonDown, 0, lp)
+	w.handleMessage(wmLButtonUp, 0, lp)
+	if i18n.Current() != i18n.LangRU || w.state.Snap.Lang != "RU" {
+		t.Fatalf("expected immediate RU switch, got i18n=%v snap.Lang=%q", i18n.Current(), w.state.Snap.Lang)
+	}
+	if err := paintStateToDC(buf.hdcMem, 1.0, w.state, now); err != nil {
+		t.Fatalf("paint RU: %v", err)
+	}
+	ruImg := buf.toRGBA()
+
+	// Hero status row (x=48..253, y=120..136) must change immediately between Connected and Работает.
+	if diffs := countRectPixelDiffs(enImg, ruImg, Rect{48, 120, 205, 16}); diffs < 20 {
+		t.Fatalf("expected Hero status row to re-render immediately on EN->RU switch, got %d diff pixels", diffs)
+	}
+	i18n.Set(i18n.LangEN)
 }

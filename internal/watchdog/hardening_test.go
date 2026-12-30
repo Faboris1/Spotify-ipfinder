@@ -3,6 +3,7 @@ package watchdog
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -79,6 +80,12 @@ func TestPersistOutputsAndLoadResultsErrorsEmitWarnings(t *testing.T) {
 		IsAdmin: func() bool { return true },
 		FetchOnlineIPs: func(context.Context, []string, *http.Client, int) ([]string, []string) {
 			return nil, nil
+		},
+		FetchSmartCandidates: func(context.Context, *http.Client) ([]string, []string) {
+			return nil, nil
+		},
+		FetchRegionalDomains: func(context.Context, *http.Client) []domains.DomainCheck {
+			return nil
 		},
 		LoadResultsJSON: func(string) (storage.ResultsSnapshot, error) {
 			return storage.ResultsSnapshot{}, errors.New("bad results json")
@@ -758,5 +765,298 @@ func TestWatchdogHandlePassPreservesReplacedPendingApply(t *testing.T) {
 	h.wd.Tick(ctx)
 	if sn := h.svc.Snapshot(); sn.PendingApply == nil || !slices.Equal(sn.PendingApply.PassedDomains, replaced) {
 		t.Fatalf("expected replaced PendingApply preserved, got %+v", sn.PendingApply)
+	}
+}
+
+type capturingProber struct {
+	fakeProber
+	lastChecks []domains.DomainCheck
+}
+
+func (p *capturingProber) FullCheck(_ context.Context, _ []string, checks []domains.DomainCheck) ([]probe.IPResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.fullCalls++
+	p.lastChecks = slices.Clone(checks)
+	return slices.Clone(p.fullResults), p.fullErr
+}
+
+func TestSmartCandidatesMergeAndWarningCap(t *testing.T) {
+	h := newHarness(t, nil)
+	var events []Event
+	h.svc.d.OnEvent = func(ev Event) { events = append(events, ev) }
+	h.loadedIPs = []string{"8.8.8.8"}
+	h.onlineIPs = []string{"9.9.9.9"}
+	h.svc.d.FetchSmartCandidates = func(context.Context, *http.Client) ([]string, []string) {
+		return []string{"", "9.9.9.9", "10.0.0.1", "10.0.0.2"}, []string{"", "w1", "w2", "w3", "w4", "w5", "w6", "w7"}
+	}
+	h.prober.stage1Alive = []string{"10.0.0.1"}
+	h.prober.fullResults = []probe.IPResult{goodResult("10.0.0.1")}
+
+	sum := h.svc.FullScanAndApply(context.Background(), "manual", false, false)
+	if !sum.Applied {
+		t.Fatalf("expected scan success, got %+v", sum)
+	}
+	wantCands := []string{"8.8.8.8", "1.1.1.1", "9.9.9.9", "10.0.0.1", "10.0.0.2"}
+	if !slices.Equal(h.prober.lastStage1IPs, wantCands) {
+		t.Fatalf("unexpected merged candidates: got %v want %v", h.prober.lastStage1IPs, wantCands)
+	}
+	warnCount := 0
+	for _, ev := range events {
+		if ev.Level == eventWarn && strings.HasPrefix(ev.Message, "w") {
+			warnCount++
+		}
+	}
+	if warnCount != 5 {
+		t.Fatalf("expected smart warnings capped at 5, got %d (%+v)", warnCount, events)
+	}
+}
+
+func TestRegionalDomainsMergedIntoFullCheck(t *testing.T) {
+	h := newHarness(t, nil)
+	cp := &capturingProber{fakeProber: fakeProber{
+		stage1Alive: []string{"4.4.4.4"},
+		fullResults: []probe.IPResult{goodResult("4.4.4.4")},
+	}}
+	h.svc.d.Prober = cp
+	h.loadedIPs = []string{"4.4.4.4"}
+	extraHost := "gew99-spclient.spotify.com"
+	h.svc.d.FetchRegionalDomains = func(context.Context, *http.Client) []domains.DomainCheck {
+		return []domains.DomainCheck{{Host: extraHost, Path: "/", Method: http.MethodGet, ExpectedCodes: []int{401}, Optional: true}}
+	}
+
+	sum := h.svc.FullScanAndApply(context.Background(), "manual", false, false)
+	if !sum.Applied {
+		t.Fatalf("expected applied, got %+v", sum)
+	}
+	found := false
+	for _, c := range cp.lastChecks {
+		if c.Host == extraHost {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected regional host %q merged into FullCheck domains: %+v", extraHost, cp.lastChecks)
+	}
+}
+
+func TestCoverFallbackSelectionAndOverridesPropagation(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, nil)
+	var events []Event
+	h.svc.d.OnEvent = func(ev Event) { events = append(events, ev) }
+	h.loadedIPs = []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"}
+	h.prober.stage1Alive = []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"}
+	h.prober.fullResults = []probe.IPResult{
+		{IP: "1.1.1.1", PassedDomains: []string{"open.spotify.com", "api.spotify.com"}, PassedCount: 2, TotalDomains: 4, Latency: 10 * time.Millisecond},
+		{IP: "2.2.2.2", PassedDomains: []string{"open.spotify.com", "i.scdn.co"}, PassedCount: 2, TotalDomains: 4, Latency: 20 * time.Millisecond},
+		{IP: "3.3.3.3", PassedDomains: []string{"open.spotify.com", "misc.scdn.co"}, PassedCount: 2, TotalDomains: 4, Latency: 30 * time.Millisecond},
+	}
+
+	var gotOverrides map[string]string
+	h.svc.d.UpdateHostsDomainIPs = func(_, _, ip string, _ []string, overrides map[string]string, _ []string, _ int, _ bool) (bool, error) {
+		if ip != "1.1.1.1" {
+			t.Fatalf("unexpected primary IP %q", ip)
+		}
+		gotOverrides = maps.Clone(overrides)
+		return true, nil
+	}
+
+	sum := h.svc.FullScanAndApply(ctx, "manual", false, false)
+	if !sum.Applied || sum.BestIP != "1.1.1.1" {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+	wantOverrides := map[string]string{"misc.scdn.co": "3.3.3.3", "i.scdn.co": "2.2.2.2"}
+	if !maps.Equal(gotOverrides, wantOverrides) {
+		t.Fatalf("overrides mismatch: got %v want %v", gotOverrides, wantOverrides)
+	}
+	if sn := h.svc.Snapshot(); sn.CoverFallbackIP != "3.3.3.3" {
+		t.Fatalf("expected CoverFallbackIP=3.3.3.3, got %q", sn.CoverFallbackIP)
+	}
+	if !hasEvent(events, eventInfo, i18n.Forf(i18n.Current(), "watchdog.event_cover_fallback", "3.3.3.3")) {
+		t.Fatalf("expected cover fallback event, got %+v", events)
+	}
+
+	// Non-admin pending deep-copy, HostsAlreadyMatchesDomainIPs, and ElevatedApplyDomainIPs.
+	h.isAdmin = false
+	var elevOverrides map[string]string
+	var matchOverrides map[string]string
+	h.svc.d.HostsAlreadyMatchesDomainIPs = func(_, _ string, _ []string, overrides map[string]string, _ []string) bool {
+		matchOverrides = maps.Clone(overrides)
+		return false
+	}
+	h.svc.d.ElevatedApplyDomainIPs = func(_ context.Context, _ string, _ []string, overrides map[string]string, _ []string) (bool, error) {
+		elevOverrides = maps.Clone(overrides)
+		return true, nil
+	}
+	sum = h.svc.FullScanAndApply(ctx, "watchdog", false, false)
+	if !sum.Pending || !maps.Equal(matchOverrides, wantOverrides) {
+		t.Fatalf("expected pending with matchOverrides=%v, sum=%+v got=%v", wantOverrides, sum, matchOverrides)
+	}
+	sn := h.svc.Snapshot()
+	sn.PendingApply.DomainOverrides["misc.scdn.co"] = "mutated"
+	if h.svc.Snapshot().PendingApply.DomainOverrides["misc.scdn.co"] != "3.3.3.3" {
+		t.Fatal("Snapshot did not deep copy PendingApply.DomainOverrides")
+	}
+	if ok, _ := h.svc.ApplyPending(ctx); !ok || !maps.Equal(elevOverrides, wantOverrides) {
+		t.Fatalf("ApplyPending overrides mismatch: ok=%v got=%v want=%v", ok, elevOverrides, wantOverrides)
+	}
+
+	// Clear CoverFallbackIP when next apply covers both domains directly.
+	h.isAdmin = true
+	h.prober.fullResults = []probe.IPResult{
+		{IP: "4.4.4.4", PassedDomains: []string{"open.spotify.com", "misc.scdn.co", "i.scdn.co"}, PassedCount: 3, TotalDomains: 3},
+	}
+	h.svc.FullScanAndApply(ctx, "manual", false, false)
+	if got := h.svc.Snapshot().CoverFallbackIP; got != "" {
+		t.Fatalf("expected CoverFallbackIP cleared, got %q", got)
+	}
+}
+
+func TestRunManualLightCheckEvents(t *testing.T) {
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
+	h := newHarness(t, nil)
+	i18n.Set(i18n.LangEN)
+	var events []Event
+	h.svc.d.OnEvent = func(ev Event) { events = append(events, ev) }
+
+	h.prober.lightOK = true
+	h.prober.lightLatency = 12 * time.Millisecond
+	ok, ip, lat := h.svc.RunManualLightCheck(context.Background())
+	if !ok || ip != "1.1.1.1" || lat != 12*time.Millisecond {
+		t.Fatalf("unexpected quick ok: ok=%v ip=%q lat=%v", ok, ip, lat)
+	}
+	if !hasEvent(events, eventOK, i18n.Forf(i18n.LangEN, "watchdog.event_quick_ok", "1.1.1.1", 12)) {
+		t.Fatalf("missing quick ok event: %+v", events)
+	}
+
+	// DNS fallback when hosts IP is empty.
+	h.hostsStatus = hosts.Status{}
+	h.prober.lightLatency = 500 * time.Microsecond
+	h.svc.RunManualLightCheck(context.Background())
+	if !hasEvent(events, eventOK, i18n.Forf(i18n.LangEN, "watchdog.event_quick_ok", "DNS", 1)) {
+		t.Fatalf("missing DNS quick ok event: %+v", events)
+	}
+
+	h.prober.lightOK = false
+	ok, _, _ = h.svc.RunManualLightCheck(context.Background())
+	if ok {
+		t.Fatal("expected quick check failure")
+	}
+	if !hasEvent(events, eventWarn, i18n.For(i18n.LangEN, "watchdog.event_quick_fail")) {
+		t.Fatalf("missing quick fail event: %+v", events)
+	}
+}
+
+func TestSetAutoUpdateCheckPersistence(t *testing.T) {
+	h := newHarness(t, func(cfg *config.Config) {
+		cfg.AutoUpdateCheck = true
+	})
+	if !h.svc.Snapshot().AutoUpdateCheck {
+		t.Fatal("expected AutoUpdateCheck=true in initial snapshot")
+	}
+	h.svc.SetAutoUpdateCheck(false)
+	if h.svc.Snapshot().AutoUpdateCheck || h.saveCfgCalls != 1 || h.lastCfg.AutoUpdateCheck {
+		t.Fatalf("expected persisted false, snap=%v saves=%d cfg=%v", h.svc.Snapshot().AutoUpdateCheck, h.saveCfgCalls, h.lastCfg.AutoUpdateCheck)
+	}
+	h.svc.SetAutoUpdateCheck(true)
+	if !h.svc.Snapshot().AutoUpdateCheck || h.saveCfgCalls != 2 || !h.lastCfg.AutoUpdateCheck {
+		t.Fatalf("expected persisted true, snap=%v saves=%d cfg=%v", h.svc.Snapshot().AutoUpdateCheck, h.saveCfgCalls, h.lastCfg.AutoUpdateCheck)
+	}
+}
+
+func TestInstantLanguageRelocalizesStatusText(t *testing.T) {
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
+	h := newHarness(t, nil)
+	cases := []struct {
+		name   string
+		setup  func(*Service)
+		wantEN string
+		wantRU string
+	}{
+		{"starting", func(s *Service) { s.snap.State = StateStarting }, i18n.For(i18n.LangEN, "watchdog.status_init"), i18n.For(i18n.LangRU, "watchdog.status_init")},
+		{"ok", func(s *Service) { s.snap.State = StateOK; s.snap.ActiveIP = "1.2.3.4"; s.snap.LastPingMs = 17 }, i18n.Forf(i18n.LangEN, "watchdog.status_ok", "1.2.3.4", 17), i18n.Forf(i18n.LangRU, "watchdog.status_ok", "1.2.3.4", 17)},
+		{"ok_dns", func(s *Service) { s.snap.State = StateOK; s.snap.ActiveIP = ""; s.snap.LastPingMs = 9 }, i18n.Forf(i18n.LangEN, "watchdog.status_ok", "DNS", 9), i18n.Forf(i18n.LangRU, "watchdog.status_ok", "DNS", 9)},
+		{"suspect", func(s *Service) { s.snap.State = StateSuspect; s.snap.Failures = 2; s.snap.FailThreshold = 3 }, i18n.Forf(i18n.LangEN, "watchdog.status_suspect", 2, 3), i18n.Forf(i18n.LangRU, "watchdog.status_suspect", 2, 3)},
+		{"offline", func(s *Service) { s.snap.State = StateOffline }, i18n.For(i18n.LangEN, "watchdog.status_offline"), i18n.For(i18n.LangRU, "watchdog.status_offline")},
+		{"scanning", func(s *Service) { s.snap.State = StateScanning }, i18n.For(i18n.LangEN, "watchdog.status_scanning"), i18n.For(i18n.LangRU, "watchdog.status_scanning")},
+		{"cooldown_fail", func(s *Service) {
+			s.snap.State = StateCooldown
+			s.snap.StatusText = i18n.For(i18n.LangRU, "watchdog.status_cooldown_fail")
+		}, i18n.For(i18n.LangEN, "watchdog.status_cooldown_fail"), i18n.For(i18n.LangRU, "watchdog.status_cooldown_fail")},
+		{"cooldown_switch", func(s *Service) {
+			s.snap.State = StateCooldown
+			s.snap.StatusText = i18n.For(i18n.LangRU, "watchdog.status_cooldown_switch")
+		}, i18n.For(i18n.LangEN, "watchdog.status_cooldown_switch"), i18n.For(i18n.LangRU, "watchdog.status_cooldown_switch")},
+		{"paused_manual", func(s *Service) { s.cfg.Watchdog.Enabled = true; s.snap.State = StatePaused }, i18n.For(i18n.LangEN, "watchdog.status_paused"), i18n.For(i18n.LangRU, "watchdog.status_paused")},
+		{"paused_disabled", func(s *Service) { s.cfg.Watchdog.Enabled = false; s.snap.State = StatePaused }, i18n.For(i18n.LangEN, "watchdog.status_disabled"), i18n.For(i18n.LangRU, "watchdog.status_disabled")},
+		{"needs_apply_admin", func(s *Service) {
+			s.snap.State = StateNeedsApply
+			s.snap.StatusText = i18n.For(i18n.LangRU, "watchdog.status_needs_admin")
+		}, i18n.For(i18n.LangEN, "watchdog.status_needs_admin"), i18n.For(i18n.LangRU, "watchdog.status_needs_admin")},
+		{"needs_apply_default", func(s *Service) { s.snap.State = StateNeedsApply; s.snap.StatusText = "custom" }, i18n.For(i18n.LangEN, "watchdog.status_pending"), i18n.For(i18n.LangRU, "watchdog.status_pending")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			i18n.Set(i18n.LangRU)
+			h.svc.mu.Lock()
+			tc.setup(h.svc)
+			h.svc.mu.Unlock()
+			h.svc.ToggleLanguage()
+			if got := h.svc.Snapshot().StatusText; got != tc.wantEN {
+				t.Fatalf("after toggle to EN: got %q want %q", got, tc.wantEN)
+			}
+			h.svc.SetLanguage(i18n.LangRU)
+			if got := h.svc.Snapshot().StatusText; got != tc.wantRU {
+				t.Fatalf("after SetLanguage RU: got %q want %q", got, tc.wantRU)
+			}
+		})
+	}
+}
+
+func TestDomainIPsHelperFallbacks(t *testing.T) {
+	h := newHarness(t, nil)
+	overrides := map[string]string{"misc.scdn.co": "3.3.3.3"}
+	passed := []string{"open.spotify.com"}
+	managed := []string{"open.spotify.com", "misc.scdn.co"}
+
+	// Fallback to UpdateHosts / HostsAlreadyMatches / ElevatedApply when DomainIPs variants are nil.
+	h.svc.d.UpdateHostsDomainIPs = nil
+	h.svc.d.HostsAlreadyMatchesDomainIPs = nil
+	h.svc.d.ElevatedApplyDomainIPs = nil
+	h.svc.d.HostsAlreadyMatches = func(string, string, []string, []string) bool { return false }
+	if changed, err := h.svc.updateHosts("1.1.1.1", passed, overrides, managed, 10, false); err != nil || !changed || h.updateCalls != 1 {
+		t.Fatalf("expected UpdateHosts fallback, changed=%v err=%v calls=%d", changed, err, h.updateCalls)
+	}
+	if _, err := h.svc.elevatedApply(context.Background(), "1.1.1.1", passed, overrides, managed); err != nil || h.elevApplyCalls != 1 {
+		t.Fatalf("expected ElevatedApply fallback, err=%v calls=%d", err, h.elevApplyCalls)
+	}
+	if h.svc.hostsMatches("1.1.1.1", passed, overrides, managed) {
+		t.Fatal("expected HostsAlreadyMatches fallback false")
+	}
+
+	// Fallback to DomainIPs variants when base variants are nil.
+	h.svc.d.UpdateHosts = nil
+	h.svc.d.HostsAlreadyMatches = nil
+	h.svc.d.ElevatedApply = nil
+	var calledUpd, calledMatch, calledElev bool
+	h.svc.d.UpdateHostsDomainIPs = func(_, _, _ string, _ []string, _ map[string]string, _ []string, _ int, _ bool) (bool, error) {
+		calledUpd = true
+		return true, nil
+	}
+	h.svc.d.HostsAlreadyMatchesDomainIPs = func(_, _ string, _ []string, _ map[string]string, _ []string) bool {
+		calledMatch = true
+		return true
+	}
+	h.svc.d.ElevatedApplyDomainIPs = func(context.Context, string, []string, map[string]string, []string) (bool, error) {
+		calledElev = true
+		return true, nil
+	}
+	_, _ = h.svc.updateHosts("1.1.1.1", passed, nil, managed, 10, false)
+	_, _ = h.svc.elevatedApply(context.Background(), "1.1.1.1", passed, nil, managed)
+	_ = h.svc.hostsMatches("1.1.1.1", passed, nil, managed)
+	if !calledUpd || !calledMatch || !calledElev {
+		t.Fatalf("expected DomainIPs fallbacks called: upd=%v match=%v elev=%v", calledUpd, calledMatch, calledElev)
 	}
 }

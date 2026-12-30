@@ -1,6 +1,6 @@
 // Package flyout provides the platform-independent core for the native
 // Spotify Encore Dark tray flyout: design tokens, motion engine, state model,
-// keyboard navigation, and 372x512 logical layout geometry.
+// keyboard navigation, and 400x548 logical layout geometry.
 package flyout
 
 import "math"
@@ -15,12 +15,16 @@ const (
 	ColorBgActiveTint    uint32 = 0xFF1A2E22
 	ColorBgPendingTint   uint32 = 0xFF261E11
 	ColorBgErrorTint     uint32 = 0xFF2A1719
+	ColorBgUpdateTint    uint32 = 0xFF14261B
+	ColorQuickOKTint     uint32 = 0xFF162D1F
+	ColorQuickFailTint   uint32 = 0xFF2D1619
 	ColorAdminRowTint    uint32 = 0x991A2E22
 
 	ColorBorderSubtle  uint32 = 0xFF282828
 	ColorBorderInner   uint32 = 0xFF242424
 	ColorBorderControl uint32 = 0xFF6A6A6A
 	ColorPendingBorder uint32 = 0x8CF59E0B
+	ColorUpdateBorder  uint32 = 0x991DB954
 
 	ColorTextPrimary   uint32 = 0xFFFFFFFF
 	ColorTextSecondary uint32 = 0xFFB3B3B3
@@ -49,11 +53,11 @@ const (
 
 // Logical dimensions in 96-DPI pixels.
 const (
-	LogicalWidth  float32 = 372
-	LogicalHeight float32 = 512
+	LogicalWidth  float32 = 400
+	LogicalHeight float32 = 548
 
 	OuterMargin    float32 = 16
-	ContentWidth   float32 = 340
+	ContentWidth   float32 = 368
 	WorkAreaMargin float32 = 12
 	BottomPad      float32 = 16
 
@@ -73,15 +77,15 @@ const (
 	ServerRowHeight     float32 = 48
 	ServerRowPillHeight float32 = 46
 	ServerRowGap        float32 = 2
-	ServerMaxNoScroll           = 7
+	ServerMaxNoScroll           = 8
 
 	ScrollbarWidth    float32 = 4
-	ScrollbarX        float32 = 362
+	ScrollbarX        float32 = 390
 	ScrollbarMinThumb float32 = 24
 	WheelScrollStep   float32 = 48
 
-	SettingsToggleCount         = 5
-	SettingsRowHeight   float32 = 40
+	SettingsToggleCount         = 6
+	SettingsRowHeight   float32 = 38
 	SettingsCardPadV    float32 = 4
 	SwitchWidth         float32 = 36
 	SwitchHeight        float32 = 20
@@ -103,6 +107,7 @@ const (
 	RadiusCloseBtn      float32 = 14
 	RadiusToggle        float32 = 10
 	RadiusPendingPill   float32 = 16
+	RadiusUpdatePill    float32 = 16
 	RadiusEmptyCTA      float32 = 19
 	RadiusScrollbar     float32 = 2
 	RadiusIndicator     float32 = 1.5
