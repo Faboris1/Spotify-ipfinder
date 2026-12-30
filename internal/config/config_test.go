@@ -9,12 +9,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/sources"
 )
 
 func TestDefault(t *testing.T) {
 	t.Parallel()
 	c := Default()
+	if c.Language != "" {
+		t.Errorf("Language default = %q; want empty", c.Language)
+	}
+	if c.EffectiveLang() != i18n.LangRU {
+		t.Errorf("EffectiveLang() default = %q; want ru", c.EffectiveLang())
+	}
 	if c.Version != 1 || c.MinPassedDomains != 9 || c.Concurrency != 32 || c.TimeoutSec != 4 || c.KeepBackups != 20 {
 		t.Errorf("unexpected scalar defaults: %+v", c)
 	}
@@ -454,5 +461,66 @@ func TestRenameWithRetrySucceedsAfterFailure(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Errorf("calls = %d; want 3", calls)
+	}
+}
+
+func TestNormalizeLanguageAndEffectiveLang(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		raw       string
+		wantField string
+		wantEff   i18n.Lang
+	}{
+		{"", "", i18n.LangRU},
+		{"   ", "", i18n.LangRU},
+		{"ru", "ru", i18n.LangRU},
+		{"RU-RU", "ru", i18n.LangRU},
+		{" russian ", "ru", i18n.LangRU},
+		{"en", "en", i18n.LangEN},
+		{" en_US ", "en", i18n.LangEN},
+		{"EN-GB", "en", i18n.LangEN},
+		{"English", "en", i18n.LangEN},
+		{"de", "", i18n.LangRU},
+		{"invalid", "", i18n.LangRU},
+	}
+	for _, tc := range cases {
+		c := Config{Language: tc.raw}
+		got := c.Normalize()
+		if got.Language != tc.wantField {
+			t.Errorf("Normalize(%q).Language = %q; want %q", tc.raw, got.Language, tc.wantField)
+		}
+		if eff := c.EffectiveLang(); eff != tc.wantEff {
+			t.Errorf("Config{Language:%q}.EffectiveLang() = %q; want %q", tc.raw, eff, tc.wantEff)
+		}
+		if eff := got.EffectiveLang(); eff != tc.wantEff {
+			t.Errorf("Normalize(%q).EffectiveLang() = %q; want %q", tc.raw, eff, tc.wantEff)
+		}
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	cfg := Default()
+	cfg.Language = "EN-US"
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Language != "en" || loaded.EffectiveLang() != i18n.LangEN {
+		t.Errorf("loaded language = %q / %q; want en", loaded.Language, loaded.EffectiveLang())
+	}
+
+	emptyPath := filepath.Join(dir, "empty.json")
+	if err := Save(emptyPath, Default()); err != nil {
+		t.Fatalf("Save default: %v", err)
+	}
+	raw, err := os.ReadFile(emptyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"language"`) {
+		t.Errorf("empty language should be omitted from JSON: %s", string(raw))
 	}
 }

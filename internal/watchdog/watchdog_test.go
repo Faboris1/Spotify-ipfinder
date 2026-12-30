@@ -15,6 +15,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 )
@@ -142,6 +143,8 @@ type harness struct {
 
 func newHarness(t *testing.T, mutateCfg func(*config.Config)) *harness {
 	t.Helper()
+	i18n.Set(i18n.LangRU)
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
 	cfg := config.Default()
 	cfg.MinPassedDomains = 2
 	cfg.Watchdog.IntervalSec = 60

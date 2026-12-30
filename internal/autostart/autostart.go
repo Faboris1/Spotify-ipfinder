@@ -252,11 +252,25 @@ func copyFileAtomic(src, dst string) error {
 	if err := checkNonSymlinkTarget(dst); err != nil {
 		return err
 	}
+	linfo, err := os.Lstat(src)
+	if err != nil {
+		return fmt.Errorf("lstat source %s: %w", src, err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular or symlink source %s", src)
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
+	finfo, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		return fmt.Errorf("source %s changed or is not regular during open", src)
+	}
 
 	tmp, err := os.CreateTemp(dir, ".autostart-*.tmp")
 	if err != nil {

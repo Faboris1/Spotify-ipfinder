@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/sources"
 )
 
@@ -42,6 +43,7 @@ type WatchdogConfig struct {
 // Config holds all user-tunable settings.
 type Config struct {
 	Version              int            `json:"version"`
+	Language             string         `json:"language,omitempty"`
 	MinPassedDomains     int            `json:"min_passed_domains"`
 	Concurrency          int            `json:"concurrency"`
 	TimeoutSec           int            `json:"timeout_sec"`
@@ -86,6 +88,15 @@ func Default() Config {
 // an empty result falls back to the default source list.
 func (c Config) Normalize() Config {
 	c.Version = max(c.Version, currentVersion)
+	if strings.TrimSpace(c.Language) != "" {
+		if lang, ok := i18n.Parse(c.Language); ok {
+			c.Language = string(lang)
+		} else {
+			c.Language = ""
+		}
+	} else {
+		c.Language = ""
+	}
 	c.MinPassedDomains = max(c.MinPassedDomains, 1)
 	c.Concurrency = clamp(c.Concurrency, 1, 128)
 	c.TimeoutSec = clamp(c.TimeoutSec, 1, 30)
@@ -99,6 +110,11 @@ func (c Config) Normalize() Config {
 	w.CooldownSec = clamp(w.CooldownSec, 0, maxIntervalSec)
 	w.FailedScanCooldownSec = clamp(w.FailedScanCooldownSec, 0, maxIntervalSec)
 	return c
+}
+
+// EffectiveLang returns the active UI language derived from c.Language.
+func (c Config) EffectiveLang() i18n.Lang {
+	return i18n.Normalize(c.Language)
 }
 
 func normalizeListURLs(raw []string) []string {

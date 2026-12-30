@@ -129,6 +129,12 @@ func TestCheckLatestRelease(t *testing.T) {
 			"https://user:pass@github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0",
 			"https://github.com:443/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0",
 			"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0\u001b[31m",
+			"https://github.com/Faboris1/Spotify-ipfinder/releases/../../other/repo",
+			"https://github.com/Faboris1/Spotify-ipfinder/releases/%2e%2e/%2e%2e/other/repo",
+			"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0/..",
+			"https://github.com/Faboris1/Spotify-ipfinder/releases%5c..%5cother",
+			"https://github.com/Faboris1/Spotify-ipfinder/",
+			"https:github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0",
 		}
 		for _, u := range badURLs {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -138,6 +144,9 @@ func TestCheckLatestRelease(t *testing.T) {
 				t.Errorf("expected error for untrusted html_url %q", u)
 			}
 			srv.Close()
+		}
+		if err := validateReleaseHTMLURL(`https://github.com/Faboris1/Spotify-ipfinder/releases\tag\v2.0.0`); err == nil {
+			t.Error("expected error for backslash in release html_url")
 		}
 	})
 

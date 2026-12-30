@@ -6,7 +6,7 @@
 
 Консольная утилита для Windows, которая находит рабочие прокси-IP для Spotify (включая обложки «Любимых треков») и безопасно обновляет hosts.
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-1DB954.svg)](./LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-1DB954.svg)](./LICENSE)
 [![CI](https://github.com/Faboris1/Spotify-ipfinder/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Faboris1/Spotify-ipfinder/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Faboris1/Spotify-ipfinder?sort=semver&color=1DB954&label=Release)](https://github.com/Faboris1/Spotify-ipfinder/releases)
 [![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -31,7 +31,7 @@ Spotify-ipfinder — нативный однофайловый `.exe` на Go д
 
 ## Установка
 
-Скачайте `Spotify-ipfinder.exe` со страницы [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) и запустите двойным кликом. Откроется меню со стрелками. Права администратора запрашиваются только при изменении `hosts` или Планировщика заданий, а пункт `3` запускает трей и фоновый сторож.
+Скачайте `Spotify-ipfinder.exe` со страницы [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) и запустите двойным кликом. При первом запуске откроется выбор языка (RU/EN), затем меню со стрелками; позже язык меняется пунктом `6` или из трея. Права администратора запрашиваются только при изменении `hosts` или Планировщика заданий, а пункт `3` запускает трей и фоновый сторож.
 
 Или установите через Go (нужен Go 1.27.5+):
 
@@ -43,7 +43,7 @@ go install github.com/Faboris1/Spotify-ipfinder/cmd/Spotify-ipfinder@latest
 <summary>Сборка из исходников</summary>
 
 ```powershell
-go build -trimpath -ldflags="-s -w -X main.appVersion=2.0.1" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
+go build -trimpath -ldflags="-s -w -X main.appVersion=2.1.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
 go test ./...
 ```
 
@@ -87,6 +87,7 @@ go test ./...
 | `--timeout` | `4s` | Таймаут одного запроса (`> 0`) |
 | `--min-pass` | `9` | Минимум прошедших доменов для статуса рабочего IP (`>= 1`) |
 | `--no-color` | `false` | Отключить ANSI-цвета и спиннер (также учитывает `NO_COLOR`) |
+| `--lang` | `""` | Язык интерфейса: `ru` или `en` (по умолчанию из `config.json` или `ru`) |
 | `--version` | `false` | Показать версию и выйти |
 
 ## Восстановление hosts
@@ -101,4 +102,4 @@ go test ./...
 
 ## Лицензия
 
-[Apache-2.0](./LICENSE) — Doni Moore ([@Faboris1](https://github.com/Faboris1))
+[GNU AGPL-3.0-or-later](./LICENSE) — Doni Moore ([@Faboris1](https://github.com/Faboris1))

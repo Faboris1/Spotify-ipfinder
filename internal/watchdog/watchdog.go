@@ -2,12 +2,12 @@ package watchdog
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/config"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
 // Watchdog runs periodic lightweight health checks against Service and triggers
@@ -194,10 +194,10 @@ func (w *Watchdog) handlePass(ctx context.Context, now time.Time, ip string, lat
 	if target == "" {
 		target = "DNS"
 	}
-	w.svc.snap.StatusText = fmt.Sprintf("Работает (%s, %d мс)", target, max(0, int(latency.Round(time.Millisecond).Milliseconds())))
+	w.svc.snap.StatusText = i18n.Tf("watchdog.status_ok", target, max(0, int(latency.Round(time.Millisecond).Milliseconds())))
 	w.svc.snap.NextCheckAt = now.Add(time.Duration(w.svc.cfg.Watchdog.IntervalSec) * time.Second)
 	if prev != StateOK {
-		e := w.svc.appendEventLocked(eventOK, "Соединение в норме ("+target+")")
+		e := w.svc.appendEventLocked(eventOK, i18n.Tf("watchdog.event_recovered", target))
 		ev = &e
 	}
 	w.svc.mu.Unlock()
@@ -217,10 +217,10 @@ func (w *Watchdog) handleOffline(ctx context.Context, now time.Time) {
 	prev := w.svc.snap.State
 	w.svc.snap.Failures = 0
 	w.svc.snap.State = StateOffline
-	w.svc.snap.StatusText = "Нет подключения к интернету"
+	w.svc.snap.StatusText = i18n.T("watchdog.status_offline")
 	w.svc.snap.NextCheckAt = now.Add(time.Duration(w.svc.cfg.Watchdog.OfflineRetrySec) * time.Second)
 	if prev != StateOffline {
-		e := w.svc.appendEventLocked(eventWarn, "Нет интернета — hosts и ips.txt не затронуты")
+		e := w.svc.appendEventLocked(eventWarn, i18n.T("watchdog.event_offline"))
 		ev = &e
 	}
 	w.svc.mu.Unlock()
@@ -242,7 +242,7 @@ func (w *Watchdog) handleFailure(ctx context.Context, now time.Time) {
 	threshold := cfg.Watchdog.FailThreshold
 	if failures < threshold {
 		w.svc.snap.State = StateSuspect
-		w.svc.snap.StatusText = fmt.Sprintf("Сбой проверки (%d/%d)", failures, threshold)
+		w.svc.snap.StatusText = i18n.Tf("watchdog.status_suspect", failures, threshold)
 		w.svc.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.RetryOnFailSec) * time.Second)
 		ev := w.svc.appendEventLocked(eventWarn, w.svc.snap.StatusText)
 		w.svc.mu.Unlock()
@@ -290,12 +290,12 @@ func (w *Watchdog) schedulePostScan(ctx context.Context, now time.Time, cfg conf
 func (w *Watchdog) enterCooldownLocked(now time.Time, cfg config.Config) (*Event, bool) {
 	if cd := time.Duration(cfg.Watchdog.CooldownSec) * time.Second; cd > 0 && !w.svc.lastSwitchOK.IsZero() {
 		if until := w.svc.lastSwitchOK.Add(cd); now.Before(until) {
-			return w.setCooldownLocked(until, "Пауза после переключения IP"), true
+			return w.setCooldownLocked(until, i18n.T("watchdog.status_cooldown_switch")), true
 		}
 	}
 	if cd := time.Duration(cfg.Watchdog.FailedScanCooldownSec) * time.Second; cd > 0 && !w.svc.lastFailedScan.IsZero() {
 		if until := w.svc.lastFailedScan.Add(cd); now.Before(until) {
-			return w.setCooldownLocked(until, "Пауза после неудачного сканирования"), true
+			return w.setCooldownLocked(until, i18n.T("watchdog.status_cooldown_fail")), true
 		}
 	}
 	return nil, false

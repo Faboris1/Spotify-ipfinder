@@ -14,6 +14,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
@@ -28,6 +29,7 @@ const (
 
 func forwardDataDirArgs(cfg config, explicit map[string]bool) []string {
 	var args []string
+	args = appendLangFlag(args, cfg, explicit)
 	if cfg.DataDir != "" {
 		args = append(args, "--data-dir", cfg.DataDir)
 	}
@@ -96,7 +98,7 @@ func surfaceHelperWarning(res elevate.ElevatedResult, onWarn func(string)) {
 		return
 	}
 	lower := strings.ToLower(res.Message)
-	if strings.Contains(lower, "предупреждение") || strings.Contains(lower, "dns:") {
+	if strings.Contains(lower, "предупреждение") || strings.Contains(lower, "warning") || strings.Contains(lower, "dns:") {
 		onWarn(res.Message)
 	}
 }
@@ -228,7 +230,7 @@ func disableWatchdogWrites(wd *watchdog.Deps) {
 
 func runWatch(ctx context.Context, cfg config, appCfg appcfg.Config, d deps) int {
 	if d.configLoadErr != nil {
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Ошибка чтения config.json (запись отключена): %v", d.configLoadErr))
+		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.err.config_readonly", d.configLoadErr))
 	}
 	watchCtx, cancel := context.WithCancel(ctx)
 	var spawnMu sync.Mutex
@@ -270,7 +272,7 @@ func runWatch(ctx context.Context, cfg config, appCfg appcfg.Config, d deps) int
 	spawnMu.Unlock()
 	wg.Wait()
 	if err != nil {
-		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка панели --watch: %v", err))
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.watch_panel", err))
 		return 1
 	}
 	return 0
@@ -279,32 +281,32 @@ func runWatch(ctx context.Context, cfg config, appCfg appcfg.Config, d deps) int
 func runPick(ctx context.Context, cfg config, explicit map[string]bool, appCfg appcfg.Config, start time.Time, d deps) int {
 	addr, ok := iputil.ParseIPv4(cfg.Pick)
 	if !ok || !iputil.IsPublicIPv4(addr) {
-		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Недопустимый IP %q: укажите публичный IPv4-адрес.", cfg.Pick))
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.pick_invalid", cfg.Pick))
 		return 1
 	}
 	checks := domains.DefaultDomains(cfg.ExtraCDN)
 	res, err := d.checkSingleIP(ctx, addr.String(), checks)
 	if err != nil {
-		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка проверки %s: %v", addr, err))
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.pick_check", addr, err))
 		return 1
 	}
 	if res.PassedCount == 0 {
-		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("IP %s не прошёл ни одного домена Spotify (0/%d).", res.IP, len(checks)))
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.pick_zero", res.IP, len(checks)))
 		return 1
 	}
 	if res.PassedCount < cfg.MinPass {
-		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("IP %s прошёл только %d/%d доменов (ниже порога --min-pass=%d).", res.IP, res.PassedCount, len(checks), cfg.MinPass))
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.pick_below_min", res.IP, res.PassedCount, len(checks), cfg.MinPass))
 		return 1
 	}
 	if cfg.DryRun {
-		ui.RenderStepInfo(d.stdout, d.theme, "Режим --dry-run", fmt.Sprintf("%s (%d/%d доменов) — hosts не изменён", res.IP, res.PassedCount, len(checks)))
+		ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.step.dry_run"), i18n.Tf("cli.dryrun.pick", res.IP, res.PassedCount, len(checks)))
 		return 0
 	}
 	return applyPickedIP(ctx, cfg, explicit, appCfg, res, len(checks), start, d)
 }
 
 func applyPickedIP(ctx context.Context, cfg config, explicit map[string]bool, appCfg appcfg.Config, res probe.IPResult, totalDomains int, start time.Time, d deps) int {
-	if stop, code := elevateWith("обновления hosts", func() error {
+	if stop, code := elevateWith(i18n.T("cli.action.update_hosts"), func() error {
 		return d.relaunchWithArgs(buildForwardArgs(cfg, explicit, "--pick "+res.IP))
 	}, d); stop {
 		return code
@@ -312,17 +314,17 @@ func applyPickedIP(ctx context.Context, cfg config, explicit map[string]bool, ap
 	keep := normalizeKeepBackups(appCfg.KeepBackups)
 	changed, err := d.updateHostsOpts(d.hostsPath, d.baseDir, res.IP, res.PassedDomains, domains.AllManagedHosts(cfg.ExtraCDN), keep, false)
 	if err != nil {
-		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка обновления hosts: %v", err))
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.hosts_update", err))
 		return 1
 	}
-	dnsLine := "без изменений (DNS не сбрасывался)"
+	dnsLine := i18n.T("cli.scan.dns_unchanged")
 	var spLine string
 	if changed {
-		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", fmt.Sprintf("%s (%d доменов)", res.IP, len(res.PassedDomains)), "")
+		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.Tf("cli.scan.hosts_updated", res.IP, len(res.PassedDomains)), "")
 		dnsLine = flushDNSReport(ctx, d)
 		spLine = maybeRestartSpotify(ctx, cfg, d)
 	} else {
-		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", fmt.Sprintf("%s (без изменений, DNS не сбрасывался)", res.IP), "")
+		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.Tf("cli.scan.hosts_unchanged", res.IP), "")
 	}
 	reportApplySummary(res, totalDomains, dnsLine, spLine, start, d)
 	return 0
@@ -330,32 +332,32 @@ func applyPickedIP(ctx context.Context, cfg config, explicit map[string]bool, ap
 
 func runRemove(ctx context.Context, cfg config, explicit map[string]bool, start time.Time, d deps) int {
 	if cfg.DryRun {
-		ui.RenderStepInfo(d.stdout, d.theme, "Режим --dry-run", "управляемые записи Spotify не удалялись")
+		ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.step.dry_run"), i18n.T("cli.dryrun.remove"))
 		return 0
 	}
-	if stop, code := elevateWith("очистки hosts", func() error {
+	if stop, code := elevateWith(i18n.T("cli.action.clean_hosts"), func() error {
 		return d.relaunchWithArgs(buildForwardArgs(cfg, explicit, "--remove"))
 	}, d); stop {
 		return code
 	}
 	changed, err := removeManagedViaDeps(d, domains.AllManagedHosts(true))
 	if err != nil {
-		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка удаления записей Spotify из hosts: %v", err))
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.hosts_remove", err))
 		return 1
 	}
 	var lines []string
 	if !changed {
-		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", "управляемые записи Spotify не найдены (без изменений)", "")
-		lines = []string{"Управляемые записи Spotify не найдены", "DNS-кэш не сбрасывался"}
+		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.T("cli.remove.none_detail"), "")
+		lines = []string{i18n.T("cli.remove.none_line"), i18n.T("cli.scan.dns_not_flushed")}
 	} else {
-		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", "записи Spotify удалены", "")
-		lines = []string{"Управляемый блок Spotify удалён (записи 0.0.0.0 сохранены)", flushDNSReport(ctx, d)}
+		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.T("cli.remove.done_detail"), "")
+		lines = []string{i18n.T("cli.remove.done_line"), flushDNSReport(ctx, d)}
 		if spLine := maybeRestartSpotify(ctx, cfg, d); spLine != "" {
 			lines = append(lines, spLine)
 		}
 	}
 	fmt.Fprintln(d.stdout)
-	ui.RenderSummary(d.stdout, d.theme, "Очистка завершена", formatElapsed(d.now().Sub(start)), lines, false)
+	ui.RenderSummary(d.stdout, d.theme, i18n.T("cli.remove.summary"), formatElapsed(d.now().Sub(start)), lines, false)
 	return 0
 }
 
@@ -380,21 +382,21 @@ func applyAutostartMode(ctx context.Context, mode string, d deps) error {
 
 func runAutostart(ctx context.Context, cfg config, d deps) int {
 	if cfg.DryRun {
-		ui.RenderStepInfo(d.stdout, d.theme, "Режим --dry-run", fmt.Sprintf("автозапуск (%s) не изменён", cfg.Autostart))
+		ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.step.dry_run"), i18n.Tf("cli.dryrun.autostart", cfg.Autostart))
 		return 0
 	}
 	if err := applyAutostartMode(ctx, cfg.Autostart, d); err != nil {
 		if errors.Is(err, elevate.ErrUACCancelled) {
-			ui.RenderStepInfo(d.stdout, d.theme, "Отменено", "запрос UAC отклонён")
+			ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.step.cancelled"), i18n.T("cli.autostart.uac_cancelled"))
 			return 1
 		}
-		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка управления автозапуском: %v", err))
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.autostart.err", err))
 		return 1
 	}
 	if cfg.Autostart == "install" {
-		ui.RenderStepOK(d.stdout, d.theme, "Автозапуск", "задача Spotify-ipfinder создана", "")
+		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.autostart"), i18n.T("cli.autostart.installed"), "")
 	} else {
-		ui.RenderStepOK(d.stdout, d.theme, "Автозапуск", "задача Spotify-ipfinder удалена", "")
+		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.autostart"), i18n.T("cli.autostart.removed"), "")
 	}
 	return 0
 }

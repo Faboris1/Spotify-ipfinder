@@ -2,11 +2,12 @@ package ui
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
 type selectModel struct {
@@ -88,7 +89,7 @@ func (m selectModel) View() string {
 		if maxKey > 9 {
 			maxKey = 9
 		}
-		hint := fmt.Sprintf("↑/↓ выбор IP · Enter применить · 1–%d быстрый выбор · Esc отмена", maxKey)
+		hint := i18n.Tf("ui.select.footer", maxKey)
 		b.WriteString(m.theme.Muted(textIndent + hint))
 		b.WriteByte('\n')
 	}

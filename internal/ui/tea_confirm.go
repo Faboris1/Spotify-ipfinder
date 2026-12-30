@@ -5,6 +5,8 @@ import (
 	"io"
 
 	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
 type confirmModel struct {
@@ -55,17 +57,19 @@ func (m confirmModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m confirmModel) View() string {
 	prompt := textIndent + m.theme.Green("›") + " " + m.theme.BoldWhite(m.prompt)
+	yesLabel := i18n.T("ui.confirm.yes")
+	noLabel := i18n.T("ui.confirm.no")
 	if m.done {
 		if m.cancelled {
-			return prompt + "  " + m.theme.Muted("отменено") + "\n"
+			return prompt + "  " + m.theme.Muted(i18n.T("ui.confirm.cancelled")) + "\n"
 		}
 		if m.choice {
-			return prompt + "  " + m.theme.BrightGreen("Да") + "\n"
+			return prompt + "  " + m.theme.BrightGreen(yesLabel) + "\n"
 		}
-		return prompt + "  " + m.theme.Muted("Нет") + "\n"
+		return prompt + "  " + m.theme.Muted(noLabel) + "\n"
 	}
-	yesPill := m.formatPill(" Да ", m.choice, true)
-	noPill := m.formatPill(" Нет ", !m.choice, false)
+	yesPill := m.formatPill(" "+yesLabel+" ", m.choice, true)
+	noPill := m.formatPill(" "+noLabel+" ", !m.choice, false)
 	return prompt + "  " + yesPill + "  " + noPill + "\n"
 }
 

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
 func TestLoadIPs(t *testing.T) {
@@ -229,7 +231,8 @@ func TestSaveIPs(t *testing.T) {
 }
 
 func TestWriteResults(t *testing.T) {
-	t.Parallel()
+	i18n.Set(i18n.LangRU)
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
 
 	path := filepath.Join(t.TempDir(), "results.txt")
 	ts := time.Date(2026, 12, 30, 14, 5, 6, 0, time.UTC)
@@ -292,7 +295,6 @@ func TestWriteResults(t *testing.T) {
 	}
 
 	t.Run("no working IPs writes summary cleanly", func(t *testing.T) {
-		t.Parallel()
 		noWorkPath := filepath.Join(t.TempDir(), "results-empty.txt")
 		if err := WriteResults(noWorkPath, ts, []ResultEntry{{
 			IP:            "95.179.130.5",
@@ -313,7 +315,6 @@ func TestWriteResults(t *testing.T) {
 	})
 
 	t.Run("zero TotalDomains falls back to argument", func(t *testing.T) {
-		t.Parallel()
 		fallbackPath := filepath.Join(t.TempDir(), "results-fallback.txt")
 		if err := WriteResults(fallbackPath, ts, []ResultEntry{{
 			IP:          "185.233.200.10",
@@ -335,7 +336,8 @@ func TestWriteResults(t *testing.T) {
 }
 
 func TestFormatLatency(t *testing.T) {
-	t.Parallel()
+	i18n.Set(i18n.LangRU)
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
 
 	tests := []struct {
 		name   string
@@ -351,10 +353,80 @@ func TestFormatLatency(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			if got := FormatLatency(tt.d, tt.failed); got != tt.want {
 				t.Errorf("FormatLatency(%v, %v) = %q; want %q", tt.d, tt.failed, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestFormatLatencyEN(t *testing.T) {
+	i18n.Set(i18n.LangEN)
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
+
+	tests := []struct {
+		name   string
+		d      time.Duration
+		failed bool
+		want   string
+	}{
+		{name: "failed", d: 10 * time.Millisecond, failed: true, want: "error"},
+		{name: "sub-ms", d: 500 * time.Microsecond, failed: false, want: "<1 ms"},
+		{name: "zero", d: 0, failed: false, want: "0 ms"},
+		{name: "normal", d: 42 * time.Millisecond, failed: false, want: "42 ms"},
+	}
+	for _, tt := range tests {
+		if got := FormatLatency(tt.d, tt.failed); got != tt.want {
+			t.Errorf("EN FormatLatency(%v, %v) = %q; want %q", tt.d, tt.failed, got, tt.want)
+		}
+	}
+}
+
+func TestWriteResultsEN(t *testing.T) {
+	i18n.Set(i18n.LangEN)
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
+
+	ts := time.Date(2026, 12, 30, 14, 5, 6, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "results-en.txt")
+	entries := []ResultEntry{
+		{IP: "185.233.200.10", PassedCount: 18, TotalDomains: 18, Latency: 42 * time.Millisecond, Working: true},
+		{IP: "104.199.65.124", PassedCount: 17, TotalDomains: 18, LatencyFailed: true, Working: true},
+		{IP: "95.179.130.5", PassedCount: 5, TotalDomains: 18, Latency: 120 * time.Millisecond, Working: false},
+	}
+	if err := WriteResults(path, ts, entries, 18, 17); err != nil {
+		t.Fatalf("WriteResults EN failed: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read results-en: %v", err)
+	}
+	got := string(data)
+	for _, want := range []string{
+		"=== Spotify IP Check Results ===",
+		"Date: 2026-12-30 14:05:06",
+		"Checked IPs: 3 | Domains: 18 | Minimum for WORKING: 17",
+		"IP                | Domains | Ping      | Status",
+		"42 ms",
+		"error",
+		"WORKING",
+		"not suitable",
+		"=== Working IPs ===",
+		"(18/18, ping: 42 ms)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("EN report missing %q\nreport:\n%s", want, got)
+		}
+	}
+
+	emptyPath := filepath.Join(t.TempDir(), "results-en-empty.txt")
+	if err := WriteResults(emptyPath, ts, nil, 18, 17); err != nil {
+		t.Fatalf("WriteResults EN empty failed: %v", err)
+	}
+	b, err := os.ReadFile(emptyPath)
+	if err != nil {
+		t.Fatalf("read results-en-empty: %v", err)
+	}
+	if !strings.Contains(string(b), "No working IPs found.") {
+		t.Errorf("EN empty report unexpected:\n%s", string(b))
 	}
 }

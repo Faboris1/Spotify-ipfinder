@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
 type fakeBackend struct {
@@ -32,6 +34,7 @@ func (f *fakeBackend) RestartSpotify()      { f.calls = append(f.calls, "restart
 func (f *fakeBackend) RemoveHosts()         { f.calls = append(f.calls, "remove") }
 func (f *fakeBackend) RestoreHosts()        { f.calls = append(f.calls, "restore") }
 func (f *fakeBackend) ToggleAutostart()     { f.calls = append(f.calls, "autostart") }
+func (f *fakeBackend) ToggleLanguage()      { f.calls = append(f.calls, "language") }
 func (f *fakeBackend) Elevate()             { f.calls = append(f.calls, "elevate") }
 func (f *fakeBackend) CheckUpdate()         { f.calls = append(f.calls, "update") }
 func (f *fakeBackend) OpenDataDir()         { f.calls = append(f.calls, "datadir") }
@@ -297,6 +300,7 @@ func TestDispatchCommand(t *testing.T) {
 		{CmdRemoveHosts, "remove"},
 		{CmdRestoreHosts, "restore"},
 		{CmdToggleAutostart, "autostart"},
+		{CmdToggleLanguage, "language"},
 		{CmdElevate, "elevate"},
 		{CmdCheckUpdate, "update"},
 		{CmdOpenDataDir, "datadir"},
@@ -339,5 +343,110 @@ func TestDispatchCommand(t *testing.T) {
 	}
 	if len(declined.calls) != 0 {
 		t.Fatalf("expected no destructive calls when declined, got %v", declined.calls)
+	}
+}
+
+func TestTrayEnglishAndLanguageToggle(t *testing.T) {
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
+	if CmdToggleLanguage != 1017 {
+		t.Fatalf("CmdToggleLanguage = %d, want 1017", CmdToggleLanguage)
+	}
+
+	// Verify language switcher sits right above Open data folder in RU and EN.
+	for _, tc := range []struct {
+		lang       i18n.Lang
+		wantLang   string
+		wantQuit   string
+		wantStart  string
+		wantStatus string
+		wantRM     string
+		wantRS     string
+	}{
+		{
+			lang:       i18n.LangRU,
+			wantLang:   "Язык: Русский → English",
+			wantQuit:   "Выход",
+			wantStart:  "запуск",
+			wantStatus: "Статус: ОК",
+			wantRM:     "Убрать Spotify из hosts",
+			wantRS:     "Восстановить оригинальный hosts",
+		},
+		{
+			lang:       i18n.LangEN,
+			wantLang:   "Language: English → Русский",
+			wantQuit:   "Quit",
+			wantStart:  "starting",
+			wantStatus: "Status: ОК",
+			wantRM:     "Remove Spotify from hosts",
+			wantRS:     "Restore original hosts",
+		},
+	} {
+		i18n.Set(tc.lang)
+		if tip := FormatTooltip(StateSnapshot{}); !strings.Contains(tip, tc.wantStart) {
+			t.Errorf("%s empty tooltip = %q, want %q", tc.lang, tip, tc.wantStart)
+		}
+		snap := StateSnapshot{
+			StatusText:      "ОК",
+			ActiveIP:        "198.51.100.1",
+			DomainCount:     12,
+			HasCovers:       true,
+			WatchdogEnabled: true,
+			HasPending:      true,
+			Choices: []IPChoice{
+				{IP: "198.51.100.1", Passed: 10, Total: 12, PingMs: 25, Working: true, HasCovers: true, Active: true},
+			},
+		}
+		menu := BuildMenuSpec(snap)
+		if menu[0].Label != tc.wantStatus {
+			t.Errorf("%s status header = %q, want %q", tc.lang, menu[0].Label, tc.wantStatus)
+		}
+		langIdx, dataIdx := -1, -1
+		for i, it := range menu {
+			if it.ID == CmdToggleLanguage {
+				langIdx = i
+				if it.Label != tc.wantLang {
+					t.Errorf("%s language item = %q, want %q", tc.lang, it.Label, tc.wantLang)
+				}
+			}
+			if it.ID == CmdOpenDataDir {
+				dataIdx = i
+			}
+		}
+		if langIdx < 0 || dataIdx != langIdx+1 {
+			t.Errorf("%s expected CmdToggleLanguage (%d) immediately before CmdOpenDataDir (%d)", tc.lang, langIdx, dataIdx)
+		}
+		quit, ok := findItemByID(menu, CmdQuit)
+		if !ok || quit.Label != tc.wantQuit {
+			t.Errorf("%s quit item = %+v, want %q", tc.lang, quit, tc.wantQuit)
+		}
+		fb := &fakeBackend{snap: snap, confirm: true}
+		if !DispatchCommand(CmdToggleLanguage, snap, fb) {
+			t.Errorf("%s DispatchCommand(CmdToggleLanguage) returned false", tc.lang)
+		}
+		if !DispatchCommand(CmdRemoveHosts, snap, fb) || !DispatchCommand(CmdRestoreHosts, snap, fb) {
+			t.Errorf("%s confirm dispatch failed", tc.lang)
+		}
+		if len(fb.confirmArgs) != 2 || fb.confirmArgs[0][0] != tc.wantRM || fb.confirmArgs[1][0] != tc.wantRS {
+			t.Errorf("%s confirmArgs = %+v", tc.lang, fb.confirmArgs)
+		}
+		if len(fb.calls) == 0 || fb.calls[0] != "language" {
+			t.Errorf("%s expected ToggleLanguage call, got %v", tc.lang, fb.calls)
+		}
+	}
+
+	i18n.Set(i18n.LangEN)
+	emptyMenu := BuildMenuSpec(StateSnapshot{})
+	if emptyMenu[1].Label != "hosts IP: unset · Covers —" {
+		t.Errorf("EN empty hosts header = %q", emptyMenu[1].Label)
+	}
+	if emptyMenu[2].Label != "Watchdog: off" {
+		t.Errorf("EN watchdog header = %q", emptyMenu[2].Label)
+	}
+	pausedMenu := BuildMenuSpec(StateSnapshot{WatchdogEnabled: true, ManualPaused: true})
+	if pausedMenu[2].Label != "Watchdog: off (paused)" {
+		t.Errorf("EN paused watchdog header = %q", pausedMenu[2].Label)
+	}
+	if upd, ok := findItemByID(emptyMenu, CmdCheckUpdate); !ok || upd.Label != "Check for updates" {
+		t.Errorf("EN default update label = %+v", upd)
 	}
 }

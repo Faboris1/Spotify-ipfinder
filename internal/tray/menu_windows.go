@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -115,6 +117,16 @@ func validateOpenTarget(target string) (string, error) {
 	return validateLocalTarget(target)
 }
 
+func isSafeRepoPath(p string) bool {
+	if strings.Contains(p, `\`) || !strings.HasPrefix(p, allowedRepoPathPrefix) {
+		return false
+	}
+	if slices.Contains(strings.Split(p, "/"), "..") {
+		return false
+	}
+	return strings.HasPrefix(path.Clean(p), allowedRepoPathPrefix)
+}
+
 func validateAllowedURL(u *url.URL, raw string) (string, error) {
 	if !strings.EqualFold(u.Scheme, "https") {
 		return "", fmt.Errorf("tray: disallowed URL scheme %q", u.Scheme)
@@ -122,7 +134,7 @@ func validateAllowedURL(u *url.URL, raw string) (string, error) {
 	if !strings.EqualFold(u.Host, "github.com") || u.User != nil || u.Opaque != "" {
 		return "", fmt.Errorf("tray: disallowed URL host")
 	}
-	if !strings.HasPrefix(u.Path, allowedRepoPathPrefix) {
+	if !isSafeRepoPath(u.Path) {
 		return "", fmt.Errorf("tray: disallowed URL path")
 	}
 	return raw, nil

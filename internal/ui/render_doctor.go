@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"fmt"
 	"io"
 	"strings"
 
@@ -9,6 +8,7 @@ import (
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/doctor"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
 const (
@@ -23,11 +23,11 @@ const (
 func RenderDoctor(w io.Writer, t Theme, r doctor.Report) {
 	lines := make([]string, 0, 20)
 	lines = append(lines, formatDoctorHostsLines(t, r)...)
-	lines = append(lines, doctorRow(t, "Проверка связи", formatDoctorLive(t, r)))
-	lines = append(lines, doctorRow(t, "Обложки Liked Songs", formatCoverStatus(t, r.HostsStatus.HasLikedCover)))
+	lines = append(lines, doctorRow(t, i18n.T("ui.doctor.label_live"), formatDoctorLive(t, r)))
+	lines = append(lines, doctorRow(t, i18n.T("ui.status.label_covers"), formatCoverStatus(t, r.HostsStatus.HasLikedCover)))
 	lines = append(lines, formatDoctorIPv6Lines(t, r.IPv6)...)
 	lines = append(lines, formatDoctorConflictLines(t, r.Conflicts, r.ConflictsErr)...)
-	lines = append(lines, doctorRow(t, "Права администратора", formatDoctorAdmin(t, r.IsAdmin)))
+	lines = append(lines, doctorRow(t, i18n.T("ui.doctor.label_admin"), formatDoctorAdmin(t, r.IsAdmin)))
 	lines = append(lines, formatDoctorAutostartLines(t, r.AutostartInstalled, r.AutostartErr)...)
 	lines = append(lines, formatDoctorSpotifyLines(t, r.SpotifyRunning, r.SpotifyPath)...)
 	lines = append(lines, formatDoctorDataDirLines(t, r.DataDir, r.DataDirWritable)...)
@@ -56,10 +56,11 @@ func hasDoctorCheckErr(r doctor.Report) bool {
 }
 
 func formatDoctorHostsLines(t Theme, r doctor.Report) []string {
+	label := i18n.T("ui.status.label_hosts")
 	if r.HostsErr != "" {
-		return formatDoctorErrLines(t, "hosts", "✖ Ошибка чтения", r.HostsErr, t.Red)
+		return formatDoctorErrLines(t, label, i18n.T("ui.doctor.hosts_read_err"), r.HostsErr, t.Red)
 	}
-	return []string{doctorRow(t, "hosts", formatHostsStatus(t, StatusInfo{
+	return []string{doctorRow(t, label, formatHostsStatus(t, StatusInfo{
 		Active:      r.HostsStatus.Active,
 		IP:          r.HostsStatus.IP,
 		DomainCount: len(r.HostsStatus.Domains),
@@ -84,12 +85,12 @@ func doctorSubLine(s string) string {
 
 func formatDoctorLive(t Theme, r doctor.Report) string {
 	if !r.LiveChecked {
-		return t.Muted("— Не выполнялась")
+		return t.Muted(i18n.T("ui.doctor.live_skipped"))
 	}
 	if !r.LiveOK {
-		return t.Red("✖ Недоступен")
+		return t.Red(i18n.T("ui.doctor.live_fail"))
 	}
-	out := "✅ " + t.Green("Работает")
+	out := "✅ " + t.Green(i18n.T("ui.doctor.live_ok"))
 	if r.LivePing > 0 {
 		out += t.Secondary(" · " + formatLatencyPlain(r.LivePing, false))
 	}
@@ -97,10 +98,11 @@ func formatDoctorLive(t Theme, r doctor.Report) string {
 }
 
 func formatDoctorIPv6Lines(t Theme, st doctor.IPv6Status) []string {
+	label := i18n.T("ui.doctor.label_ipv6")
 	if st.LeakWarning {
 		lines := []string{
-			doctorRow(t, "IPv6", t.Amber("▲ Обнаружена утечка IPv6")),
-			doctorSubLine(t.Muted("AAAA поверх IPv4 hosts")),
+			doctorRow(t, label, t.Amber(i18n.T("ui.doctor.ipv6_leak"))),
+			doctorSubLine(t.Muted(i18n.T("ui.doctor.ipv6_leak_sub"))),
 		}
 		limit := len(st.SpotifyRecords)
 		if limit > doctorMaxListItems {
@@ -110,27 +112,27 @@ func formatDoctorIPv6Lines(t Theme, st doctor.IPv6Status) []string {
 			lines = appendBulletSubLines(lines, SanitizeText(st.SpotifyRecords[i]), t.Amber)
 		}
 		if extra := len(st.SpotifyRecords) - limit; extra > 0 {
-			lines = append(lines, doctorSubLine(t.Muted(fmt.Sprintf("+ ещё %d", extra))))
+			lines = append(lines, doctorSubLine(t.Muted(i18n.Tf("ui.doctor.more", extra))))
 		}
 		lines = appendIPv6ErrLines(lines, t, st)
-		for _, chunk := range wrapVisible("Совет: отключите IPv6 на адаптере или проверьте DNS.", doctorMaxPathCols) {
+		for _, chunk := range wrapVisible(i18n.T("ui.doctor.ipv6_leak_hint"), doctorMaxPathCols) {
 			lines = append(lines, doctorSubLine(t.Secondary(chunk)))
 		}
 		return lines
 	}
 	if st.AddrErr != "" || len(st.LookupErrs) > 0 {
-		lines := []string{doctorRow(t, "IPv6", t.Amber("▲ Неполная проверка IPv6"))}
+		lines := []string{doctorRow(t, label, t.Amber(i18n.T("ui.doctor.ipv6_incomplete")))}
 		return appendIPv6ErrLines(lines, t, st)
 	}
 	if st.HasGlobal {
-		return []string{doctorRow(t, "IPv6", "✅ "+t.Green("Глобальный IPv6, AAAA в норме"))}
+		return []string{doctorRow(t, label, "✅ "+t.Green(i18n.T("ui.doctor.ipv6_global_ok")))}
 	}
-	return []string{doctorRow(t, "IPv6", "✅ "+t.Green("Утечек IPv6 не обнаружено"))}
+	return []string{doctorRow(t, label, "✅ "+t.Green(i18n.T("ui.doctor.ipv6_clean")))}
 }
 
 func appendIPv6ErrLines(lines []string, t Theme, st doctor.IPv6Status) []string {
 	if st.AddrErr != "" {
-		msg := "Адреса: " + normalizeSingleLine(st.AddrErr)
+		msg := i18n.Tf("ui.doctor.ipv6_addr_err", normalizeSingleLine(st.AddrErr))
 		lines = appendBulletSubLines(lines, msg, t.Amber)
 	}
 	limit := len(st.LookupErrs)
@@ -138,11 +140,11 @@ func appendIPv6ErrLines(lines []string, t Theme, st doctor.IPv6Status) []string 
 		limit = doctorMaxListItems
 	}
 	for i := 0; i < limit; i++ {
-		msg := "AAAA: " + normalizeSingleLine(st.LookupErrs[i])
+		msg := i18n.Tf("ui.doctor.ipv6_aaaa_err", normalizeSingleLine(st.LookupErrs[i]))
 		lines = appendBulletSubLines(lines, msg, t.Amber)
 	}
 	if extra := len(st.LookupErrs) - limit; extra > 0 {
-		lines = append(lines, doctorSubLine(t.Muted(fmt.Sprintf("+ ещё %d ошибок AAAA", extra))))
+		lines = append(lines, doctorSubLine(t.Muted(i18n.Tf("ui.doctor.more_aaaa_errs", extra))))
 	}
 	return lines
 }
@@ -159,14 +161,15 @@ func appendBulletSubLines(lines []string, text string, colorFn func(string) stri
 }
 
 func formatDoctorConflictLines(t Theme, conflicts []hosts.Conflict, conflictsErr string) []string {
+	label := i18n.T("ui.doctor.label_conflicts")
 	if conflictsErr != "" {
-		return formatDoctorErrLines(t, "Конфликты hosts", "▲ Ошибка проверки", conflictsErr, t.Amber)
+		return formatDoctorErrLines(t, label, i18n.T("ui.doctor.check_err"), conflictsErr, t.Amber)
 	}
 	if len(conflicts) == 0 {
-		return []string{doctorRow(t, "Конфликты hosts", "✅ "+t.Green("Конфликтов нет"))}
+		return []string{doctorRow(t, label, "✅ "+t.Green(i18n.T("ui.doctor.conflicts_none")))}
 	}
 	lines := []string{
-		doctorRow(t, "Конфликты hosts", t.Amber(fmt.Sprintf("▲ Найдено: %d", len(conflicts)))),
+		doctorRow(t, label, t.Amber(i18n.Tf("ui.doctor.conflicts_found", len(conflicts)))),
 	}
 	limit := len(conflicts)
 	if limit > doctorMaxListItems {
@@ -174,45 +177,47 @@ func formatDoctorConflictLines(t Theme, conflicts []hosts.Conflict, conflictsErr
 	}
 	for i := 0; i < limit; i++ {
 		c := conflicts[i]
-		entry := fmt.Sprintf("стр. %d: %s → %s", c.Line, SanitizeText(c.IP), SanitizeText(c.Host))
+		entry := i18n.Tf("ui.doctor.conflict_entry", c.Line, SanitizeText(c.IP), SanitizeText(c.Host))
 		lines = append(lines, doctorSubLine(t.Amber("• "+fitVisible(entry, doctorMaxPathCols-2))))
 	}
 	if extra := len(conflicts) - limit; extra > 0 {
-		lines = append(lines, doctorSubLine(t.Muted(fmt.Sprintf("+ ещё %d", extra))))
+		lines = append(lines, doctorSubLine(t.Muted(i18n.Tf("ui.doctor.more", extra))))
 	}
 	return lines
 }
 
 func formatDoctorAdmin(t Theme, isAdmin bool) string {
 	if isAdmin {
-		return "✅ " + t.Green("Есть")
+		return "✅ " + t.Green(i18n.T("ui.doctor.admin_yes"))
 	}
-	return t.Muted("— Нет (UAC при записи hosts)")
+	return t.Muted(i18n.T("ui.doctor.admin_no"))
 }
 
 func formatDoctorAutostartLines(t Theme, installed bool, errText string) []string {
+	label := i18n.T("ui.doctor.label_autostart")
 	if errText != "" {
-		return formatDoctorErrLines(t, "Автозапуск", "▲ Ошибка проверки", errText, t.Amber)
+		return formatDoctorErrLines(t, label, i18n.T("ui.doctor.check_err"), errText, t.Amber)
 	}
-	return []string{doctorRow(t, "Автозапуск", formatDoctorAutostart(t, installed))}
+	return []string{doctorRow(t, label, formatDoctorAutostart(t, installed))}
 }
 
 func formatDoctorAutostart(t Theme, installed bool) string {
 	if installed {
-		return "✅ " + t.Green("Включена")
+		return "✅ " + t.Green(i18n.T("ui.doctor.autostart_on"))
 	}
-	return t.Muted("— Выключена")
+	return t.Muted(i18n.T("ui.doctor.autostart_off"))
 }
 
 func formatDoctorSavedIPsLines(t Theme, count int, errText string) []string {
+	label := i18n.T("ui.status.label_local")
 	if errText != "" {
-		return formatDoctorErrLines(t, "Локальный список", "▲ Ошибка чтения", errText, t.Amber)
+		return formatDoctorErrLines(t, label, i18n.T("ui.doctor.read_err"), errText, t.Amber)
 	}
-	return []string{doctorRow(t, "Локальный список", t.Secondary(fmt.Sprintf("%d IP в ips.txt", count)))}
+	return []string{doctorRow(t, label, t.Secondary(i18n.Tf("ui.status.local_count", count)))}
 }
 
 func formatDoctorSpotifyLines(t Theme, running bool, path string) []string {
-	lines := []string{doctorRow(t, "Spotify Desktop", formatSpotifyStatus(t, running))}
+	lines := []string{doctorRow(t, i18n.T("ui.status.label_spotify"), formatSpotifyStatus(t, running))}
 	for _, chunk := range wrapVisible(SanitizeText(path), doctorMaxPathCols) {
 		lines = append(lines, doctorSubLine(t.Muted(chunk)))
 	}
@@ -220,11 +225,11 @@ func formatDoctorSpotifyLines(t Theme, running bool, path string) []string {
 }
 
 func formatDoctorDataDirLines(t Theme, dir string, writable bool) []string {
-	status := t.Amber("▲ только чтение (резерв)")
+	status := t.Amber(i18n.T("ui.doctor.datadir_readonly"))
 	if writable {
-		status = "✅ " + t.Secondary("доступен для записи")
+		status = "✅ " + t.Secondary(i18n.T("ui.doctor.datadir_writable"))
 	}
-	lines := []string{doctorRow(t, "Каталог данных", status)}
+	lines := []string{doctorRow(t, i18n.T("ui.doctor.label_datadir"), status)}
 	for _, chunk := range wrapVisible(SanitizeText(dir), doctorMaxPathCols) {
 		lines = append(lines, doctorSubLine(t.Muted(chunk)))
 	}
@@ -232,10 +237,16 @@ func formatDoctorDataDirLines(t Theme, dir string, writable bool) []string {
 }
 
 func formatDoctorUpdateLines(t Theme, r doctor.Report) []string {
+	label := i18n.T("ui.doctor.label_updates")
 	if r.UpdateAvailable {
 		ver := SanitizeText(r.LatestVersion)
+		prefixWidth := VisibleWidth(i18n.Tf("ui.doctor.update_available", ""))
+		maxVer := doctorMaxValueCols - prefixWidth
+		if maxVer < 0 {
+			maxVer = 0
+		}
 		lines := []string{
-			doctorRow(t, "Обновления", t.Amber("▲ Доступна "+fitVisible(ver, doctorMaxValueCols-11))),
+			doctorRow(t, label, t.Amber(i18n.Tf("ui.doctor.update_available", fitVisible(ver, maxVer)))),
 		}
 		if url := SanitizeText(r.ReleaseURL); url != "" {
 			for _, chunk := range wrapVisible(url, doctorMaxPathCols) {
@@ -246,7 +257,7 @@ func formatDoctorUpdateLines(t Theme, r doctor.Report) []string {
 	}
 	if r.UpdateCheckErr != "" {
 		lines := []string{
-			doctorRow(t, "Обновления", t.Muted("— Не удалось проверить")),
+			doctorRow(t, label, t.Muted(i18n.T("ui.doctor.update_err"))),
 		}
 		errMsg := shortDoctorErr(r.UpdateCheckErr)
 		for _, chunk := range wrapVisible(errMsg, doctorMaxPathCols) {
@@ -259,17 +270,17 @@ func formatDoctorUpdateLines(t Theme, r doctor.Report) []string {
 		if ver == "" {
 			ver = SanitizeText(r.LatestVersion)
 		}
-		label := "Актуальная версия (" + ver + ")"
-		if VisibleWidth("✅ "+label) <= doctorMaxValueCols {
-			return []string{doctorRow(t, "Обновления", "✅ "+t.Green(label))}
+		curLabel := i18n.Tf("ui.doctor.update_current_ver", ver)
+		if VisibleWidth("✅ "+curLabel) <= doctorMaxValueCols {
+			return []string{doctorRow(t, label, "✅ "+t.Green(curLabel))}
 		}
-		lines := []string{doctorRow(t, "Обновления", "✅ "+t.Green("Актуальная версия"))}
+		lines := []string{doctorRow(t, label, "✅ "+t.Green(i18n.T("ui.doctor.update_current")))}
 		for _, chunk := range wrapVisible(ver, doctorMaxPathCols) {
 			lines = append(lines, doctorSubLine(t.Green(chunk)))
 		}
 		return lines
 	}
-	return []string{doctorRow(t, "Обновления", t.Muted("— Не проверялось"))}
+	return []string{doctorRow(t, label, t.Muted(i18n.T("ui.doctor.update_none")))}
 }
 
 func shortDoctorErr(s string) string {

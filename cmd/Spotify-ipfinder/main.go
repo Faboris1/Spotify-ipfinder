@@ -21,6 +21,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/sources"
 	"github.com/Faboris1/Spotify-ipfinder/internal/spotify"
@@ -30,7 +31,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
 )
 
-var appVersion = "2.0.1"
+var appVersion = "2.1.0"
 
 var errEmptyState = errors.New("empty state")
 
@@ -71,6 +72,7 @@ type config struct {
 	Timeout              time.Duration
 	MinPass              int
 	NoColor              bool
+	Lang                 string
 	Version              bool
 	KeepBackups          int
 	ElevatedApply        string
@@ -85,6 +87,7 @@ type stage1Func func(ctx context.Context, ips []string, onProgress func(done, to
 type fullCheckFunc func(ctx context.Context, aliveIPs []string, checks []domains.DomainCheck, onProgress func(done, total int)) ([]probe.IPResult, error)
 type runStepFunc func(ctx context.Context, out io.Writer, t ui.Theme, label string, work func(ctx context.Context, rep ui.StepReporter) (ui.StepOutcome, error)) error
 type runMenuFunc func(ctx context.Context, in io.Reader, out io.Writer, t ui.Theme, appName, version, statusLine string, items []ui.MenuItem) (string, error)
+type runLangPickerFunc func(ctx context.Context, in io.Reader, out io.Writer, t ui.Theme, appName, version string) (i18n.Lang, error)
 type runSelectIPFunc func(ctx context.Context, in io.Reader, out io.Writer, t ui.Theme, rows []ui.TableRow, totalDomains int) (int, error)
 type runConfirmFunc func(ctx context.Context, in io.Reader, out io.Writer, t ui.Theme, prompt string, defaultYes bool) (bool, error)
 type runWatchUIFunc func(ctx context.Context, in io.Reader, out io.Writer, t ui.Theme, snapFn func() watchdog.Snapshot, onAction func(string)) error
@@ -93,7 +96,10 @@ type deps struct {
 	baseDir             string
 	hostsPath           string
 	theme               ui.Theme
+	lang                string
+	explicitLang        bool
 	configLoadErr       error
+	saveConfig          func(string, appcfg.Config) error
 	isStandalone        func() bool
 	isInputTTY          func() bool
 	isAdmin             func() bool
@@ -111,6 +117,7 @@ type deps struct {
 	checkSingleIP       func(ctx context.Context, ip string, checks []domains.DomainCheck) (probe.IPResult, error)
 	runStep             runStepFunc
 	runMenu             runMenuFunc
+	runLangPicker       runLangPickerFunc
 	runSelectIP         runSelectIPFunc
 	runConfirm          runConfirmFunc
 	runWatchUI          runWatchUIFunc
@@ -188,6 +195,15 @@ func defaultDeps(cfg config) deps {
 	return defaultDepsWithConfig(cfg, appcfg.Default().Normalize(), resolveBaseDir(), nil)
 }
 
+func resolveActiveLang(cfg config, explicit map[string]bool, appCfg appcfg.Config) i18n.Lang {
+	if explicit["lang"] || cfg.Lang != "" {
+		if l, ok := i18n.Parse(cfg.Lang); ok {
+			return l
+		}
+	}
+	return appCfg.EffectiveLang()
+}
+
 func defaultDepsWithConfig(cfg config, appCfg appcfg.Config, dataDir string, configLoadErr error) deps {
 	hostsPath := cfg.HostsPath
 	if hostsPath == "" {
@@ -195,8 +211,8 @@ func defaultDepsWithConfig(cfg config, appCfg appcfg.Config, dataDir string, con
 	}
 	return deps{
 		baseDir: dataDir, hostsPath: hostsPath, theme: ui.NewTheme(os.Stdout, cfg.NoColor),
-		configLoadErr: configLoadErr,
-		isStandalone:  ui.IsStandaloneConsole, isInputTTY: func() bool { return ui.IsTTY(os.Stdin) },
+		lang: cfg.Lang, configLoadErr: configLoadErr, saveConfig: appcfg.Save,
+		isStandalone: ui.IsStandaloneConsole, isInputTTY: func() bool { return ui.IsTTY(os.Stdin) },
 		isAdmin: elevate.IsAdmin, relaunchAdmin: elevate.RelaunchElevated,
 		relaunchWithArgs: elevate.RelaunchElevatedWithArgs, runElevatedWait: elevate.RunElevatedWait,
 		runElevatedWaitCtx: elevate.RunElevatedWaitCtx,
@@ -211,7 +227,8 @@ func defaultDepsWithConfig(cfg config, appCfg appcfg.Config, dataDir string, con
 		checkSingleIP: func(ctx context.Context, ip string, checks []domains.DomainCheck) (probe.IPResult, error) {
 			return makeProber(cfg, nil, nil).CheckSingleIP(ctx, ip, checks)
 		},
-		runStep: ui.RunStep, runMenu: ui.RunMenu, runSelectIP: ui.RunSelectIP, runConfirm: ui.RunConfirm, runWatchUI: ui.RunWatchDashboard,
+		runStep: ui.RunStep, runMenu: ui.RunMenu, runLangPicker: ui.RunLanguagePicker,
+		runSelectIP: ui.RunSelectIP, runConfirm: ui.RunConfirm, runWatchUI: ui.RunWatchDashboard,
 		saveIPs: storage.SaveIPs, writeResults: storage.WriteResults, saveResultsJSON: storage.SaveResultsJSON, loadResultsJSON: storage.LoadResultsJSON,
 		updateHosts: hosts.Update, updateHostsOpts: hosts.UpdateWithOptions,
 		removeManaged: hosts.RemoveManaged, removeManagedResult: hosts.RemoveManagedWithResult,
@@ -229,41 +246,41 @@ func defaultDepsWithConfig(cfg config, appCfg appcfg.Config, dataDir string, con
 
 func validateModeConflicts(cfg config) error {
 	if cfg.Autostart != "" && cfg.Autostart != "install" && cfg.Autostart != "uninstall" {
-		return fmt.Errorf("--autostart принимает только install или uninstall (получено %q)", cfg.Autostart)
+		return errors.New(i18n.Tf("cli.err.flag_autostart", cfg.Autostart))
 	}
 	if countElevatedModes(cfg) > 1 {
-		return errors.New("указано несколько флагов --elevated-*")
+		return errors.New(i18n.T("cli.err.flag_multi_elevated"))
 	}
 	if cfg.Version && (hasNonVersionActionFlag(cfg) || cfg.Auto || cfg.Prune || cfg.ExtraCDN || cfg.RestartSpotify || cfg.DryRun || hasElevatedFlag(cfg)) {
-		return errors.New("--version нельзя сочетать с другими режимами")
+		return errors.New(i18n.T("cli.err.flag_version_mix"))
 	}
 	if cfg.Doctor && (cfg.ExtraCDN || cfg.RestartSpotify) {
-		return errors.New("--doctor нельзя сочетать с --extra-cdn или --restart-spotify")
+		return errors.New(i18n.T("cli.err.flag_doctor_mix"))
 	}
 	if cfg.Remove && cfg.ExtraCDN {
-		return errors.New("--remove нельзя сочетать с --extra-cdn")
+		return errors.New(i18n.T("cli.err.flag_remove_mix"))
 	}
 	return validateActionCombinations(cfg)
 }
 
 func validateActionCombinations(cfg config) error {
 	if cfg.Status && (cfg.Check || cfg.Apply || cfg.Auto || cfg.Restore || cfg.Prune || cfg.Remove || cfg.Pick != "" || cfg.Doctor || cfg.Watch || cfg.Tray || cfg.Autostart != "") {
-		return errors.New("--status нельзя сочетать с другими режимами")
+		return errors.New(i18n.T("cli.err.flag_status_mix"))
 	}
 	if cfg.Apply && (cfg.Check || cfg.Restore || cfg.Remove || cfg.Pick != "" || cfg.Doctor || cfg.Watch || cfg.Tray || cfg.Autostart != "") {
-		return errors.New("--apply нельзя сочетать с другими режимами")
+		return errors.New(i18n.T("cli.err.flag_apply_mix"))
 	}
 	if cfg.Restore && (cfg.Check || cfg.Auto || cfg.Prune || cfg.ExtraCDN || cfg.Remove || cfg.Pick != "" || cfg.Doctor || cfg.Watch || cfg.Tray || cfg.Autostart != "") {
-		return errors.New("--restore нельзя сочетать с --check, --auto, --prune, --extra-cdn или другими режимами")
+		return errors.New(i18n.T("cli.err.flag_restore_mix"))
 	}
 	if cfg.Check && (cfg.Auto || cfg.Prune || cfg.Remove || cfg.Pick != "" || cfg.Doctor || cfg.Watch || cfg.Tray || cfg.Autostart != "") {
-		return errors.New("--check нельзя сочетать с --auto, --prune или другими режимами")
+		return errors.New(i18n.T("cli.err.flag_check_mix"))
 	}
 	if countExtraModes(cfg) > 1 {
-		return errors.New("указано несколько несовместимых режимов запуска")
+		return errors.New(i18n.T("cli.err.flag_multi_modes"))
 	}
 	if countExtraModes(cfg) > 0 && (cfg.Auto || cfg.Prune) {
-		return errors.New("--auto и --prune нельзя сочетать с выбранным режимом")
+		return errors.New(i18n.T("cli.err.flag_auto_prune_mix"))
 	}
 	return nil
 }
@@ -289,14 +306,19 @@ func countExtraModes(cfg config) int {
 }
 
 func validateConfigBasic(cfg config) error {
+	if cfg.Lang != "" {
+		if _, ok := i18n.Parse(cfg.Lang); !ok {
+			return errors.New(i18n.Tf("cli.err.flag_lang", cfg.Lang))
+		}
+	}
 	if cfg.Concurrency < 1 || cfg.Concurrency > maxConcurrency {
-		return fmt.Errorf("--concurrency должен быть в диапазоне 1..%d (получено %d)", maxConcurrency, cfg.Concurrency)
+		return errors.New(i18n.Tf("cli.err.flag_concurrency", maxConcurrency, cfg.Concurrency))
 	}
 	if cfg.Timeout <= 0 {
-		return fmt.Errorf("--timeout должен быть > 0 (получено %s)", cfg.Timeout)
+		return errors.New(i18n.Tf("cli.err.flag_timeout", cfg.Timeout))
 	}
 	if cfg.MinPass < 1 {
-		return fmt.Errorf("--min-pass должен быть >= 1 (получено %d)", cfg.MinPass)
+		return errors.New(i18n.Tf("cli.err.flag_min_pass", cfg.MinPass))
 	}
 	if err := validateModeConflicts(cfg); err != nil {
 		return err
@@ -313,7 +335,7 @@ func validateMinPass(cfg config) error {
 	skipMax := cfg.Restore || cfg.Version || cfg.Status || cfg.Doctor || cfg.Remove || cfg.Autostart != "" || cfg.Tray || cfg.Watch || cfg.Pick != "" || hasElevatedFlag(cfg)
 	maxPass := len(domains.DefaultDomains(cfg.ExtraCDN))
 	if !skipMax && cfg.MinPass > maxPass {
-		return fmt.Errorf("--min-pass (%d) не может превышать число доменов (%d)", cfg.MinPass, maxPass)
+		return errors.New(i18n.Tf("cli.err.flag_min_pass_max", cfg.MinPass, maxPass))
 	}
 	return nil
 }
@@ -351,6 +373,7 @@ func registerFlags(fs *flag.FlagSet, cfg *config) {
 	fs.DurationVar(&cfg.Timeout, "timeout", defaultTimeout, "таймаут одного запроса (> 0)")
 	fs.IntVar(&cfg.MinPass, "min-pass", defaultMinPass, "минимум прошедших доменов для статуса РАБОТАЕТ (>= 1)")
 	fs.BoolVar(&cfg.NoColor, "no-color", false, "отключить цвета и анимации в консоли")
+	fs.StringVar(&cfg.Lang, "lang", "", "язык интерфейса: ru или en")
 	fs.BoolVar(&cfg.Version, "version", false, "показать версию и выйти")
 	fs.StringVar(&cfg.ElevatedApply, "elevated-apply", "", "")
 	fs.StringVar(&cfg.ElevatedRemove, "elevated-remove", "", "")
@@ -374,7 +397,7 @@ func parseFlagsRaw(args []string, stderr io.Writer) (config, map[string]bool, er
 		return config{}, nil, err
 	}
 	if fs.NArg() > 0 {
-		return config{}, nil, fmt.Errorf("неожиданные аргументы: %s", strings.Join(fs.Args(), " "))
+		return config{}, nil, errors.New(i18n.Tf("cli.err.flag_unexpected", strings.Join(fs.Args(), " ")))
 	}
 	explicit := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
@@ -413,6 +436,13 @@ func appendBoolFlag(args []string, explicit map[string]bool, name string, val bo
 	return args
 }
 
+func appendLangFlag(args []string, cfg config, explicit map[string]bool) []string {
+	if explicit["lang"] || cfg.Lang != "" {
+		return append(args, "--lang", cfg.Lang)
+	}
+	return args
+}
+
 func buildForwardArgs(cfg config, explicit map[string]bool, actionFlag string) []string {
 	var args []string
 	if actionFlag != "" {
@@ -423,6 +453,7 @@ func buildForwardArgs(cfg config, explicit map[string]bool, actionFlag string) [
 	args = appendBoolFlag(args, explicit, "no-color", cfg.NoColor)
 	args = appendBoolFlag(args, explicit, "restart-spotify", cfg.RestartSpotify)
 	args = appendBoolFlag(args, explicit, "dry-run", cfg.DryRun)
+	args = appendLangFlag(args, cfg, explicit)
 	if cfg.DataDir != "" {
 		args = append(args, "--data-dir", cfg.DataDir)
 	}
@@ -461,13 +492,13 @@ func buildStatusInfo(d deps) (ui.StatusInfo, error, error) {
 
 func formatHeaderStatus(info ui.StatusInfo) string {
 	if !info.Active {
-		return "hosts: стандартный · Обложки не настроены"
+		return i18n.T("ui.header.default")
 	}
-	cover := "Обложки —"
+	cover := i18n.T("ui.header.covers_off")
 	if info.HasLikedCover {
-		cover = "Обложки ✅"
+		cover = i18n.T("ui.header.covers_on")
 	}
-	return fmt.Sprintf("Активен: %s · %d доменов · %s", info.IP, info.DomainCount, cover)
+	return i18n.Tf("ui.header.active", info.IP, info.DomainCount, cover)
 }
 
 func formatElapsed(d time.Duration) string { return d.Round(time.Millisecond).String() }
@@ -493,6 +524,9 @@ func runWithConfig(ctx context.Context, cfg config, d deps) (int, bool) {
 }
 
 func runWithAppConfig(ctx context.Context, cfg config, explicit map[string]bool, appCfg appcfg.Config, d deps) (int, bool) {
+	if explicit["lang"] || appCfg.Language != "" {
+		i18n.Set(resolveActiveLang(cfg, explicit, appCfg))
+	}
 	start := d.now()
 	if cfg.NoColor {
 		d.theme = ui.Theme{}
@@ -522,11 +556,11 @@ func runStatusCommand(d deps) int {
 	ui.RenderStatus(d.stdout, d.theme, info)
 	code := 0
 	if statusErr != nil {
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Ошибка чтения hosts: %v", statusErr))
+		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.err.hosts_read", statusErr))
 		code = 1
 	}
 	if loadErr != nil {
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Ошибка чтения %s: %v", ipsFileName, loadErr))
+		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.err.ips_read", ipsFileName, loadErr))
 		code = 1
 	}
 	return code
@@ -537,7 +571,7 @@ func runConsoleMode(ctx context.Context, cfg config, explicit map[string]bool, a
 		return runStatusCommand(d), false
 	}
 	if !hasActionFlag(cfg) && d.isInputTTY() {
-		return runHomeMenu(ctx, cfg, explicit, d)
+		return runHomeMenu(ctx, cfg, explicit, appCfg, d)
 	}
 	info, _, _ := buildStatusInfo(d)
 	ui.RenderHeader(d.stdout, d.theme, appName, "v"+appVersion, formatHeaderStatus(info))
@@ -562,7 +596,7 @@ func run(ctx context.Context, args []string, d deps) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		fmt.Fprintf(d.stderr, "Ошибка параметров: %v\n", err)
+		fmt.Fprint(d.stderr, i18n.Tf("cli.err.params", err))
 		return 2
 	}
 	code, _ := runWithAppConfig(ctx, cfg, explicit, appcfg.Default().Normalize(), d)
@@ -591,7 +625,7 @@ func main() {
 		if errors.Is(err, flag.ErrHelp) {
 			os.Exit(0)
 		}
-		fmt.Fprintf(os.Stderr, "Ошибка параметров: %v\n", err)
+		fmt.Fprint(os.Stderr, i18n.Tf("cli.err.params", err))
 		os.Exit(2)
 	}
 	if handled, code := dispatchElevated(cfg); handled {
@@ -602,17 +636,19 @@ func main() {
 	allowCreate := !isReadOnlyMode(cfg) && hasActionFlag(cfg)
 	dataDir := appcfg.ResolveDataDir(cfg.DataDir, allowCreate)
 	appCfg, loadErr := appcfg.Load(filepath.Join(dataDir, configFileName), allowCreate)
+	i18n.Set(resolveActiveLang(cfg, explicit, appCfg))
 	if loadErr != nil {
-		fmt.Fprintf(os.Stderr, "Предупреждение config.json: %v\n", loadErr)
+		fmt.Fprint(os.Stderr, i18n.Tf("cli.err.config_warn", loadErr))
 	}
 	cfg = applyAppConfigDefaults(cfg, explicit, appCfg)
 	if err := validateConfig(cfg); err != nil {
 		stop()
 		restoreConsole()
-		fmt.Fprintf(os.Stderr, "Ошибка параметров: %v\n", err)
+		fmt.Fprint(os.Stderr, i18n.Tf("cli.err.params", err))
 		os.Exit(2)
 	}
 	d := defaultDepsWithConfig(cfg, appCfg, dataDir, loadErr)
+	d.explicitLang = explicit["lang"]
 	code, skipPause := runWithAppConfig(ctx, cfg, explicit, appCfg, d)
 	if !skipPause {
 		maybePauseOnExit(d, cfg)

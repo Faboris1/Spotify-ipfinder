@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
 )
 
@@ -17,8 +18,6 @@ const (
 	watchTickInterval = time.Second
 	watchMaxEvents    = 6
 	watchSparkWidth   = 18
-	watchCardTitle    = "Spotify Watchdog"
-	watchHotkeyFooter = "r проверить · l быстрый тест · p пауза · s Spotify · q выход"
 	watchCardInner    = tableInnerWidth - 2 // 60 visible columns between "│ " and " │"
 )
 
@@ -228,7 +227,7 @@ func RunWatchDashboard(
 
 func renderWatchCard(t Theme, s watchdog.Snapshot, now time.Time, showFooter bool) string {
 	var b strings.Builder
-	writeBoxTop(&b, t, watchCardTitle, tableInnerWidth)
+	writeBoxTop(&b, t, i18n.T("ui.watch.title"), tableInnerWidth)
 	writeCardLine(&b, t, formatWatchStatusRow(t, s))
 	writeCardLine(&b, t, formatWatchPingRow(t, s))
 	writeCardLine(&b, t, formatWatchScheduleRow(t, s, now))
@@ -249,7 +248,7 @@ func renderWatchCard(t Theme, s watchdog.Snapshot, now time.Time, showFooter boo
 	}
 	writeBoxBottom(&b, t, tableInnerWidth)
 	if showFooter {
-		b.WriteString(t.Muted(textIndent + watchHotkeyFooter))
+		b.WriteString(t.Muted(textIndent + i18n.T("ui.watch.footer")))
 		b.WriteByte('\n')
 	}
 	return b.String()
@@ -269,9 +268,10 @@ func formatWatchStatusRow(t Theme, s watchdog.Snapshot) string {
 	if s.ActiveIP != "" {
 		ip = s.ActiveIP
 	}
-	cover := t.Muted("Обложки —")
+	coverLabel := i18n.T("ui.watch.covers")
+	cover := t.Muted(coverLabel + " —")
 	if s.HasCovers {
-		cover = t.Secondary("Обложки ") + "✅"
+		cover = t.Secondary(coverLabel+" ") + "✅"
 	}
 	left := badge + "  " + t.BoldWhite(fitVisible(ip, 18))
 	gap := watchCardInner - VisibleWidth(left) - VisibleWidth(cover)
@@ -284,42 +284,42 @@ func formatWatchStatusRow(t Theme, s watchdog.Snapshot) string {
 func formatWatchStateBadge(t Theme, st watchdog.State) string {
 	switch st {
 	case watchdog.StateOK:
-		return t.Green("●") + " " + t.Green("Работает")
+		return t.Green("●") + " " + t.Green(i18n.T("ui.watch.state_ok"))
 	case watchdog.StateScanning:
-		return t.BrightGreen("●") + " " + t.BrightGreen("Сканирование")
+		return t.BrightGreen("●") + " " + t.BrightGreen(i18n.T("ui.watch.state_scanning"))
 	case watchdog.StateSuspect:
-		return t.Amber("▲") + " " + t.Amber("Подозрение")
+		return t.Amber("▲") + " " + t.Amber(i18n.T("ui.watch.state_suspect"))
 	case watchdog.StateNeedsApply:
-		return t.Amber("▲") + " " + t.Amber("Ожидает")
+		return t.Amber("▲") + " " + t.Amber(i18n.T("ui.watch.state_pending"))
 	case watchdog.StateOffline:
-		return t.Muted("○ Нет сети")
+		return t.Muted("○ " + i18n.T("ui.watch.state_offline"))
 	case watchdog.StatePaused:
-		return t.Muted("— Пауза")
+		return t.Muted("— " + i18n.T("ui.watch.state_paused"))
 	case watchdog.StateCooldown:
-		return t.Secondary("○ Ожидание")
+		return t.Secondary("○ " + i18n.T("ui.watch.state_cooldown"))
 	case watchdog.StateError:
-		return t.Red("✖ Ошибка")
+		return t.Red("✖ " + i18n.T("ui.watch.state_error"))
 	default:
-		return t.Secondary("○ Запуск")
+		return t.Secondary("○ " + i18n.T("ui.watch.state_starting"))
 	}
 }
 
 func formatWatchPingRow(t Theme, s watchdog.Snapshot) string {
 	pingStr := t.Muted("—")
 	if s.LastPingMs > 0 {
-		pingStr = t.renderFG(pingMsColor(s.LastPingMs), false, fmt.Sprintf("%d мс", s.LastPingMs))
+		pingStr = t.renderFG(pingMsColor(s.LastPingMs), false, i18n.Tf("ui.latency.ms", s.LastPingMs))
 	}
 	spark := RenderSparkline(t, s.PingHistory, watchSparkWidth)
-	return t.Muted("Пинг: ") + pingStr + "  " + spark
+	return t.Muted(i18n.T("ui.watch.label_ping")) + pingStr + "  " + spark
 }
 
 func formatWatchScheduleRow(t Theme, s watchdog.Snapshot, now time.Time) string {
 	nextText := formatWatchCountdown(s, now)
-	line := t.Muted("Проверка: ") + t.Secondary(nextText)
+	line := t.Muted(i18n.T("ui.watch.label_check")) + t.Secondary(nextText)
 	if s.Failures > 0 {
-		failLabel := fmt.Sprintf("Сбоев: %d", s.Failures)
+		failLabel := i18n.Tf("ui.watch.failures", s.Failures)
 		if s.FailThreshold > 0 {
-			failLabel = fmt.Sprintf("Сбоев: %d/%d", s.Failures, s.FailThreshold)
+			failLabel = i18n.Tf("ui.watch.failures_of", s.Failures, s.FailThreshold)
 		}
 		failStyled := t.Amber(failLabel)
 		gap := watchCardInner - VisibleWidth(line) - VisibleWidth(failStyled)
@@ -333,30 +333,30 @@ func formatWatchScheduleRow(t Theme, s watchdog.Snapshot, now time.Time) string 
 
 func formatWatchCountdown(s watchdog.Snapshot, now time.Time) string {
 	if s.ManualPaused || s.State == watchdog.StatePaused {
-		return "на паузе"
+		return i18n.T("ui.watch.paused")
 	}
 	if s.NextCheckAt.IsZero() {
 		return "—"
 	}
 	diff := s.NextCheckAt.Sub(now)
 	if diff <= 0 {
-		return "сейчас"
+		return i18n.T("ui.watch.now")
 	}
 	sec := int(diff.Round(time.Second).Seconds())
 	if sec < 60 {
-		return fmt.Sprintf("через %dс", sec)
+		return i18n.Tf("ui.watch.in_sec", sec)
 	}
 	min := sec / 60
 	rem := sec % 60
 	if rem == 0 {
-		return fmt.Sprintf("через %dм", min)
+		return i18n.Tf("ui.watch.in_min", min)
 	}
-	return fmt.Sprintf("через %dм %dс", min, rem)
+	return i18n.Tf("ui.watch.in_min_sec", min, rem)
 }
 
 func formatWatchPendingRow(t Theme, p *watchdog.PendingApply) string {
 	ip := SanitizeText(p.IP)
-	txt := fmt.Sprintf("Ожидает применения: %s (%d/%d)", ip, p.PassedCount, p.TotalDomains)
+	txt := i18n.Tf("ui.watch.pending_apply", ip, p.PassedCount, p.TotalDomains)
 	return t.Amber("▲ " + fitVisible(txt, watchCardInner-2))
 }
 

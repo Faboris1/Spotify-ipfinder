@@ -12,6 +12,7 @@ import (
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/doctor"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
 )
 
@@ -520,8 +521,8 @@ func TestSanitizeTextAndMenuFooter(t *testing.T) {
 	}
 
 	mm := newMenuModel(Theme{Color: false}, "App", "v2.0.1", "ok", []MenuItem{{Key: "1", Title: "One"}})
-	if !strings.Contains(mm.View(), "1–5 быстрый выбор") {
-		t.Fatalf("expected updated menu footer '1–5 быстрый выбор', got:\n%s", mm.View())
+	if !strings.Contains(mm.View(), "1–6 быстрый выбор") {
+		t.Fatalf("expected updated menu footer '1–6 быстрый выбор', got:\n%s", mm.View())
 	}
 
 	if got := wrapVisible("", 10); got != nil {
@@ -543,7 +544,7 @@ func TestRunWatchDashboardAnimatedQuit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("animated dashboard quit failed: %v", err)
 	}
-	if !strings.Contains(StripANSI(buf.String()), watchCardTitle) {
+	if !strings.Contains(StripANSI(buf.String()), i18n.T("ui.watch.title")) {
 		t.Errorf("expected dashboard card in output: %q", StripANSI(buf.String()))
 	}
 }

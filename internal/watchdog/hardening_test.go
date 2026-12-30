@@ -15,6 +15,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/config"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 )
@@ -466,5 +467,173 @@ func TestOnEventFiresWhenNotificationsDisabledOutsideLock(t *testing.T) {
 	h.svc.FullScanAndApply(context.Background(), "watchdog", false, true)
 	if count.Load() == 0 {
 		t.Fatal("expected OnEvent called even when NotificationsEnabled=false")
+	}
+}
+
+func TestSetLanguagePersistenceAndCorruptGuard(t *testing.T) {
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
+
+	h := newHarness(t, nil)
+	var gotEvents []Event
+	h.svc.d.OnEvent = func(ev Event) { gotEvents = append(gotEvents, ev) }
+
+	h.svc.SetLanguage(i18n.Lang("EN-US"))
+	if i18n.Current() != i18n.LangEN {
+		t.Fatalf("expected active lang en, got %s", i18n.Current())
+	}
+	h.mu.Lock()
+	saves := h.saveCfgCalls
+	savedLang := h.lastCfg.Language
+	updates := len(h.updates)
+	h.mu.Unlock()
+	if saves != 1 || savedLang != string(i18n.LangEN) || updates == 0 {
+		t.Fatalf("unexpected persistence/update: saves=%d lang=%q updates=%d", saves, savedLang, updates)
+	}
+	if !hasEvent(gotEvents, eventInfo, i18n.Forf(i18n.LangEN, "ui.lang.saved", i18n.DisplayName(i18n.LangEN))) {
+		t.Fatalf("expected localized EN language event, got %+v", gotEvents)
+	}
+
+	// Unknown language normalizes to RU.
+	h.svc.SetLanguage(i18n.Lang("xx"))
+	if i18n.Current() != i18n.LangRU || h.lastCfg.Language != string(i18n.LangRU) {
+		t.Fatalf("expected unknown lang normalized to ru, active=%s saved=%q", i18n.Current(), h.lastCfg.Language)
+	}
+
+	// ConfigCorrupt blocks SaveConfig while still switching active language & emitting warning.
+	h2 := newHarness(t, nil)
+	var corruptEvents []Event
+	h2.svc.d.ConfigCorrupt = true
+	h2.svc.d.OnEvent = func(ev Event) { corruptEvents = append(corruptEvents, ev) }
+	h2.svc.SetLanguage(i18n.LangEN)
+	if h2.saveCfgCalls != 0 {
+		t.Fatalf("expected SaveConfig blocked when ConfigCorrupt=true, got %d", h2.saveCfgCalls)
+	}
+	if i18n.Current() != i18n.LangEN {
+		t.Fatalf("expected active lang updated to en even when ConfigCorrupt=true, got %s", i18n.Current())
+	}
+	if !hasEvent(corruptEvents, eventWarn, i18n.For(i18n.LangEN, "watchdog.event_config_corrupt")) {
+		t.Fatalf("expected EN corrupt config warning, got %+v", corruptEvents)
+	}
+}
+
+func TestToggleLanguageAtomic(t *testing.T) {
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
+	h := newHarness(t, nil)
+	i18n.Set(i18n.LangRU)
+
+	if got := h.svc.ToggleLanguage(); got != i18n.LangEN || i18n.Current() != i18n.LangEN {
+		t.Fatalf("first toggle: got=%s current=%s", got, i18n.Current())
+	}
+	if got := h.svc.ToggleLanguage(); got != i18n.LangRU || i18n.Current() != i18n.LangRU {
+		t.Fatalf("second toggle: got=%s current=%s", got, i18n.Current())
+	}
+
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = h.svc.ToggleLanguage()
+		}()
+	}
+	wg.Wait()
+	h.svc.mu.Lock()
+	cfgLang := h.svc.cfg.Language
+	h.svc.mu.Unlock()
+	if cfgLang != string(i18n.Current()) {
+		t.Fatalf("concurrent toggle desync: cfg.Language=%q active=%q", cfgLang, i18n.Current())
+	}
+}
+
+func TestLocalizedStatusEventsAndNotifications(t *testing.T) {
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
+
+	for _, lang := range []i18n.Lang{i18n.LangRU, i18n.LangEN} {
+		t.Run(string(lang), func(t *testing.T) {
+			h := newHarness(t, nil)
+			i18n.Set(lang)
+			var gotEvents []Event
+			var gotTitles []string
+			var gotMsgs []string
+			h.svc.d.OnEvent = func(ev Event) { gotEvents = append(gotEvents, ev) }
+			h.svc.d.OnNotify = func(title, msg string) {
+				gotTitles = append(gotTitles, title)
+				gotMsgs = append(gotMsgs, msg)
+			}
+
+			// Initial disabled status in requested language.
+			cfg := config.Default()
+			cfg.Watchdog.Enabled = false
+			disabled := NewService(Deps{
+				Config:     cfg,
+				Prober:     &fakeProber{},
+				IsAdmin:    func() bool { return false },
+				ReadStatus: func(string, string) (hosts.Status, error) { return hosts.Status{}, nil },
+			})
+			if got, want := disabled.Snapshot().StatusText, i18n.For(lang, "watchdog.status_disabled"); got != want {
+				t.Fatalf("disabled status: got %q want %q", got, want)
+			}
+
+			// Pass -> OK status + recovered event.
+			ctx := context.Background()
+			h.wd.Tick(ctx)
+			wantOK := i18n.Forf(lang, "watchdog.status_ok", "1.1.1.1", 25)
+			if got := h.svc.Snapshot().StatusText; got != wantOK {
+				t.Fatalf("OK status: got %q want %q", got, wantOK)
+			}
+			if !hasEvent(gotEvents, eventOK, i18n.Forf(lang, "watchdog.event_recovered", "1.1.1.1")) {
+				t.Fatalf("missing recovered event: %+v", gotEvents)
+			}
+
+			// Offline -> offline status + offline event.
+			h.clock.Advance(60 * time.Second)
+			h.prober.lightOK = false
+			h.prober.online = false
+			h.wd.Tick(ctx)
+			if got, want := h.svc.Snapshot().StatusText, i18n.For(lang, "watchdog.status_offline"); got != want {
+				t.Fatalf("offline status: got %q want %q", got, want)
+			}
+			if !hasEvent(gotEvents, eventWarn, i18n.For(lang, "watchdog.event_offline")) {
+				t.Fatalf("missing offline event: %+v", gotEvents)
+			}
+
+			// Suspect -> suspect status.
+			h.clock.Advance(30 * time.Second)
+			h.prober.online = true
+			h.wd.Tick(ctx)
+			if got, want := h.svc.Snapshot().StatusText, i18n.Forf(lang, "watchdog.status_suspect", 1, 3); got != want {
+				t.Fatalf("suspect status: got %q want %q", got, want)
+			}
+
+			// Pending apply notification title & body.
+			h.isAdmin = false
+			h.loadedIPs = []string{"4.4.4.4"}
+			h.prober.stage1Alive = []string{"4.4.4.4"}
+			h.prober.fullResults = []probe.IPResult{goodResult("4.4.4.4")}
+			sum := h.svc.FullScanAndApply(ctx, "watchdog", false, true)
+			wantNotifyPending := i18n.Forf(lang, "watchdog.notify_pending", "4.4.4.4", 2, 2)
+			if sum.Message != i18n.For(lang, "watchdog.msg_needs_admin_confirm") {
+				t.Fatalf("pending msg: got %q", sum.Message)
+			}
+			if !slices.Contains(gotTitles, i18n.For(lang, "watchdog.notify_title")) || !slices.Contains(gotMsgs, wantNotifyPending) {
+				t.Fatalf("missing pending notification: titles=%v msgs=%v", gotTitles, gotMsgs)
+			}
+
+			// Update notification title & body.
+			h.updateInfo = UpdateInfo{LatestTag: "v9.9.9", Available: true}
+			if _, err := h.svc.CheckForUpdate(ctx); err != nil {
+				t.Fatalf("CheckForUpdate: %v", err)
+			}
+			wantNotifyUpdate := i18n.Forf(lang, "watchdog.notify_update", "v9.9.9")
+			if !slices.Contains(gotMsgs, wantNotifyUpdate) {
+				t.Fatalf("missing update notification %q in %v", wantNotifyUpdate, gotMsgs)
+			}
+
+			// Localized sentinel error.
+			err := h.svc.RemoveHosts(ctx, false)
+			if !errors.Is(err, errNeedsAdmin) || err.Error() != i18n.For(lang, "watchdog.err_needs_admin") {
+				t.Fatalf("errNeedsAdmin: got %v (%q)", err, err.Error())
+			}
+		})
 	}
 }

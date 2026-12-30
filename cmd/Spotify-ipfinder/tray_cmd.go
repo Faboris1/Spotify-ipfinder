@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/autostart"
 	appcfg "github.com/Faboris1/Spotify-ipfinder/internal/config"
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/tray"
 	"github.com/Faboris1/Spotify-ipfinder/internal/ui"
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
@@ -80,19 +82,35 @@ func openRotatingLog(path string, maxSize int64) (*rotatingLog, error) {
 	return &rotatingLog{path: path, maxSize: maxSize, file: f, size: size}, nil
 }
 
+func checkBackupRegularOrAbsent(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("лог-файл %q является ссылкой или нерегулярным файлом", path)
+	}
+	return nil
+}
+
 func (l *rotatingLog) rotateLocked() error {
 	if l.file != nil {
 		_ = l.file.Close()
 		l.file = nil
 	}
-	if err := os.Rename(l.path, l.path+".1"); err == nil {
-		f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if err != nil {
-			return err
+	backup := l.path + ".1"
+	if err := checkBackupRegularOrAbsent(backup); err == nil {
+		if err := os.Rename(l.path, backup); err == nil {
+			f, openErr := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+			if openErr == nil {
+				l.file = f
+				l.size = 0
+				return nil
+			}
 		}
-		l.file = f
-		l.size = 0
-		return nil
 	}
 	f, size, err := openRegularAppend(l.path)
 	if err != nil {
@@ -148,6 +166,7 @@ func (l *rotatingLog) Close() {
 type trayAdapter struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
+	cfgMu         sync.Mutex
 	cfg           config
 	explicit      map[string]bool
 	appCfg        appcfg.Config
@@ -270,7 +289,7 @@ func (a *trayAdapter) ScanNow() {
 		sum := a.svc.FullScanAndApply(a.ctx, "tray", true, true)
 		a.log.Printf("scan: working=%d applied=%v pending=%v busy=%v msg=%s", sum.Working, sum.Applied, sum.Pending, sum.Busy, sum.Message)
 		if sum.Busy || (!sum.Applied && !sum.Pending && sum.Message != "") {
-			a.notify("Сканирование", sum.Message)
+			a.notify(i18n.T("cli.tray.notify_scan"), sum.Message)
 		}
 	})
 }
@@ -280,7 +299,7 @@ func (a *trayAdapter) LightCheck() {
 		ok, msg, lat := a.svc.RunLightCheck(a.ctx)
 		a.log.Printf("light check: ok=%v latency=%s msg=%s", ok, lat.Round(time.Millisecond), msg)
 		if !ok && msg != "" {
-			a.notify("Проверка Spotify", msg)
+			a.notify(i18n.T("cli.tray.notify_check"), msg)
 		}
 	})
 }
@@ -290,7 +309,7 @@ func (a *trayAdapter) ApplyPending() {
 		ok, msg := a.svc.ApplyPending(a.ctx)
 		a.log.Printf("apply pending: ok=%v msg=%s", ok, msg)
 		if msg != "" {
-			a.notify("Применение IP", msg)
+			a.notify(i18n.T("cli.tray.notify_apply"), msg)
 		}
 	})
 }
@@ -300,7 +319,7 @@ func (a *trayAdapter) PickIP(ip string) {
 		sum := a.svc.ApplySpecificIP(a.ctx, ip, true)
 		a.log.Printf("pick ip %s: applied=%v msg=%s", ip, sum.Applied, sum.Message)
 		if sum.Message != "" {
-			a.notify("Выбор IP", sum.Message)
+			a.notify(i18n.T("cli.tray.notify_pick"), sum.Message)
 		}
 	})
 }
@@ -329,7 +348,7 @@ func (a *trayAdapter) RestartSpotify() {
 	a.spawn(func() {
 		if err := a.svc.RestartSpotify(a.ctx); err != nil {
 			a.log.Printf("restart spotify error: %v", err)
-			a.notify("Spotify", fmt.Sprintf("Не удалось перезапустить: %v", err))
+			a.notify(i18n.T("cli.tray.notify_spotify"), i18n.Tf("cli.tray.notify_spotify_err", err))
 			return
 		}
 		a.log.Printf("spotify restarted")
@@ -341,12 +360,12 @@ func (a *trayAdapter) RemoveHosts() {
 		if err := a.svc.RemoveHosts(a.ctx, true); err != nil {
 			a.log.Printf("remove hosts error: %v", err)
 			if !errors.Is(err, elevate.ErrUACCancelled) {
-				a.notify("Файл hosts", fmt.Sprintf("Ошибка очистки: %v", err))
+				a.notify(i18n.T("cli.tray.notify_hosts"), i18n.Tf("cli.tray.notify_hosts_clean_e", err))
 			}
 			return
 		}
 		a.log.Printf("remove hosts completed")
-		a.notify("Файл hosts", "Управляемые записи Spotify обработаны")
+		a.notify(i18n.T("cli.tray.notify_hosts"), i18n.T("cli.tray.notify_hosts_cleaned"))
 	})
 }
 
@@ -355,18 +374,18 @@ func (a *trayAdapter) RestoreHosts() {
 		if err := a.svc.RestoreHosts(a.ctx, true); err != nil {
 			a.log.Printf("restore hosts error: %v", err)
 			if !errors.Is(err, elevate.ErrUACCancelled) {
-				a.notify("Файл hosts", fmt.Sprintf("Ошибка восстановления: %v", err))
+				a.notify(i18n.T("cli.tray.notify_hosts"), i18n.Tf("cli.tray.notify_hosts_rest_e", err))
 			}
 			return
 		}
 		a.log.Printf("restore hosts completed")
-		a.notify("Файл hosts", "Файл hosts восстановлен")
+		a.notify(i18n.T("cli.tray.notify_hosts"), i18n.T("cli.tray.notify_hosts_restored"))
 	})
 }
 
 func (a *trayAdapter) ToggleAutostart() {
 	if a.cfg.DryRun {
-		a.notify("Режим --dry-run", "автозапуск не изменён")
+		a.notify(i18n.T("cli.step.dry_run"), i18n.T("cli.tray.notify_dry_autostart"))
 		return
 	}
 	if !a.autostartBusy.CompareAndSwap(false, true) {
@@ -381,7 +400,7 @@ func (a *trayAdapter) ToggleAutostart() {
 		if err := applyAutostartMode(a.ctx, mode, a.d); err != nil {
 			a.log.Printf("autostart %s error: %v", mode, err)
 			if !errors.Is(err, elevate.ErrUACCancelled) {
-				a.notify("Автозапуск", err.Error())
+				a.notify(i18n.T("cli.tray.notify_autostart"), err.Error())
 			}
 			return
 		}
@@ -390,7 +409,7 @@ func (a *trayAdapter) ToggleAutostart() {
 		installed, err := a.queryAutostart(qCtx)
 		if err != nil {
 			a.log.Printf("autostart query error: %v", err)
-			a.notify("Автозапуск", fmt.Sprintf("Ошибка проверки статуса: %v", err))
+			a.notify(i18n.T("cli.tray.notify_autostart"), i18n.Tf("cli.tray.notify_autostart_q_e", err))
 			return
 		}
 		a.autostart.Store(installed)
@@ -400,11 +419,27 @@ func (a *trayAdapter) ToggleAutostart() {
 	}
 }
 
+func (a *trayAdapter) ToggleLanguage() {
+	a.cfgMu.Lock()
+	next := a.svc.ToggleLanguage()
+	a.cfg.Lang = string(next)
+	if a.explicit == nil {
+		a.explicit = make(map[string]bool)
+	}
+	a.explicit["lang"] = true
+	a.cfgMu.Unlock()
+	a.refresh()
+}
+
 func (a *trayAdapter) Elevate() {
 	a.spawn(func() {
-		args := buildForwardArgs(a.cfg, a.explicit, "--tray --from-elevation-restart")
+		a.cfgMu.Lock()
+		cfg := a.cfg
+		explicit := maps.Clone(a.explicit)
+		a.cfgMu.Unlock()
+		args := buildForwardArgs(cfg, explicit, "--tray --from-elevation-restart")
 		if err := a.d.relaunchWithArgs(args); err != nil {
-			a.notify("Spotify-ipfinder", fmt.Sprintf("Не удалось перезапустить с правами администратора: %v", err))
+			a.notify(appName, i18n.Tf("cli.tray.notify_elevate_err", err))
 			return
 		}
 		a.Quit()
@@ -416,20 +451,20 @@ func (a *trayAdapter) CheckUpdate() {
 		if snap := a.svc.Snapshot(); snap.LatestReleaseURL != "" && snap.LatestReleaseTag != "" {
 			if err := a.openTarget(snap.LatestReleaseURL); err != nil {
 				a.log.Printf("open update url error: %v", err)
-				a.notify("Обновления", fmt.Sprintf("Не удалось открыть ссылку: %v", err))
+				a.notify(i18n.T("cli.tray.notify_updates"), i18n.Tf("cli.tray.notify_update_open_e", err))
 			}
 			return
 		}
 		info, err := a.svc.CheckForUpdate(a.ctx)
 		if err != nil {
 			a.log.Printf("update check error: %v", err)
-			a.notify("Обновления", fmt.Sprintf("Ошибка проверки: %v", err))
+			a.notify(i18n.T("cli.tray.notify_updates"), i18n.Tf("cli.tray.notify_update_err", err))
 			return
 		}
 		if info.Available {
-			a.notify("Доступно обновление", info.LatestTag)
+			a.notify(i18n.T("cli.tray.notify_update_avail"), info.LatestTag)
 		} else {
-			a.notify("Обновления", "Установлена актуальная версия v"+appVersion)
+			a.notify(i18n.T("cli.tray.notify_updates"), i18n.Tf("cli.tray.notify_update_latest", appVersion))
 		}
 	})
 }
@@ -437,14 +472,14 @@ func (a *trayAdapter) CheckUpdate() {
 func (a *trayAdapter) OpenDataDir() {
 	if err := a.openTarget(a.dataDir); err != nil {
 		a.log.Printf("open data dir error: %v", err)
-		a.notify("Каталог данных", fmt.Sprintf("Не удалось открыть каталог: %v", err))
+		a.notify(i18n.T("cli.tray.notify_datadir"), i18n.Tf("cli.tray.notify_datadir_err", err))
 	}
 }
 
 func (a *trayAdapter) OpenLog() {
 	if err := a.openTarget(a.logPath); err != nil {
 		a.log.Printf("open log error: %v", err)
-		a.notify("Журнал", fmt.Sprintf("Не удалось открыть журнал: %v", err))
+		a.notify(i18n.T("cli.tray.notify_log"), i18n.Tf("cli.tray.notify_log_err", err))
 	}
 }
 
@@ -465,7 +500,7 @@ func (a *trayAdapter) Quit() {
 func startTrayBackground(trayCtx context.Context, adapter *trayAdapter, wd *watchdog.Watchdog, ctrl *tray.Controller) {
 	adapter.setController(ctrl)
 	if adapter.d.configLoadErr != nil {
-		adapter.notify("Конфигурация", fmt.Sprintf("Ошибка чтения config.json (запись отключена): %v", adapter.d.configLoadErr))
+		adapter.notify(i18n.T("cli.tray.notify_config"), i18n.Tf("cli.tray.notify_config_err", adapter.d.configLoadErr))
 	}
 	adapter.spawn(func() {
 		qCtx, qCancel := context.WithTimeout(trayCtx, autostartQueryTimeout)
@@ -519,7 +554,7 @@ func runTray(ctx context.Context, cfg config, explicit map[string]bool, appCfg a
 	}
 	release, acquired, err := tray.AcquireSingleInstance(tray.DefaultMutexName, retry)
 	if err != nil {
-		return reportTrayError(nil, d, fmt.Sprintf("Не удалось создать мьютекс экземпляра: %v", err))
+		return reportTrayError(nil, d, i18n.Tf("cli.tray.mutex_err", err))
 	}
 	if !acquired {
 		return 0
@@ -537,7 +572,7 @@ func runTray(ctx context.Context, cfg config, explicit map[string]bool, appCfg a
 	wd.Stop()
 	adapter.closeAndWait()
 	if err != nil {
-		return reportTrayError(logger, d, fmt.Sprintf("Ошибка запуска трея: %v", err))
+		return reportTrayError(logger, d, i18n.Tf("cli.tray.start_err", err))
 	}
 	return 0
 }

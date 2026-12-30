@@ -125,13 +125,24 @@ jobs:
               sys.exit(f"assets/preview.png must be a valid PNG (got magic bytes: {magic.hex(' ')})")
 
           license_text = Path("LICENSE").read_text(encoding="utf-8")
-          end_marker = "END OF TERMS AND CONDITIONS"
-          tail = license_text.split(end_marker, 1)[1] if end_marker in license_text else license_text
-          for marker in ("APPENDIX:", "How to apply the Apache License", "boilerplate", "[yyyy]", "[name of copyright owner]"):
-              if marker.lower() in tail.lower():
+          for required in (
+              "GNU AFFERO GENERAL PUBLIC LICENSE",
+              "Version 3, 19 November 2007",
+              "END OF TERMS AND CONDITIONS",
+          ):
+              if required not in license_text:
+                  sys.exit(f"LICENSE is missing required text: {required!r}")
+          for marker in (
+              "How to Apply These Terms",
+              "<name of author>",
+              "<year>",
+              "APPENDIX:",
+              "boilerplate",
+              "[yyyy]",
+              "[name of copyright owner]",
+          ):
+              if marker.lower() in license_text.lower():
                   sys.exit(f"LICENSE must not contain template text matching {marker!r}")
-          if "boilerplate" in license_text.lower() or "APPENDIX:" in license_text:
-              sys.exit("LICENSE must not contain Apache template APPENDIX/boilerplate text")
 
           print("Validated assets/preview.png PNG signature and LICENSE text.")
           EOF

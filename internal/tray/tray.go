@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
 // DefaultMutexName is the default named mutex used to keep one tray instance.
@@ -88,6 +90,7 @@ const (
 	CmdOpenDataDir
 	CmdOpenLog
 	CmdQuit
+	CmdToggleLanguage
 
 	// CmdPickIPBase is the base ID for IP submenu entries (CmdPickIPBase + index).
 	CmdPickIPBase uint32 = 2000
@@ -115,6 +118,7 @@ type Backend interface {
 	RemoveHosts()
 	RestoreHosts()
 	ToggleAutostart()
+	ToggleLanguage()
 	Elevate()
 	CheckUpdate()
 	OpenDataDir()
@@ -148,12 +152,11 @@ func FormatTooltip(s StateSnapshot) string {
 		status = cleanOneLine(s.State)
 	}
 	if status == "" {
-		status = "запуск"
+		status = i18n.T("tray.tooltip_starting")
 	}
 
 	var b strings.Builder
-	b.WriteString("Spotify-ipfinder — ")
-	b.WriteString(status)
+	b.WriteString(i18n.Tf("tray.tooltip", status))
 	if ip := cleanOneLine(s.ActiveIP); ip != "" {
 		b.WriteString(" · ")
 		b.WriteString(ip)
@@ -171,9 +174,9 @@ func ClipNotify(title, msg string) (string, string) {
 		clipRunes(cleanOneLine(msg), maxNotifyMsgRunes)
 }
 
-// BuildMenuSpec constructs the Russian Spotify-clean popup menu layout.
+// BuildMenuSpec constructs the localized Spotify-clean popup menu layout.
 func BuildMenuSpec(s StateSnapshot) []MenuItemSpec {
-	items := make([]MenuItemSpec, 0, 24)
+	items := make([]MenuItemSpec, 0, 26)
 	items = append(items, buildHeaderItems(s)...)
 	items = append(items, separatorItem())
 	items = append(items, buildActionItems(s)...)
@@ -184,7 +187,7 @@ func BuildMenuSpec(s StateSnapshot) []MenuItemSpec {
 	items = append(items, separatorItem())
 	items = append(items, buildSystemItems(s)...)
 	items = append(items, separatorItem())
-	items = append(items, actionItem(CmdQuit, "Выход"))
+	items = append(items, actionItem(CmdQuit, i18n.T("tray.quit")))
 	return items
 }
 
@@ -196,7 +199,7 @@ func buildHeaderItems(s StateSnapshot) []MenuItemSpec {
 
 	ipText := cleanOneLine(s.ActiveIP)
 	if ipText == "" {
-		ipText = "не задан"
+		ipText = i18n.T("tray.header_ip_unset")
 	} else if s.DomainCount > 0 {
 		ipText = fmt.Sprintf("%s (%d)", ipText, s.DomainCount)
 	}
@@ -206,30 +209,30 @@ func buildHeaderItems(s StateSnapshot) []MenuItemSpec {
 		covers = "✅"
 	}
 
-	watchdog := "выкл"
+	watchdog := i18n.T("tray.state_off")
 	if s.WatchdogEnabled && s.ManualPaused {
-		watchdog = "выкл (пауза)"
+		watchdog = i18n.T("tray.state_off_paused")
 	} else if s.WatchdogEnabled {
-		watchdog = "вкл"
+		watchdog = i18n.T("tray.state_on")
 	}
 
 	return []MenuItemSpec{
-		disabledItem("Статус: " + status),
-		disabledItem(fmt.Sprintf("IP в hosts: %s · Обложки %s", ipText, covers)),
-		disabledItem("Автосторож: " + watchdog),
+		disabledItem(i18n.Tf("tray.header_status", status)),
+		disabledItem(i18n.Tf("tray.header_hosts", ipText, covers)),
+		disabledItem(i18n.Tf("tray.header_watchdog", watchdog)),
 	}
 }
 
 func buildActionItems(s StateSnapshot) []MenuItemSpec {
 	items := []MenuItemSpec{
-		{ID: CmdScanNow, Label: "Проверить и обновить сейчас", Enabled: true, Default: true},
-		actionItem(CmdLightCheck, "Быстрая проверка связи"),
+		{ID: CmdScanNow, Label: i18n.T("tray.scan_now"), Enabled: true, Default: true},
+		actionItem(CmdLightCheck, i18n.T("tray.light_check")),
 	}
 	if s.HasPending {
-		items = append(items, actionItem(CmdApplyPending, "Применить найденный IP (UAC)"))
+		items = append(items, actionItem(CmdApplyPending, i18n.T("tray.apply_pending")))
 	}
 	items = append(items, MenuItemSpec{
-		Label:   "Выбрать IP из последнего сканирования",
+		Label:   i18n.T("tray.pick_ip_submenu"),
 		Enabled: true,
 		Submenu: buildIPSubmenu(s.Choices),
 	})
@@ -255,7 +258,7 @@ func buildIPSubmenu(choices []IPChoice) []MenuItemSpec {
 		})
 	}
 	if len(items) == 0 {
-		return []MenuItemSpec{disabledItem("Нет рабочих IP — выполните проверку")}
+		return []MenuItemSpec{disabledItem(i18n.T("tray.no_working_ips"))}
 	}
 	return items
 }
@@ -265,7 +268,7 @@ func formatChoiceLabel(c IPChoice, isBest bool) string {
 	if isBest {
 		b.WriteString("🏆 ")
 	}
-	fmt.Fprintf(&b, "%s — %d/%d, %d мс", c.IP, c.Passed, c.Total, c.PingMs)
+	b.WriteString(i18n.Tf("tray.choice_label", c.IP, c.Passed, c.Total, c.PingMs))
 	if c.HasCovers {
 		b.WriteString(" ✅")
 	}
@@ -274,36 +277,37 @@ func formatChoiceLabel(c IPChoice, isBest bool) string {
 
 func buildToggleItems(s StateSnapshot) []MenuItemSpec {
 	return []MenuItemSpec{
-		checkItem(CmdToggleWatchdog, "Автосторож (фоновая проверка)", s.WatchdogEnabled),
-		checkItem(CmdTogglePause, "Пауза до ручного запуска", s.ManualPaused),
-		checkItem(CmdToggleAutoRestart, "Перезапускать Spotify при смене IP", s.AutoRestartSpotify),
-		checkItem(CmdToggleNotifications, "Уведомления Windows", s.NotificationsEnabled),
+		checkItem(CmdToggleWatchdog, i18n.T("tray.toggle_watchdog"), s.WatchdogEnabled),
+		checkItem(CmdTogglePause, i18n.T("tray.toggle_pause"), s.ManualPaused),
+		checkItem(CmdToggleAutoRestart, i18n.T("tray.toggle_auto_restart"), s.AutoRestartSpotify),
+		checkItem(CmdToggleNotifications, i18n.T("tray.toggle_notifications"), s.NotificationsEnabled),
 	}
 }
 
 func buildHostsItems() []MenuItemSpec {
 	return []MenuItemSpec{
-		actionItem(CmdRestartSpotify, "Перезапустить Spotify"),
-		actionItem(CmdRemoveHosts, "Убрать Spotify из hosts"),
-		actionItem(CmdRestoreHosts, "Восстановить оригинальный hosts…"),
+		actionItem(CmdRestartSpotify, i18n.T("tray.restart_spotify")),
+		actionItem(CmdRemoveHosts, i18n.T("tray.remove_hosts")),
+		actionItem(CmdRestoreHosts, i18n.T("tray.restore_hosts")),
 	}
 }
 
 func buildSystemItems(s StateSnapshot) []MenuItemSpec {
 	items := []MenuItemSpec{
-		checkItem(CmdToggleAutostart, "Автозагрузка с Windows (без UAC)", s.AutostartInstalled),
+		checkItem(CmdToggleAutostart, i18n.T("tray.toggle_autostart"), s.AutostartInstalled),
 	}
 	if !s.IsAdmin {
-		items = append(items, actionItem(CmdElevate, "Перезапустить от администратора"))
+		items = append(items, actionItem(CmdElevate, i18n.T("tray.elevate")))
 	}
-	updateLabel := "Проверить обновления"
+	updateLabel := i18n.T("tray.check_update")
 	if tag := cleanOneLine(s.LatestReleaseTag); tag != "" {
-		updateLabel = "Доступна " + tag
+		updateLabel = i18n.Tf("tray.update_available", tag)
 	}
 	items = append(items,
 		actionItem(CmdCheckUpdate, updateLabel),
-		actionItem(CmdOpenDataDir, "Открыть папку данных"),
-		actionItem(CmdOpenLog, "Открыть журнал"),
+		actionItem(CmdToggleLanguage, i18n.T("tray.toggle_language")),
+		actionItem(CmdOpenDataDir, i18n.T("tray.open_data_dir")),
+		actionItem(CmdOpenLog, i18n.T("tray.open_log")),
 	)
 	return items
 }
@@ -351,15 +355,17 @@ func dispatchStaticCommand(id uint32, b Backend) bool {
 	case CmdRestartSpotify:
 		b.RestartSpotify()
 	case CmdRemoveHosts:
-		if b.Confirm("Убрать Spotify из hosts", "Удалить все записи Spotify из файла hosts?") {
+		if b.Confirm(i18n.T("tray.confirm_remove_title"), i18n.T("tray.confirm_remove_msg")) {
 			b.RemoveHosts()
 		}
 	case CmdRestoreHosts:
-		if b.Confirm("Восстановить оригинальный hosts", "Восстановить файл hosts из резервной копии?") {
+		if b.Confirm(i18n.T("tray.confirm_restore_title"), i18n.T("tray.confirm_restore_msg")) {
 			b.RestoreHosts()
 		}
 	case CmdToggleAutostart:
 		b.ToggleAutostart()
+	case CmdToggleLanguage:
+		b.ToggleLanguage()
 	case CmdElevate:
 		b.Elevate()
 	case CmdCheckUpdate:

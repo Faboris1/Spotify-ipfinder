@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
 const (
@@ -16,8 +18,6 @@ const (
 	textIndent       = "  "
 	tableColSpacing  = "  "
 	statusLabelWidth = 21
-	defaultSubtitle  = "Быстрый поиск рабочих IP и обложек для Spotify"
-	tcpCaption       = "Пинг — медиана TCP-подключения (3 замера) поверх HTTPS"
 )
 
 // Column widths sum to 50; plus 5 separators (10) + 2 border spaces = 62 inner width.
@@ -66,7 +66,7 @@ func formatHeader(t Theme, appName, version, statusLine string) string {
 	}
 	sub := statusLine
 	if sub == "" {
-		sub = defaultSubtitle
+		sub = i18n.T("ui.subtitle.default")
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "\n%s%s %s\n", textIndent, t.AccentDot(), title)
@@ -133,11 +133,11 @@ func RenderStatus(w io.Writer, t Theme, info StatusInfo) {
 		barColor = colorGreen
 	}
 	rows := [][2]string{
-		{"hosts", formatHostsStatus(t, info)},
-		{"Обложки Liked Songs", formatCoverStatus(t, info.HasLikedCover)},
-		{"Резервная копия", formatBackupStatus(t, info.HasOrigBackup)},
-		{"Локальный список", t.Secondary(fmt.Sprintf("%d IP в ips.txt", info.SavedIPCount))},
-		{"Spotify Desktop", formatSpotifyStatus(t, info.SpotifyRunning)},
+		{i18n.T("ui.status.label_hosts"), formatHostsStatus(t, info)},
+		{i18n.T("ui.status.label_covers"), formatCoverStatus(t, info.HasLikedCover)},
+		{i18n.T("ui.status.label_backup"), formatBackupStatus(t, info.HasOrigBackup)},
+		{i18n.T("ui.status.label_local"), t.Secondary(i18n.Tf("ui.status.local_count", info.SavedIPCount))},
+		{i18n.T("ui.status.label_spotify"), formatSpotifyStatus(t, info.SpotifyRunning)},
 	}
 	lines := make([]string, len(rows))
 	for i, r := range rows {
@@ -148,30 +148,30 @@ func RenderStatus(w io.Writer, t Theme, info StatusInfo) {
 
 func formatHostsStatus(t Theme, info StatusInfo) string {
 	if !info.Active {
-		return t.Secondary("Стандартный (не изменён)")
+		return t.Secondary(i18n.T("ui.status.hosts_default"))
 	}
-	return t.BoldWhite("Активен · "+info.IP) + t.Secondary(fmt.Sprintf(" (%d доменов)", info.DomainCount))
+	return t.BoldWhite(i18n.Tf("ui.status.hosts_active", info.IP)) + t.Secondary(i18n.Tf("ui.status.hosts_domains", info.DomainCount))
 }
 
 func formatCoverStatus(t Theme, ok bool) string {
 	if ok {
-		return "✅ " + t.Green("Включены (misc.scdn.co)")
+		return "✅ " + t.Green(i18n.T("ui.status.covers_on"))
 	}
-	return t.Muted("— Не настроены")
+	return t.Muted(i18n.T("ui.status.covers_off"))
 }
 
 func formatBackupStatus(t Theme, ok bool) string {
 	if ok {
-		return "✅ " + t.Secondary("hosts.orig.backup")
+		return "✅ " + t.Secondary(i18n.T("ui.status.backup_exists"))
 	}
-	return t.Muted("— Будет создана при применении")
+	return t.Muted(i18n.T("ui.status.backup_missing"))
 }
 
 func formatSpotifyStatus(t Theme, running bool) string {
 	if running {
-		return t.AccentDot() + " " + t.Secondary("Запущен")
+		return t.AccentDot() + " " + t.Secondary(i18n.T("ui.status.spotify_running"))
 	}
-	return t.Muted("○ Не запущен")
+	return t.Muted(i18n.T("ui.status.spotify_stopped"))
 }
 
 // RenderStepOK prints a completed step line with a crisp green checkmark emoji.
@@ -233,8 +233,15 @@ func RenderStepInfo(w io.Writer, t Theme, label, detail string) {
 // When selectedIdx matches a 0-based row index, that row is highlighted while
 // preserving the exact 64-column visual width on every line.
 func FormatWorkingTable(t Theme, rows []TableRow, totalDomains, selectedIdx int) string {
-	headers := [6]string{"#", "IP-адрес", "Домены", "Пинг", "Обложки", "Статус"}
-	titleText := fmt.Sprintf("Рабочие IP (%d)", len(rows))
+	headers := [6]string{
+		i18n.T("ui.table.col_index"),
+		i18n.T("ui.table.col_ip"),
+		i18n.T("ui.table.col_domains"),
+		i18n.T("ui.table.col_ping"),
+		i18n.T("ui.table.col_covers"),
+		i18n.T("ui.table.col_status"),
+	}
+	titleText := i18n.Tf("ui.table.title", len(rows))
 
 	var b strings.Builder
 	writeBoxTop(&b, t, titleText, tableInnerWidth)
@@ -250,7 +257,7 @@ func FormatWorkingTable(t Theme, rows []TableRow, totalDomains, selectedIdx int)
 	writeBoxSep(&b, t, tableInnerWidth)
 
 	if len(rows) == 0 {
-		msg := padRight(t.Muted("Рабочие IP не найдены"), tableInnerWidth-2)
+		msg := padRight(t.Muted(i18n.T("ui.table.empty")), tableInnerWidth-2)
 		fmt.Fprintf(&b, "%s %s %s\n", t.Muted("│"), msg, t.Muted("│"))
 	} else {
 		for i, r := range rows {
@@ -263,7 +270,7 @@ func FormatWorkingTable(t Theme, rows []TableRow, totalDomains, selectedIdx int)
 	}
 	writeBoxBottom(&b, t, tableInnerWidth)
 	if len(rows) > 0 {
-		fmt.Fprintf(&b, "%s\n", t.Muted("  "+tcpCaption))
+		fmt.Fprintf(&b, "%s\n", t.Muted("  "+i18n.T("ui.tcp_caption")))
 	}
 	return b.String()
 }
@@ -351,15 +358,15 @@ func writeSelectedTableRow(w io.Writer, t Theme, rowPos int, r TableRow, totalDo
 
 func formatLatencyPlain(d time.Duration, failed bool) string {
 	if failed {
-		return "ошибка"
+		return i18n.T("ui.latency.error")
 	}
 	if d <= 0 {
 		return "—"
 	}
 	if d < time.Millisecond {
-		return "<1 мс"
+		return i18n.T("ui.latency.subms")
 	}
-	return fmt.Sprintf("%d мс", d.Milliseconds())
+	return i18n.Tf("ui.latency.ms", d.Milliseconds())
 }
 
 func latencyColor(d time.Duration, failed bool) lipgloss.Color {
@@ -392,12 +399,12 @@ func formatMisc(t Theme, ok bool) string {
 
 func formatStatusPlain(rowPos int, working bool) string {
 	if working && rowPos == 0 {
-		return "🏆 Лучший"
+		return i18n.T("ui.table.status_best")
 	}
 	if working {
-		return "● Работает"
+		return i18n.T("ui.table.status_working")
 	}
-	return "— Частичный"
+	return i18n.T("ui.table.status_partial")
 }
 
 func statusColor(rowPos int, working bool) lipgloss.Color {
@@ -495,7 +502,7 @@ func RenderPrompt(w io.Writer, t Theme, prompt string) {
 
 // RenderSelectPrompt prints the interactive numbered selection prompt without a trailing newline.
 func RenderSelectPrompt(w io.Writer, t Theme, count int) {
-	RenderPrompt(w, t, fmt.Sprintf("Выберите номер [1–%d] (Enter = 1):", count))
+	RenderPrompt(w, t, i18n.Tf("ui.select.prompt", count))
 }
 
 // RenderSummary prints a left-accent summary block (#1DB954 for success, #F15E6C for error).
@@ -531,12 +538,12 @@ func RenderEmptyState(w io.Writer, t Theme, title string, hints []string) {
 // RenderPermissionNotice explains why Windows UAC elevation is needed for action.
 func RenderPermissionNotice(w io.Writer, t Theme, action string) {
 	if action == "" {
-		action = "изменение системного файла hosts"
+		action = i18n.T("ui.permission.default")
 	}
-	header := t.Amber("▲") + " " + t.BoldWhite("Требуются права администратора")
+	header := t.Amber("▲") + " " + t.BoldWhite(i18n.T("ui.permission.title"))
 	lines := []string{
-		"Для действия «" + action + "» Windows запросит UAC.",
-		"Проверка IP и статус работают без прав администратора.",
+		i18n.Tf("ui.permission.body", action),
+		i18n.T("ui.permission.note"),
 	}
 	writeAccentBlock(w, t, colorAmber, header, lines)
 }

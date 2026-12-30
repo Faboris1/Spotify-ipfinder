@@ -3,13 +3,13 @@ package watchdog
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"time"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/config"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 )
@@ -18,7 +18,7 @@ import (
 // full domain probe, report persistence, and optional hosts application.
 func (s *Service) FullScanAndApply(ctx context.Context, reason string, allowUAC bool, notify bool) ScanSummary {
 	if !s.scanMu.TryLock() {
-		return ScanSummary{Busy: true, Message: "Сканирование уже выполняется"}
+		return ScanSummary{Busy: true, Message: i18n.T("watchdog.msg_busy_scan")}
 	}
 	defer s.scanMu.Unlock()
 
@@ -27,7 +27,7 @@ func (s *Service) FullScanAndApply(ctx context.Context, reason string, allowUAC 
 
 	candidates, existingIPs, localLoadOK := s.gatherCandidates(ctx, cfg)
 	if len(candidates) == 0 {
-		return s.finishFailedScan(reason, cfg, "Нет кандидатов IP для проверки", notify)
+		return s.finishFailedScan(reason, cfg, i18n.T("watchdog.msg_no_candidates"), notify)
 	}
 
 	alive, err := s.d.Prober.CheckStage1(ctx, candidates)
@@ -38,7 +38,7 @@ func (s *Service) FullScanAndApply(ctx context.Context, reason string, allowUAC 
 		return s.finishCancelledOrErr(ctx, err, len(candidates))
 	}
 	if len(alive) == 0 {
-		return s.finishFailedScan(reason, cfg, "Ни один IP не прошёл быструю проверку", notify)
+		return s.finishFailedScan(reason, cfg, i18n.T("watchdog.msg_no_alive"), notify)
 	}
 
 	checks := domains.DefaultDomains(cfg.ExtraCDN)
@@ -53,15 +53,15 @@ func (s *Service) FullScanAndApply(ctx context.Context, reason string, allowUAC 
 }
 
 func (s *Service) beginScan(reason string) config.Config {
-	msg := "Запущено сканирование IP"
+	msg := i18n.T("watchdog.event_scan_manual")
 	if reason == "watchdog" {
-		msg = "Запущена автоматическая проверка IP"
+		msg = i18n.T("watchdog.event_scan_auto")
 	}
 	s.mu.Lock()
 	cfg := s.cfg
 	s.scanning = true
 	s.snap.State = StateScanning
-	s.snap.StatusText = "Поиск рабочего IP..."
+	s.snap.StatusText = i18n.T("watchdog.status_scanning")
 	ev := s.appendEventLocked(eventInfo, msg)
 	s.mu.Unlock()
 	s.dispatchEvent(ev)
@@ -89,17 +89,19 @@ func (s *Service) restoreFromScanningLocked() {
 	switch {
 	case !s.cfg.Watchdog.Enabled:
 		s.snap.State = StatePaused
-		s.snap.StatusText = "Мониторинг отключён"
+		s.snap.StatusText = i18n.T("watchdog.status_disabled")
 	case s.snap.ManualPaused:
 		s.snap.State = StatePaused
-		s.snap.StatusText = "На паузе"
+		s.snap.StatusText = i18n.T("watchdog.status_paused")
 	case s.snap.PendingApply != nil:
 		s.snap.State = StateNeedsApply
-		s.snap.StatusText = "IP ожидает применения"
+		s.snap.StatusText = i18n.T("watchdog.status_pending")
 	default:
 		s.snap.State = StateError
-		if s.snap.StatusText == "" || s.snap.StatusText == "Поиск рабочего IP..." {
-			s.snap.StatusText = "Сканирование прервано"
+		if s.snap.StatusText == "" ||
+			s.snap.StatusText == i18n.For(i18n.LangRU, "watchdog.status_scanning") ||
+			s.snap.StatusText == i18n.For(i18n.LangEN, "watchdog.status_scanning") {
+			s.snap.StatusText = i18n.T("watchdog.status_interrupted")
 		}
 	}
 }
@@ -120,7 +122,7 @@ func (s *Service) gatherCandidates(ctx context.Context, cfg config.Config) (cand
 	if s.d.DataDir != "" {
 		loaded, err := s.d.LoadIPs(s.ipsPath())
 		if err != nil {
-			s.recordEvent(eventWarn, "Не удалось прочитать ips.txt: "+err.Error())
+			s.recordEvent(eventWarn, i18n.Tf("watchdog.event_ips_read_err", err.Error()))
 		} else {
 			localLoadOK = true
 			existing = loaded
@@ -131,7 +133,7 @@ func (s *Service) gatherCandidates(ctx context.Context, cfg config.Config) (cand
 	}
 	st, err := s.d.ReadStatus(s.d.HostsPath, s.d.DataDir)
 	if err != nil {
-		s.recordEvent(eventWarn, "Не удалось прочитать hosts: "+err.Error())
+		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_hosts_read_err", err.Error()))
 	} else if st.Active && st.IP != "" {
 		add(st.IP)
 	}
@@ -156,7 +158,7 @@ func (s *Service) finishCancelledOrErr(ctx context.Context, err error, scanned i
 	if ctx.Err() == nil {
 		s.snap.State = StateError
 		s.snap.StatusText = msg
-		e := s.appendEventLocked(eventErr, "Ошибка сканирования: "+msg)
+		e := s.appendEventLocked(eventErr, i18n.Tf("watchdog.event_scan_err", msg))
 		ev = &e
 	}
 	s.mu.Unlock()
@@ -179,7 +181,7 @@ func (s *Service) finishFailedScan(reason string, cfg config.Config, msg string,
 	s.mu.Unlock()
 	s.dispatchEvent(ev)
 	if notify {
-		s.notify("Spotify-ipfinder", msg)
+		s.notify(i18n.T("watchdog.notify_title"), msg)
 	}
 	return ScanSummary{Message: msg}
 }
@@ -204,7 +206,7 @@ func (s *Service) processScanResults(
 
 	summary := ScanSummary{Scanned: len(candidates), Working: len(working), Results: results}
 	if len(working) == 0 {
-		summary.Message = s.finishFailedScan(reason, cfg, "Рабочие IP не найдены", notify).Message
+		summary.Message = s.finishFailedScan(reason, cfg, i18n.T("watchdog.msg_no_working"), notify).Message
 		return summary
 	}
 
@@ -215,9 +217,9 @@ func (s *Service) processScanResults(
 	summary.BestPing = best.Latency
 
 	if reason == "watchdog" && !cfg.Watchdog.AutoApplyHosts {
-		s.storePending(best, now, notify, "Найден рабочий IP (автоприменение выключено)")
+		s.storePending(best, now, notify, i18n.T("watchdog.status_pending_auto_off"))
 		summary.Pending = true
-		summary.Message = fmt.Sprintf("Найден IP %s (%d/%d) — ожидает применения", best.IP, best.PassedCount, best.TotalDomains)
+		summary.Message = i18n.Tf("watchdog.msg_found_pending", best.IP, best.PassedCount, best.TotalDomains)
 		return summary
 	}
 
@@ -259,7 +261,7 @@ func (s *Service) persistScanOutputs(now time.Time, cfg config.Config, existing,
 		return
 	}
 	if err := s.d.WriteResults(s.resultsPath(), now, entries, totalDomains, cfg.MinPassedDomains); err != nil {
-		s.recordEvent(eventWarn, "Не удалось записать results.txt: "+err.Error())
+		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_results_txt_err", err.Error()))
 	}
 	if err := s.d.SaveResultsJSON(s.resultsJSONPath(), storage.ResultsSnapshot{
 		Timestamp:    now,
@@ -267,17 +269,17 @@ func (s *Service) persistScanOutputs(now time.Time, cfg config.Config, existing,
 		MinPass:      cfg.MinPassedDomains,
 		Results:      entries,
 	}); err != nil {
-		s.recordEvent(eventWarn, "Не удалось сохранить results.json: "+err.Error())
+		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_results_json_err", err.Error()))
 	}
 	if len(workingIPs) == 0 {
 		return
 	}
 	if !localLoadOK {
-		s.recordEvent(eventWarn, "ips.txt не обновлён: не удалось прочитать текущий список")
+		s.recordEvent(eventWarn, i18n.T("watchdog.event_ips_skip"))
 		return
 	}
 	if err := s.d.SaveIPs(s.ipsPath(), existing, workingIPs, cfg.PruneDead); err != nil {
-		s.recordEvent(eventWarn, "Не удалось сохранить ips.txt: "+err.Error())
+		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_ips_save_err", err.Error()))
 	}
 }
 
@@ -299,11 +301,11 @@ func (s *Service) storePending(best probe.IPResult, now time.Time, notify bool, 
 	s.snap.State = StateNeedsApply
 	s.snap.StatusText = text
 	s.snap.NextCheckAt = now.Add(time.Duration(s.cfg.Watchdog.IntervalSec) * time.Second)
-	ev := s.appendEventLocked(eventWarn, fmt.Sprintf("Ожидает применения: %s (%d/%d)", best.IP, best.PassedCount, best.TotalDomains))
+	ev := s.appendEventLocked(eventWarn, i18n.Tf("watchdog.event_pending", best.IP, best.PassedCount, best.TotalDomains))
 	s.mu.Unlock()
 	s.dispatchEvent(ev)
 	if notify {
-		s.notify("Spotify-ipfinder", fmt.Sprintf("Найден рабочий IP %s (%d/%d). Нажмите «Применить».", best.IP, best.PassedCount, best.TotalDomains))
+		s.notify(i18n.T("watchdog.notify_title"), i18n.Tf("watchdog.notify_pending", best.IP, best.PassedCount, best.TotalDomains))
 	}
 }
 
@@ -319,8 +321,8 @@ func (s *Service) applyIP(ctx context.Context, best probe.IPResult, cfg config.C
 	} else if allowUAC && s.d.ElevatedApply != nil {
 		changed, err = s.d.ElevatedApply(ctx, best.IP, best.PassedDomains, managed)
 	} else {
-		s.storePending(best, s.d.Now(), notify, "Требуются права администратора для применения IP")
-		return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: true, Message: "Ожидает подтверждения администратора"}
+		s.storePending(best, s.d.Now(), notify, i18n.T("watchdog.status_needs_admin"))
+		return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: true, Message: i18n.T("watchdog.msg_needs_admin_confirm")}
 	}
 
 	if err != nil {
@@ -331,11 +333,11 @@ func (s *Service) applyIP(ctx context.Context, best probe.IPResult, cfg config.C
 
 func (s *Service) handleApplyError(best probe.IPResult, err error, notify bool) ScanSummary {
 	if errors.Is(err, elevate.ErrUACCancelled) {
-		s.storePending(best, s.d.Now(), notify, "UAC отменён — IP ожидает применения")
-		return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: true, Message: "Запрос прав администратора отменён"}
+		s.storePending(best, s.d.Now(), notify, i18n.T("watchdog.status_uac_cancelled"))
+		return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: true, Message: i18n.T("watchdog.msg_uac_cancelled")}
 	}
 	now := s.d.Now()
-	msg := "Ошибка обновления hosts: " + err.Error()
+	msg := i18n.Tf("watchdog.event_hosts_update_err", err.Error())
 	pending := newPendingApply(best, now)
 	s.mu.Lock()
 	s.snap.PendingApply = pending
@@ -345,7 +347,7 @@ func (s *Service) handleApplyError(best probe.IPResult, err error, notify bool) 
 	ev := s.appendEventLocked(eventErr, msg)
 	s.mu.Unlock()
 	s.dispatchEvent(ev)
-	s.notify("Spotify-ipfinder", msg)
+	s.notify(i18n.T("watchdog.notify_title"), msg)
 	return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: !s.d.IsAdmin(), Message: msg}
 }
 
@@ -356,9 +358,9 @@ func (s *Service) finishApplySuccess(ctx context.Context, best probe.IPResult, c
 	s.refreshHostsStatus()
 
 	now := s.d.Now()
-	msg := fmt.Sprintf("Применён IP %s (%d/%d)", best.IP, best.PassedCount, best.TotalDomains)
+	msg := i18n.Tf("watchdog.msg_applied", best.IP, best.PassedCount, best.TotalDomains)
 	if !changed {
-		msg = fmt.Sprintf("IP %s уже активен в hosts (%d/%d)", best.IP, best.PassedCount, best.TotalDomains)
+		msg = i18n.Tf("watchdog.msg_already_active", best.IP, best.PassedCount, best.TotalDomains)
 	}
 
 	s.mu.Lock()
@@ -378,7 +380,7 @@ func (s *Service) finishApplySuccess(ctx context.Context, best probe.IPResult, c
 		s.maybeAutoRestartSpotify(ctx)
 	}
 	if notify {
-		s.notify("Spotify-ipfinder", msg)
+		s.notify(i18n.T("watchdog.notify_title"), msg)
 	}
 	return ScanSummary{
 		BestIP:       best.IP,
@@ -400,17 +402,17 @@ func (s *Service) maybeAutoRestartSpotify(ctx context.Context) {
 	}
 	err := s.d.RestartSpotify(ctx)
 	if err != nil {
-		s.recordEvent(eventWarn, "Не удалось перезапустить Spotify: "+err.Error())
+		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_spotify_restart_err", err.Error()))
 		return
 	}
-	s.recordEvent(eventInfo, "Spotify перезапущен")
+	s.recordEvent(eventInfo, i18n.T("watchdog.event_spotify_restarted"))
 }
 
 // ApplyPending applies the currently stored PendingApply IP, prompting for UAC
 // when non-admin and ElevatedApply is configured.
 func (s *Service) ApplyPending(ctx context.Context) (bool, string) {
 	if !s.scanMu.TryLock() {
-		return false, "Операция уже выполняется"
+		return false, i18n.T("watchdog.msg_busy_op")
 	}
 	defer s.scanMu.Unlock()
 
@@ -419,7 +421,7 @@ func (s *Service) ApplyPending(ctx context.Context) (bool, string) {
 	cfg := s.cfg
 	if pending == nil {
 		s.mu.Unlock()
-		return false, "Нет отложенного IP для применения"
+		return false, i18n.T("watchdog.msg_no_pending")
 	}
 	s.scanning = true
 	best := probe.IPResult{
@@ -441,7 +443,7 @@ func (s *Service) ApplyPending(ctx context.Context) (bool, string) {
 // admin, UAC, and pending-apply rules as FullScanAndApply.
 func (s *Service) ApplySpecificIP(ctx context.Context, ip string, allowUAC bool) ScanSummary {
 	if !s.scanMu.TryLock() {
-		return ScanSummary{Busy: true, Message: "Операция уже выполняется"}
+		return ScanSummary{Busy: true, Message: i18n.T("watchdog.msg_busy_op")}
 	}
 	defer s.scanMu.Unlock()
 
@@ -453,14 +455,14 @@ func (s *Service) ApplySpecificIP(ctx context.Context, ip string, allowUAC bool)
 
 	res, err := s.d.Prober.CheckSingleIP(ctx, ip, domains.DefaultDomains(cfg.ExtraCDN))
 	if err != nil {
-		msg := "Ошибка проверки IP: " + err.Error()
+		msg := i18n.Tf("watchdog.event_ip_check_err", err.Error())
 		s.mu.Lock()
 		s.snap.State = StateError
 		s.snap.StatusText = msg
 		ev := s.appendEventLocked(eventErr, msg)
 		s.mu.Unlock()
 		s.dispatchEvent(ev)
-		s.notify("Spotify-ipfinder", msg)
+		s.notify(i18n.T("watchdog.notify_title"), msg)
 		return ScanSummary{BestIP: ip, Message: msg}
 	}
 	summary := ScanSummary{
@@ -472,7 +474,7 @@ func (s *Service) ApplySpecificIP(ctx context.Context, ip string, allowUAC bool)
 		Results:    []probe.IPResult{res},
 	}
 	if res.PassedCount < cfg.MinPassedDomains {
-		msg := fmt.Sprintf("IP %s прошёл только %d/%d доменов (минимум %d)", res.IP, res.PassedCount, res.TotalDomains, cfg.MinPassedDomains)
+		msg := i18n.Tf("watchdog.msg_below_threshold", res.IP, res.PassedCount, res.TotalDomains, cfg.MinPassedDomains)
 		s.recordEvent(eventWarn, msg)
 		summary.Message = msg
 		return summary

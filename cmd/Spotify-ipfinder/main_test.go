@@ -17,6 +17,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/doctor"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 	"github.com/Faboris1/Spotify-ipfinder/internal/ui"
@@ -28,6 +29,8 @@ func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
 func newTestDeps(t *testing.T) (deps, *bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
+	i18n.Set(i18n.LangRU)
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
 	var stdout, stderr bytes.Buffer
 	baseDir := t.TempDir()
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
@@ -37,6 +40,7 @@ func newTestDeps(t *testing.T) (deps, *bytes.Buffer, *bytes.Buffer) {
 		baseDir:          baseDir,
 		hostsPath:        filepath.Join(baseDir, "hosts"),
 		theme:            ui.Theme{Color: false, Animate: false},
+		explicitLang:     true,
 		isStandalone:     func() bool { return false },
 		isInputTTY:       func() bool { return false },
 		isAdmin:          func() bool { return true },
@@ -98,7 +102,7 @@ func newTestDeps(t *testing.T) (deps, *bytes.Buffer, *bytes.Buffer) {
 			FindSpotify:        func() (string, bool) { return "", false },
 			IsDirWritable:      func(string) bool { return true },
 			CheckUpdate: func(context.Context, string) (doctor.ReleaseInfo, bool, error) {
-				return doctor.ReleaseInfo{TagName: "v2.0.1"}, false, nil
+				return doctor.ReleaseInfo{TagName: "v2.1.0"}, false, nil
 			},
 		},
 		launchTrayDetached: func(string, []string) error { return nil },
@@ -577,10 +581,10 @@ func TestRunVersionHelpAndElevation(t *testing.T) {
 		t.Fatalf("version exit code = %d, want 0", code)
 	}
 	assertNoANSI(t, "version", stdout.String())
-	if appVersion != "2.0.1" {
-		t.Fatalf("appVersion = %q, want 2.0.1", appVersion)
+	if appVersion != "2.1.0" {
+		t.Fatalf("appVersion = %q, want 2.1.0", appVersion)
 	}
-	if !strings.Contains(stdout.String(), appName) || !strings.Contains(stdout.String(), "v2.0.1") {
+	if !strings.Contains(stdout.String(), appName) || !strings.Contains(stdout.String(), "v2.1.0") {
 		t.Fatalf("unexpected version output: %q", stdout.String())
 	}
 
@@ -588,7 +592,7 @@ func TestRunVersionHelpAndElevation(t *testing.T) {
 	if code := run(context.Background(), []string{"--help"}, d); code != 0 {
 		t.Fatalf("help exit code = %d, want 0", code)
 	}
-	for _, flagName := range []string{"-apply", "-check", "-status", "-auto", "-restart-spotify", "-extra-cdn", "-prune", "-restore", "-concurrency", "-timeout", "-min-pass", "-no-color", "-version"} {
+	for _, flagName := range []string{"-apply", "-check", "-status", "-auto", "-restart-spotify", "-extra-cdn", "-prune", "-restore", "-concurrency", "-timeout", "-min-pass", "-no-color", "-lang", "-version"} {
 		if !strings.Contains(stderr.String(), flagName) {
 			t.Errorf("--help missing %s", flagName)
 		}

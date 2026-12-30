@@ -15,6 +15,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 )
 
@@ -96,7 +97,7 @@ func pathsEqual(a, b string) bool {
 func validatePublicIPv4(raw string) error {
 	addr, ok := iputil.ParseIPv4(raw)
 	if !ok || !iputil.IsPublicIPv4(addr) {
-		return fmt.Errorf("недопустимый IPv4-адрес %q: требуется публичный IPv4", raw)
+		return errors.New(i18n.Tf("cli.err.pick_invalid", raw))
 	}
 	return nil
 }
@@ -179,22 +180,11 @@ func validateAutostartResultPath(resPath string, roots []string) error {
 	if !matchesAllowedRoot(filepath.Dir(resDir), roots) {
 		return fmt.Errorf("каталог результата autostart вне разрешённого корня: %q", resDir)
 	}
-	dirInfo, err := os.Lstat(resDir)
-	if err != nil {
-		return fmt.Errorf("проверка каталога результата autostart: %w", err)
+	reqPath := filepath.Join(resDir, elevatedAutostartExt+"-request.json")
+	if err := elevate.ValidateHelperResultPath(reqPath, resPath, elevatedAutostartExt); err != nil {
+		return fmt.Errorf("проверка пути результата autostart: %w", err)
 	}
-	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		return fmt.Errorf("каталог результата autostart является ссылкой или не каталогом: %q", resDir)
-	}
-	return validateRegularIfAbsentOK(resPath, "файл результата autostart")
-}
-
-func validateRegularIfAbsentOK(path, label string) error {
-	err := validateRegularIfExists(path, label)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
+	return nil
 }
 
 func validateRegularIfExists(path string, label string) error {
@@ -332,9 +322,9 @@ func handleElevatedRemoveWith(ctx context.Context, reqPath string, ed elevatedDe
 	if err != nil {
 		return failElevated(ed, req.ResultPath, err)
 	}
-	msg := "управляемые записи Spotify не найдены (без изменений)"
+	msg := i18n.T("cli.remove.none_detail")
 	if changed {
-		msg = appendDNSWarning(opCtx, ed, req.FlushDNS, "записи Spotify удалены из hosts")
+		msg = appendDNSWarning(opCtx, ed, req.FlushDNS, i18n.T("cli.remove.done_detail"))
 	}
 	writeElevatedResult(ed, req.ResultPath, elevate.ElevatedResult{OK: true, Message: msg, Changed: changed})
 	return 0
@@ -382,7 +372,7 @@ func applyRestoreAction(ed elevatedDeps, backupDir string, managed []string) (st
 		if rErr := ed.restoreHosts(ed.expectedHostsPath, origBackup); rErr != nil {
 			return "", false, rErr
 		}
-		return "hosts восстановлен из " + hosts.OrigBackupName, true, nil
+		return i18n.Tf("cli.restore.from_backup_line", hosts.OrigBackupName), true, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return "", false, err
@@ -395,7 +385,7 @@ func applyRestoreAction(ed elevatedDeps, backupDir string, managed []string) (st
 		return "", false, rErr
 	}
 	if !changed {
-		return "управляемые записи Spotify не найдены (без изменений)", false, nil
+		return i18n.T("cli.remove.none_detail"), false, nil
 	}
 	return "удалён управляемый блок Spotify из hosts", true, nil
 }

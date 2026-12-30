@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strconv"
 	"strings"
 
+	appcfg "github.com/Faboris1/Spotify-ipfinder/internal/config"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 	"github.com/Faboris1/Spotify-ipfinder/internal/ui"
@@ -49,7 +52,7 @@ func readLineCtx(ctx context.Context, br *bufio.Reader) (string, error) {
 
 func selectIP(ctx context.Context, r io.Reader, w io.Writer, theme ui.Theme, working []probe.IPResult) (probe.IPResult, error) {
 	if len(working) == 0 {
-		return probe.IPResult{}, errors.New("нет рабочих IP для выбора")
+		return probe.IPResult{}, errors.New(i18n.T("cli.err.select_empty"))
 	}
 	br := asBufReader(r)
 	for attempt := 0; attempt < maxSelectTries; attempt++ {
@@ -60,12 +63,12 @@ func selectIP(ctx context.Context, r io.Reader, w io.Writer, theme ui.Theme, wor
 		ui.RenderSelectPrompt(w, theme, len(working))
 		line, err := readLineCtx(ctx, br)
 		if err != nil && !errors.Is(err, io.EOF) {
-			return probe.IPResult{}, fmt.Errorf("чтение выбора: %w", err)
+			return probe.IPResult{}, fmt.Errorf(i18n.T("cli.err.select_read"), err)
 		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			if errors.Is(err, io.EOF) {
-				return probe.IPResult{}, errors.New("ввод завершён (EOF) без выбора IP; используйте --auto для автоматического режима")
+				return probe.IPResult{}, errors.New(i18n.T("cli.err.select_eof"))
 			}
 			return working[0], nil
 		}
@@ -73,18 +76,19 @@ func selectIP(ctx context.Context, r io.Reader, w io.Writer, theme ui.Theme, wor
 		if convErr == nil && idx >= 1 && idx <= len(working) {
 			return working[idx-1], nil
 		}
-		ui.RenderStepWarn(w, theme, fmt.Sprintf("Неверный ввод %q: введите число от 1 до %d.", trimmed, len(working)))
+		ui.RenderStepWarn(w, theme, i18n.Tf("cli.err.select_invalid", trimmed, len(working)))
 		if errors.Is(err, io.EOF) {
-			return probe.IPResult{}, errors.New("некорректный выбор IP до завершения ввода")
+			return probe.IPResult{}, errors.New(i18n.T("cli.err.select_eof_invalid"))
 		}
 	}
-	return probe.IPResult{}, fmt.Errorf("превышено число попыток выбора (%d)", maxSelectTries)
+	return probe.IPResult{}, errors.New(i18n.Tf("cli.err.select_max_tries", maxSelectTries))
 }
 
 func pickIP(ctx context.Context, cfg config, working []probe.IPResult, totalDomains int, d deps) (probe.IPResult, error) {
 	if cfg.Auto {
 		sel := working[0]
-		ui.RenderStepInfo(d.stdout, d.theme, "Автовыбор", fmt.Sprintf("%s (%d/%d, пинг %s)", sel.IP, sel.PassedCount, totalDomains, storage.FormatLatency(sel.Latency, sel.LatencyFailed)))
+		detail := i18n.Tf("cli.scan.auto_pick_detail", sel.IP, sel.PassedCount, totalDomains, storage.FormatLatency(sel.Latency, sel.LatencyFailed))
+		ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.step.auto_pick"), detail)
 		return sel, nil
 	}
 	if useInteractiveTUI(d) {
@@ -94,27 +98,27 @@ func pickIP(ctx context.Context, cfg config, working []probe.IPResult, totalDoma
 			if errors.Is(err, ui.ErrCancelled) {
 				return probe.IPResult{}, ui.ErrCancelled
 			}
-			return probe.IPResult{}, fmt.Errorf("ошибка выбора IP: %w", err)
+			return probe.IPResult{}, fmt.Errorf(i18n.T("cli.err.select_wrap"), err)
 		}
 		if idx < 0 || idx >= len(working) {
-			return probe.IPResult{}, fmt.Errorf("ошибка выбора IP: индекс %d вне диапазона", idx)
+			return probe.IPResult{}, errors.New(i18n.Tf("cli.err.select_oob", idx))
 		}
 		return working[idx], nil
 	}
 	sel, err := selectIP(ctx, d.stdin, d.stdout, d.theme, working)
 	if err != nil {
-		return probe.IPResult{}, fmt.Errorf("ошибка выбора IP: %w", err)
+		return probe.IPResult{}, fmt.Errorf(i18n.T("cli.err.select_wrap"), err)
 	}
 	return sel, nil
 }
 
 func doSpotifyRestart(ctx context.Context, d deps) string {
 	if err := d.restartSpotify(ctx); err != nil {
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Не удалось перезапустить Spotify: %v", err))
-		return "Spotify: перезапустите вручную"
+		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.spotify.restart_warn", err))
+		return i18n.T("cli.spotify.restart_manual")
 	}
-	ui.RenderStepOK(d.stdout, d.theme, "Spotify", "перезапущен", "")
-	return "Spotify перезапущен"
+	ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.spotify"), i18n.T("cli.spotify.restarted"), "")
+	return i18n.T("cli.spotify.restarted_line")
 }
 
 func maybeRestartSpotify(ctx context.Context, cfg config, d deps) string {
@@ -124,15 +128,15 @@ func maybeRestartSpotify(ctx context.Context, cfg config, d deps) string {
 	if cfg.RestartSpotify {
 		return doSpotifyRestart(ctx, d)
 	}
-	const reminder = "Перезапустите Spotify, чтобы изменения вступили в силу"
+	reminder := i18n.T("cli.spotify.restart_hint")
 	if !d.isInputTTY() || cfg.Auto {
 		return reminder
 	}
 	if useInteractiveTUI(d) {
-		yes, err := d.runConfirm(ctx, d.stdin, d.stdout, d.theme, "Перезапустить Spotify сейчас?", true)
+		yes, err := d.runConfirm(ctx, d.stdin, d.stdout, d.theme, i18n.T("cli.spotify.restart_prompt"), true)
 		if err != nil {
 			if !errors.Is(err, ui.ErrCancelled) {
-				ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Ошибка подтверждения перезапуска Spotify: %v", err))
+				ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.spotify.confirm_err", err))
 			}
 			return reminder
 		}
@@ -141,7 +145,7 @@ func maybeRestartSpotify(ctx context.Context, cfg config, d deps) string {
 		}
 		return doSpotifyRestart(ctx, d)
 	}
-	ui.RenderPrompt(d.stdout, d.theme, "Перезапустить Spotify сейчас? [Y/n]:")
+	ui.RenderPrompt(d.stdout, d.theme, i18n.T("cli.spotify.restart_prompt_yn"))
 	line, err := readLineCtx(ctx, asBufReader(d.stdin))
 	answer := strings.ToLower(strings.TrimSpace(line))
 	if err != nil && (!errors.Is(err, io.EOF) || answer == "") {
@@ -157,18 +161,58 @@ func maybeRestartSpotify(ctx context.Context, cfg config, d deps) string {
 
 func homeMenuItems() []ui.MenuItem {
 	return []ui.MenuItem{
-		{Key: "1", Title: "Найти и применить лучший IP", Hint: "Enter по умолчанию", Primary: true},
-		{Key: "2", Title: "Только проверить IP", Hint: "без изменения hosts"},
-		{Key: "3", Title: "Запустить в трее с автосторожем", Hint: "фоновый контроль"},
-		{Key: "4", Title: "Диагностика и статус", Hint: "hosts, IPv6, обновления"},
-		{Key: "5", Title: "Восстановить оригинальный hosts", Hint: "откат изменений"},
-		{Key: "0", Title: "Выход"},
+		{Key: "1", Title: i18n.T("cli.menu.item1_title"), Hint: i18n.T("cli.menu.item1_hint"), Primary: true},
+		{Key: "2", Title: i18n.T("cli.menu.item2_title"), Hint: i18n.T("cli.menu.item2_hint")},
+		{Key: "3", Title: i18n.T("cli.menu.item3_title"), Hint: i18n.T("cli.menu.item3_hint")},
+		{Key: "4", Title: i18n.T("cli.menu.item4_title"), Hint: i18n.T("cli.menu.item4_hint")},
+		{Key: "5", Title: i18n.T("cli.menu.item5_title"), Hint: i18n.T("cli.menu.item5_hint")},
+		{Key: "6", Title: i18n.T("cli.menu.item6_title"), Hint: i18n.T("tray.toggle_language")},
+		{Key: "0", Title: i18n.T("cli.menu.item0_title")},
 	}
+}
+
+func persistMenuLanguage(cfg config, appCfg appcfg.Config, d deps) {
+	if cfg.DryRun || d.configLoadErr != nil || d.saveConfig == nil {
+		return
+	}
+	if err := d.saveConfig(filepath.Join(d.baseDir, configFileName), appCfg); err != nil {
+		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.lang.save_err", err))
+	}
+}
+
+func maybePickFirstRunLanguage(ctx context.Context, cfg *config, explicit map[string]bool, appCfg *appcfg.Config, d deps) (stop bool, code int, skipPause bool) {
+	if explicit["lang"] || d.explicitLang || appCfg.Language != "" {
+		return false, 0, false
+	}
+	picker := d.runLangPicker
+	if picker == nil {
+		picker = ui.RunLanguagePicker
+	}
+	chosen, err := picker(ctx, d.stdin, d.stdout, d.theme, appName, "v"+appVersion)
+	if err != nil {
+		if errors.Is(err, ui.ErrCancelled) {
+			return true, 0, true
+		}
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.menu.read_err", err))
+		return true, 1, false
+	}
+	i18n.Set(chosen)
+	appCfg.Language = string(chosen)
+	cfg.Lang = string(chosen)
+	persistMenuLanguage(*cfg, *appCfg, d)
+	return false, 0, false
+}
+
+func toggleMenuLanguage(cfg *config, appCfg *appcfg.Config, d deps) {
+	next := i18n.Toggle()
+	appCfg.Language = string(next)
+	cfg.Lang = string(next)
+	persistMenuLanguage(*cfg, *appCfg, d)
 }
 
 func launchTrayFromMenu(cfg config, explicit map[string]bool, d deps) (int, bool) {
 	if cfg.DryRun {
-		ui.RenderStepInfo(d.stdout, d.theme, "Режим --dry-run", "трей не запущен")
+		ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.step.dry_run"), i18n.T("cli.dryrun.tray"))
 		return 0, true
 	}
 	exe, err := resolveExecutablePath()
@@ -178,10 +222,10 @@ func launchTrayFromMenu(cfg config, explicit map[string]bool, d deps) (int, bool
 	}
 	args := append([]string{"--tray"}, forwardDataDirArgs(cfg, explicit)...)
 	if err := d.launchTrayDetached(exe, args); err != nil {
-		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Не удалось запустить трей: %v", err))
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.menu.tray_launch_err", err))
 		return 1, false
 	}
-	fmt.Fprintln(d.stdout, "\n  ✅ Трей запущен рядом с часами")
+	fmt.Fprintf(d.stdout, "\n  ✅ %s\n", i18n.T("cli.menu.tray_launched"))
 	return 0, true
 }
 
@@ -193,7 +237,7 @@ func dispatchMenuChoice(ctx context.Context, cfg config, explicit map[string]boo
 		next := cfg
 		next.Apply = true
 		if !next.DryRun {
-			if stop, c := elevateWith("обновления hosts", func() error {
+			if stop, c := elevateWith(i18n.T("cli.action.update_hosts"), func() error {
 				return nextDeps.relaunchWithArgs(buildForwardArgs(next, explicit, "--apply"))
 			}, nextDeps); stop {
 				return true, c, false
@@ -211,7 +255,7 @@ func dispatchMenuChoice(ctx context.Context, cfg config, explicit map[string]boo
 		next := cfg
 		next.Restore = true
 		if !next.DryRun {
-			if stop, c := elevateWith("восстановления hosts", func() error {
+			if stop, c := elevateWith(i18n.T("cli.action.restore_hosts"), func() error {
 				return nextDeps.relaunchWithArgs(buildForwardArgs(next, explicit, "--restore"))
 			}, nextDeps); stop {
 				return true, c, false
@@ -219,7 +263,7 @@ func dispatchMenuChoice(ctx context.Context, cfg config, explicit map[string]boo
 		}
 		return true, runRestore(ctx, next, nextDeps.now(), nextDeps), false
 	case "0":
-		fmt.Fprintln(nextDeps.stdout, "\n  До встречи!")
+		fmt.Fprintf(nextDeps.stdout, "\n  %s\n", i18n.T("cli.menu.goodbye"))
 		return true, 0, true
 	default:
 		return false, 0, false
@@ -230,29 +274,31 @@ func showDoctorAndWait(ctx context.Context, cfg config, br *bufio.Reader, d deps
 	fmt.Fprintln(d.stdout)
 	_ = runDoctor(ctx, cfg, d)
 	fmt.Fprintln(d.stdout)
-	ui.RenderPrompt(d.stdout, d.theme, "Нажмите Enter, чтобы вернуться в меню:")
+	ui.RenderPrompt(d.stdout, d.theme, i18n.T("cli.menu.press_enter_return"))
 	_, err := readLineCtx(ctx, br)
 	return err == nil
 }
 
-func runHomeMenu(ctx context.Context, cfg config, explicit map[string]bool, d deps) (int, bool) {
-	if useInteractiveTUI(d) {
-		return runHomeMenuTUI(ctx, cfg, explicit, d)
+func runHomeMenu(ctx context.Context, cfg config, explicit map[string]bool, appCfg appcfg.Config, d deps) (int, bool) {
+	if stop, code, skip := maybePickFirstRunLanguage(ctx, &cfg, explicit, &appCfg, d); stop {
+		return code, skip
 	}
-	return runHomeMenuPlain(ctx, cfg, explicit, d)
+	if useInteractiveTUI(d) {
+		return runHomeMenuTUI(ctx, cfg, explicit, appCfg, d)
+	}
+	return runHomeMenuPlain(ctx, cfg, explicit, appCfg, d)
 }
 
-func runHomeMenuTUI(ctx context.Context, cfg config, explicit map[string]bool, d deps) (int, bool) {
+func runHomeMenuTUI(ctx context.Context, cfg config, explicit map[string]bool, appCfg appcfg.Config, d deps) (int, bool) {
 	br := asBufReader(d.stdin)
-	items := homeMenuItems()
 	for {
 		info, _, _ := buildStatusInfo(d)
-		choice, err := d.runMenu(ctx, d.stdin, d.stdout, d.theme, appName, "v"+appVersion, formatHeaderStatus(info), items)
+		choice, err := d.runMenu(ctx, d.stdin, d.stdout, d.theme, appName, "v"+appVersion, formatHeaderStatus(info), homeMenuItems())
 		if err != nil {
 			if errors.Is(err, ui.ErrCancelled) {
 				return 0, true
 			}
-			ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка чтения ввода: %v", err))
+			ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.menu.read_err", err))
 			return 1, false
 		}
 		if choice == "4" {
@@ -261,25 +307,28 @@ func runHomeMenuTUI(ctx context.Context, cfg config, explicit map[string]bool, d
 			}
 			continue
 		}
+		if choice == "6" {
+			toggleMenuLanguage(&cfg, &appCfg, d)
+			continue
+		}
 		if handled, code, skipPause := dispatchMenuChoice(ctx, cfg, explicit, choice, br, d); handled {
 			return code, skipPause
 		}
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Неверный выбор %q: введите 1–5 или 0.", choice))
+		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.menu.invalid_choice", choice))
 	}
 }
 
-func runHomeMenuPlain(ctx context.Context, cfg config, explicit map[string]bool, d deps) (int, bool) {
+func runHomeMenuPlain(ctx context.Context, cfg config, explicit map[string]bool, appCfg appcfg.Config, d deps) (int, bool) {
 	br := asBufReader(d.stdin)
-	items := homeMenuItems()
 	for {
 		info, _, _ := buildStatusInfo(d)
 		ui.RenderHeader(d.stdout, d.theme, appName, "v"+appVersion, formatHeaderStatus(info))
-		ui.RenderMenu(d.stdout, d.theme, items)
+		ui.RenderMenu(d.stdout, d.theme, homeMenuItems())
 		fmt.Fprintln(d.stdout)
-		ui.RenderPrompt(d.stdout, d.theme, "Выберите действие [1–5, 0] (Enter = 1):")
+		ui.RenderPrompt(d.stdout, d.theme, i18n.T("cli.menu.prompt"))
 		line, err := readLineCtx(ctx, br)
 		if err != nil && !errors.Is(err, io.EOF) {
-			ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка чтения ввода: %v", err))
+			ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.menu.read_err", err))
 			return 1, false
 		}
 		choice := strings.TrimSpace(line)
@@ -292,10 +341,14 @@ func runHomeMenuPlain(ctx context.Context, cfg config, explicit map[string]bool,
 			}
 			continue
 		}
+		if choice == "6" {
+			toggleMenuLanguage(&cfg, &appCfg, d)
+			continue
+		}
 		if handled, code, skipPause := dispatchMenuChoice(ctx, cfg, explicit, choice, br, d); handled {
 			return code, skipPause
 		}
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Неверный выбор %q: введите 1–5 или 0.", choice))
+		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.menu.invalid_choice", choice))
 		if errors.Is(err, io.EOF) {
 			return 1, false
 		}
@@ -306,6 +359,6 @@ func maybePauseOnExit(d deps, cfg config) {
 	if d.isStandalone == nil || !d.isStandalone() || cfg.Version || cfg.Auto || cfg.Tray || cfg.Watch {
 		return
 	}
-	fmt.Fprint(d.stdout, "\n  Нажмите Enter для выхода...")
+	fmt.Fprintf(d.stdout, "\n  %s", i18n.T("cli.menu.press_enter_exit"))
 	_, _ = asBufReader(d.stdin).ReadString('\n')
 }

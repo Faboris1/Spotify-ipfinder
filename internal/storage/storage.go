@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 )
 
@@ -44,12 +45,12 @@ func parsePublicIPv4Token(raw string) (string, bool) {
 // FormatLatency formats a probe latency duration for reports and console output.
 func FormatLatency(d time.Duration, failed bool) string {
 	if failed {
-		return "ошибка"
+		return i18n.T("storage.latency.error")
 	}
 	if d > 0 && d < time.Millisecond {
-		return "<1 мс"
+		return i18n.T("storage.latency.subms")
 	}
-	return fmt.Sprintf("%d мс", d.Milliseconds())
+	return i18n.Tf("storage.latency.ms", d.Milliseconds())
 }
 
 func filterUniquePublicIPv4(items []string) []string {
@@ -218,11 +219,16 @@ func SaveIPs(path string, existing, working []string, pruneDead bool) error {
 // summary of working IPs.
 func WriteResults(path string, generatedAt time.Time, results []ResultEntry, totalDomains int, minPass int) error {
 	var sb strings.Builder
-	sb.WriteString("=== Результаты проверки Spotify IP ===\n")
-	fmt.Fprintf(&sb, "Дата: %s\n", generatedAt.Format("2006-01-02 15:04:05"))
-	fmt.Fprintf(&sb, "Проверено IP: %d | Доменов: %d | Минимум для статуса РАБОТАЕТ: %d\n", len(results), totalDomains, minPass)
+	sb.WriteString(i18n.T("storage.results.title"))
+	sb.WriteString(i18n.Tf("storage.results.date", generatedAt.Format("2006-01-02 15:04:05")))
+	sb.WriteString(i18n.Tf("storage.results.summary", len(results), totalDomains, minPass))
 	sb.WriteString("\n")
-	sb.WriteString("IP                | Домены  | Пинг      | Статус\n")
+	fmt.Fprintf(&sb, "%-17s | %-7s | %-9s | %s\n",
+		i18n.T("storage.results.col_ip"),
+		i18n.T("storage.results.col_domains"),
+		i18n.T("storage.results.col_ping"),
+		i18n.T("storage.results.col_status"),
+	)
 	sb.WriteString("------------------|---------|-----------|-------------\n")
 
 	working := make([]ResultEntry, 0)
@@ -232,17 +238,17 @@ func WriteResults(path string, generatedAt time.Time, results []ResultEntry, tot
 			total = totalDomains
 		}
 		ping := FormatLatency(r.Latency, r.LatencyFailed)
-		status := "не подходит"
+		status := i18n.T("storage.results.status_failed")
 		if r.Working {
-			status = "РАБОТАЕТ"
+			status = i18n.T("storage.results.status_working")
 			working = append(working, r)
 		}
 		fmt.Fprintf(&sb, "%-17s | %2d/%-4d | %-9s | %s\n", r.IP, r.PassedCount, total, ping, status)
 	}
 
-	sb.WriteString("\n=== Рабочие IP ===\n")
+	sb.WriteString(i18n.T("storage.results.working_header"))
 	if len(working) == 0 {
-		sb.WriteString("Рабочие IP не найдены.\n")
+		sb.WriteString(i18n.T("storage.results.none"))
 	} else {
 		for _, r := range working {
 			total := r.TotalDomains
@@ -250,7 +256,7 @@ func WriteResults(path string, generatedAt time.Time, results []ResultEntry, tot
 				total = totalDomains
 			}
 			ping := FormatLatency(r.Latency, r.LatencyFailed)
-			fmt.Fprintf(&sb, "%s (%d/%d, пинг: %s)\n", r.IP, r.PassedCount, total, ping)
+			sb.WriteString(i18n.Tf("storage.results.working_line", r.IP, r.PassedCount, total, ping))
 		}
 	}
 

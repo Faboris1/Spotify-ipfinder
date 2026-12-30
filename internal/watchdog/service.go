@@ -13,6 +13,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/sources"
 	"github.com/Faboris1/Spotify-ipfinder/internal/spotify"
@@ -34,7 +35,11 @@ const (
 	eventErr  = "err"
 )
 
-var errNeedsAdmin = errors.New("требуются права администратора")
+type i18nError string
+
+func (e i18nError) Error() string { return i18n.T(string(e)) }
+
+var errNeedsAdmin = i18nError("watchdog.err_needs_admin")
 
 // Service owns application state, scan orchestration, hosts operations, and settings.
 type Service struct {
@@ -123,10 +128,10 @@ func applyDefaultIO(d Deps) Deps {
 func NewService(d Deps) *Service {
 	d = applyDefaults(d)
 	initialState := StateStarting
-	statusText := "Инициализация"
+	statusText := i18n.T("watchdog.status_init")
 	if !d.Config.Watchdog.Enabled {
 		initialState = StatePaused
-		statusText = "Мониторинг отключён"
+		statusText = i18n.T("watchdog.status_disabled")
 	}
 	s := &Service{
 		d:   d,
@@ -145,7 +150,7 @@ func NewService(d Deps) *Service {
 		cached, err := d.LoadResultsJSON(s.resultsJSONPath())
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				s.recordEvent(eventWarn, "Не удалось загрузить results.json: "+err.Error())
+				s.recordEvent(eventWarn, i18n.Tf("watchdog.event_results_json_load_err", err.Error()))
 			}
 		} else if len(cached.Results) > 0 {
 			s.mu.Lock()
@@ -257,7 +262,7 @@ func (s *Service) wake() {
 func (s *Service) refreshHostsStatus() {
 	st, err := s.d.ReadStatus(s.d.HostsPath, s.d.DataDir)
 	if err != nil {
-		s.recordEvent(eventWarn, "Не удалось прочитать hosts: "+err.Error())
+		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_hosts_read_err", err.Error()))
 		return
 	}
 	s.mu.Lock()
@@ -295,7 +300,7 @@ func (s *Service) removeManagedEntries(managed []string) (bool, error) {
 		return s.d.RemoveManagedResult(s.d.HostsPath, s.d.DataDir, managed)
 	}
 	if s.d.RemoveManaged == nil {
-		return false, errors.New("удаление записей hosts недоступно")
+		return false, i18nError("watchdog.err_remove_unavailable")
 	}
 	return true, s.d.RemoveManaged(s.d.HostsPath, s.d.DataDir, managed)
 }
@@ -305,7 +310,7 @@ func (s *Service) flushDNSIfEnabled(ctx context.Context, cfg config.Config) {
 		return
 	}
 	if err := s.d.FlushDNS(ctx); err != nil {
-		s.recordEvent(eventWarn, "Не удалось сбросить DNS: "+err.Error())
+		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_dns_flush_err", err.Error()))
 	}
 }
 
@@ -332,13 +337,13 @@ func (s *Service) RemoveHosts(ctx context.Context, allowUAC bool) error {
 		err = errNeedsAdmin
 	}
 	if err != nil {
-		s.recordEvent(eventErr, "Не удалось удалить записи из hosts: "+err.Error())
+		s.recordEvent(eventErr, i18n.Tf("watchdog.event_hosts_remove_err", err.Error()))
 		s.emitUpdate()
 		return err
 	}
-	msg := "Записи удалены из hosts — мониторинг на паузе"
+	msg := i18n.T("watchdog.msg_removed_paused")
 	if !changed {
-		msg = "Записи Spotify в hosts не найдены — мониторинг на паузе"
+		msg = i18n.T("watchdog.msg_removed_none_paused")
 	}
 	s.pauseAfterHostsAction(msg)
 	return nil
@@ -351,7 +356,7 @@ func (s *Service) RestoreHosts(ctx context.Context, allowUAC bool) error {
 	cfg := s.cfg
 	s.mu.Unlock()
 
-	msg := "Файл hosts восстановлен — мониторинг на паузе"
+	msg := i18n.T("watchdog.msg_restored_paused")
 	var err error
 	if s.d.IsAdmin() {
 		var changed bool
@@ -365,7 +370,7 @@ func (s *Service) RestoreHosts(ctx context.Context, allowUAC bool) error {
 		err = errNeedsAdmin
 	}
 	if err != nil {
-		s.recordEvent(eventErr, "Не удалось восстановить hosts: "+err.Error())
+		s.recordEvent(eventErr, i18n.Tf("watchdog.event_hosts_restore_err", err.Error()))
 		s.emitUpdate()
 		return err
 	}
@@ -378,12 +383,12 @@ func (s *Service) restoreHostsAdmin() (bool, string, error) {
 	info, statErr := os.Lstat(origPath)
 	if statErr == nil {
 		if !info.Mode().IsRegular() {
-			return false, "", errors.New("резервная копия hosts не является обычным файлом")
+			return false, "", i18nError("watchdog.err_backup_not_regular")
 		}
 		if err := s.d.RestoreHosts(s.d.HostsPath, origPath); err != nil {
 			return false, "", err
 		}
-		return true, "Файл hosts восстановлен — мониторинг на паузе", nil
+		return true, i18n.T("watchdog.msg_restored_paused"), nil
 	}
 	if !errors.Is(statErr, os.ErrNotExist) {
 		return false, "", statErr
@@ -393,9 +398,9 @@ func (s *Service) restoreHostsAdmin() (bool, string, error) {
 		return false, "", err
 	}
 	if !changed {
-		return false, "Исходная копия hosts отсутствует, записи не найдены — мониторинг на паузе", nil
+		return false, i18n.T("watchdog.msg_restored_none_paused"), nil
 	}
-	return true, "Исходная копия hosts отсутствует, записи удалены — мониторинг на паузе", nil
+	return true, i18n.T("watchdog.msg_restored_removed_paused"), nil
 }
 
 func (s *Service) pauseAfterHostsAction(msg string) {
@@ -417,13 +422,13 @@ func (s *Service) pauseAfterHostsAction(msg string) {
 // RestartSpotify delegates to the configured Spotify restart implementation.
 func (s *Service) RestartSpotify(ctx context.Context) error {
 	if s.d.RestartSpotify == nil {
-		return errors.New("перезапуск Spotify недоступен")
+		return i18nError("watchdog.err_restart_unavailable")
 	}
 	err := s.d.RestartSpotify(ctx)
 	if err != nil {
-		s.recordEvent(eventErr, "Не удалось перезапустить Spotify: "+err.Error())
+		s.recordEvent(eventErr, i18n.Tf("watchdog.event_spotify_restart_err", err.Error()))
 	} else {
-		s.recordEvent(eventInfo, "Spotify перезапущен")
+		s.recordEvent(eventInfo, i18n.T("watchdog.event_spotify_restarted"))
 	}
 	s.emitUpdate()
 	return err
@@ -447,7 +452,7 @@ func (s *Service) CheckForUpdate(ctx context.Context) (UpdateInfo, error) {
 	s.snap.LatestReleaseTag = info.LatestTag
 	s.snap.LatestReleaseURL = info.ReleaseURL
 	if isNew {
-		e := s.appendEventLocked(eventInfo, "Доступно обновление: "+info.LatestTag)
+		e := s.appendEventLocked(eventInfo, i18n.Tf("watchdog.event_update_available", info.LatestTag))
 		ev = &e
 	}
 	s.mu.Unlock()
@@ -456,7 +461,7 @@ func (s *Service) CheckForUpdate(ctx context.Context) (UpdateInfo, error) {
 	}
 	if isNew {
 		s.emitUpdate()
-		s.notify("Spotify-ipfinder", "Доступно обновление "+info.LatestTag)
+		s.notify(i18n.T("watchdog.notify_title"), i18n.Tf("watchdog.notify_update", info.LatestTag))
 	}
 	return info, nil
 }
@@ -466,7 +471,7 @@ func (s *Service) persistConfig() {
 		return
 	}
 	if s.d.ConfigCorrupt {
-		s.recordEvent(eventWarn, "config.json повреждён — сохранение настроек отключено")
+		s.recordEvent(eventWarn, i18n.T("watchdog.event_config_corrupt"))
 		return
 	}
 	s.saveMu.Lock()
@@ -476,7 +481,7 @@ func (s *Service) persistConfig() {
 	err := s.d.SaveConfig(s.configPath(), cfg)
 	s.saveMu.Unlock()
 	if err != nil {
-		s.recordEvent(eventWarn, "Не удалось сохранить настройки: "+err.Error())
+		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_config_save_err", err.Error()))
 	}
 }
 
@@ -490,11 +495,11 @@ func (s *Service) SetWatchdogEnabled(enabled bool) {
 		s.snap.NextCheckAt = time.Time{}
 		if !s.scanning && s.snap.State != StateNeedsApply {
 			s.snap.State = StatePaused
-			s.snap.StatusText = "Мониторинг отключён"
+			s.snap.StatusText = i18n.T("watchdog.status_disabled")
 		}
 	} else if !s.snap.ManualPaused && s.snap.State == StatePaused {
 		s.snap.State = StateStarting
-		s.snap.StatusText = "Мониторинг включён"
+		s.snap.StatusText = i18n.T("watchdog.status_enabled")
 		s.snap.NextCheckAt = time.Time{}
 	}
 	s.mu.Unlock()
@@ -512,11 +517,11 @@ func (s *Service) SetManualPaused(paused bool) {
 		s.snap.NextCheckAt = time.Time{}
 		if !s.scanning {
 			s.snap.State = StatePaused
-			s.snap.StatusText = "На паузе"
+			s.snap.StatusText = i18n.T("watchdog.status_paused")
 		}
 	} else if s.snap.WatchdogEnabled && s.snap.State == StatePaused {
 		s.snap.State = StateStarting
-		s.snap.StatusText = "Мониторинг возобновлён"
+		s.snap.StatusText = i18n.T("watchdog.status_resumed")
 		s.snap.NextCheckAt = time.Time{}
 	}
 	s.mu.Unlock()
@@ -540,6 +545,36 @@ func (s *Service) SetNotificationsEnabled(enabled bool) {
 	s.cfg.NotificationsEnabled = enabled
 	s.snap.NotificationsEnabled = enabled
 	s.mu.Unlock()
+	s.persistConfig()
+	s.emitUpdate()
+}
+
+// SetLanguage switches the active UI language, emits an event, persists config,
+// and notifies snapshot listeners.
+func (s *Service) SetLanguage(lang i18n.Lang) {
+	lang = i18n.Normalize(string(lang))
+	s.mu.Lock()
+	i18n.Set(lang)
+	s.cfg.Language = string(lang)
+	ev := s.appendEventLocked(eventInfo, i18n.Tf("ui.lang.saved", i18n.DisplayName(lang)))
+	s.mu.Unlock()
+	s.finishLanguageChange(ev)
+}
+
+// ToggleLanguage atomically switches between RU and EN under s.mu, emits an
+// event, persists config, and notifies snapshot listeners.
+func (s *Service) ToggleLanguage() i18n.Lang {
+	s.mu.Lock()
+	lang := i18n.Toggle()
+	s.cfg.Language = string(lang)
+	ev := s.appendEventLocked(eventInfo, i18n.Tf("ui.lang.saved", i18n.DisplayName(lang)))
+	s.mu.Unlock()
+	s.finishLanguageChange(ev)
+	return lang
+}
+
+func (s *Service) finishLanguageChange(ev Event) {
+	s.dispatchEvent(ev)
 	s.persistConfig()
 	s.emitUpdate()
 }

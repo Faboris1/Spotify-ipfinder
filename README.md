@@ -6,7 +6,7 @@
 
 Windows CLI that finds working proxy IPs for Spotify (including Liked Songs covers) and updates hosts safely.
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-1DB954.svg)](./LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-1DB954.svg)](./LICENSE)
 [![CI](https://github.com/Faboris1/Spotify-ipfinder/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Faboris1/Spotify-ipfinder/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Faboris1/Spotify-ipfinder?sort=semver&color=1DB954&label=Release)](https://github.com/Faboris1/Spotify-ipfinder/releases)
 [![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -31,7 +31,7 @@ Spotify-ipfinder is a single-file native Go `.exe` for Windows (no Python, no `c
 
 ## Install
 
-Download `Spotify-ipfinder.exe` from [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) and double-click it. It opens the arrow-key menu, asks for administrator rights only when modifying `hosts` or Task Scheduler, and lets you start the tray icon and watchdog in the background with option `3`.
+Download `Spotify-ipfinder.exe` from [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) and double-click it. On first launch it asks for a language (RU/EN) and opens the arrow-key menu; you can switch later via menu option `6` or the tray. It asks for administrator rights only when modifying `hosts` or Task Scheduler, and lets you start the tray icon and watchdog in the background with option `3`.
 
 Or install with Go (requires Go 1.27.5+):
 
@@ -43,7 +43,7 @@ go install github.com/Faboris1/Spotify-ipfinder/cmd/Spotify-ipfinder@latest
 <summary>Build from source</summary>
 
 ```powershell
-go build -trimpath -ldflags="-s -w -X main.appVersion=2.0.1" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
+go build -trimpath -ldflags="-s -w -X main.appVersion=2.1.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
 go test ./...
 ```
 
@@ -87,6 +87,7 @@ go test ./...
 | `--timeout` | `4s` | Per-request timeout (`> 0`) |
 | `--min-pass` | `9` | Minimum passed domains to count an IP as working (`>= 1`) |
 | `--no-color` | `false` | Disable ANSI colors and spinner animations (also respects `NO_COLOR`) |
+| `--lang` | `""` | UI language: `ru` or `en` (defaults to saved `config.json` or `ru`) |
 | `--version` | `false` | Print version and exit |
 
 ## Restore hosts
@@ -101,4 +102,4 @@ The public IPs come from third-party SNI proxies. Traffic stays TLS-encrypted, s
 
 ## License
 
-[Apache-2.0](./LICENSE) — Doni Moore ([@Faboris1](https://github.com/Faboris1))
+[GNU AGPL-3.0-or-later](./LICENSE) — Doni Moore ([@Faboris1](https://github.com/Faboris1))

@@ -183,6 +183,12 @@ func TestManager_ErrorsAndDefaults(t *testing.T) {
 	if err := m.UninstallElevated(canceled); !errors.Is(err, context.Canceled) {
 		t.Fatalf("UninstallElevated(canceled) = %v", err)
 	}
+	if err := InstallElevated(canceled, src); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pkg InstallElevated(canceled) = %v", err)
+	}
+	if err := UninstallElevated(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pkg UninstallElevated(canceled) = %v", err)
+	}
 	if err := m.createTask(context.Background(), "   "); err == nil {
 		t.Error("expected empty exe error")
 	}
@@ -214,6 +220,9 @@ func TestManager_ErrorsAndDefaults(t *testing.T) {
 func TestCopyFileAtomic_RejectsDirTarget(t *testing.T) {
 	t.Parallel()
 	src := writeTempExe(t, "src.exe")
+	if err := copyFileAtomic(t.TempDir(), filepath.Join(t.TempDir(), "dst.exe")); err == nil {
+		t.Fatal("expected error when src is directory")
+	}
 	if err := copyFileAtomic(src, t.TempDir()); err == nil {
 		t.Fatal("expected error when target is directory")
 	}

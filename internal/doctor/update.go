@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -386,9 +388,19 @@ func decodeReleaseInfo(r io.Reader) (ReleaseInfo, error) {
 	return info, nil
 }
 
+func isSafeRepoPath(p string) bool {
+	if strings.Contains(p, `\`) || !strings.HasPrefix(p, githubRepoPathPfx) {
+		return false
+	}
+	if slices.Contains(strings.Split(p, "/"), "..") {
+		return false
+	}
+	return strings.HasPrefix(path.Clean(p), githubRepoPathPfx)
+}
+
 func validateReleaseHTMLURL(rawURL string) error {
 	u, err := url.Parse(rawURL)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Host, "github.com") || u.User != nil || !strings.HasPrefix(u.Path, githubRepoPathPfx) {
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Host, "github.com") || u.User != nil || u.Opaque != "" || !isSafeRepoPath(u.Path) {
 		return fmt.Errorf("untrusted release html_url: %q", sanitizeText(rawURL))
 	}
 	return nil

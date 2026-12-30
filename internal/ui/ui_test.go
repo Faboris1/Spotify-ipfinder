@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
 func TestStripANSIAndVisibleWidth(t *testing.T) {
@@ -301,7 +303,8 @@ func TestWorkingTableExact64Cols(t *testing.T) {
 				out := FormatWorkingTable(m.theme, sampleRows(), 15, sel)
 				assertWidth64(t, name, out)
 				plain := StripANSI(out)
-				for _, want := range []string{"#", "Обложки", "🏆 Лучший", "✅", "● Работает", "— Частичный", "<1 мс", "ошибка", tcpCaption} {
+				tcpCap := i18n.T("ui.tcp_caption")
+				for _, want := range []string{"#", "Обложки", "🏆 Лучший", "✅", "● Работает", "— Частичный", "<1 мс", "ошибка", tcpCap} {
 					if !strings.Contains(plain, want) {
 						t.Errorf("table missing %q:\n%s", want, plain)
 					}
@@ -329,7 +332,7 @@ func TestWorkingTableExact64Cols(t *testing.T) {
 				if !strings.HasPrefix(prevLine, "╰") {
 					t.Errorf("expected box bottom line before caption, got %q", prevLine)
 				}
-				if !strings.Contains(StripANSI(lastLine), tcpCaption) {
+				if !strings.Contains(StripANSI(lastLine), tcpCap) {
 					t.Errorf("expected TCP caption on line after ╰, got %q", lastLine)
 				}
 				if m.theme.Color && !strings.Contains(lastLine, "38;2;121;130;136") {
@@ -342,7 +345,7 @@ func TestWorkingTableExact64Cols(t *testing.T) {
 			var buf bytes.Buffer
 			RenderWorkingTable(&buf, m.theme, nil, 15)
 			assertWidth64(t, "empty_"+m.name, buf.String())
-			if strings.Contains(StripANSI(buf.String()), tcpCaption) {
+			if strings.Contains(StripANSI(buf.String()), i18n.T("ui.tcp_caption")) {
 				t.Errorf("empty table must not emit TCP caption:\n%s", StripANSI(buf.String()))
 			}
 		})
@@ -376,7 +379,7 @@ func TestHeaderMenuStatusSummaryHelpers(t *testing.T) {
 		if got := VisibleWidth(lines[len(lines)-1]); got != 64 {
 			t.Errorf("header rule width = %d; want 64", got)
 		}
-		if !strings.Contains(StripANSI(buf.String()), defaultSubtitle) {
+		if !strings.Contains(StripANSI(buf.String()), i18n.T("ui.subtitle.default")) {
 			t.Errorf("missing default subtitle:\n%s", StripANSI(buf.String()))
 		}
 

@@ -35,7 +35,7 @@ func TestInteractiveHomeMenuTUI(t *testing.T) {
 		seq := []string{"4", "9", "0"}
 		calls := 0
 		d.runMenu = func(_ context.Context, _ io.Reader, _ io.Writer, _ ui.Theme, name, ver, _ string, items []ui.MenuItem) (string, error) {
-			if name != appName || ver != "v"+appVersion || len(items) != 6 {
+			if name != appName || ver != "v"+appVersion || len(items) != 7 {
 				t.Fatalf("unexpected menu args: name=%q ver=%q items=%d", name, ver, len(items))
 			}
 			ch := seq[calls]

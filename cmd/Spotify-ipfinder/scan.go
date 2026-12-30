@@ -11,6 +11,7 @@ import (
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
@@ -93,13 +94,13 @@ func checkOrigBackupExists(origBackup string, d deps) (bool, error) {
 
 func runRestore(ctx context.Context, cfg config, start time.Time, d deps) int {
 	if cfg.DryRun {
-		ui.RenderStepInfo(d.stdout, d.theme, "Режим --dry-run", "hosts не восстановлен")
+		ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.step.dry_run"), i18n.T("cli.dryrun.restore"))
 		return 0
 	}
 	origBackup := filepath.Join(d.baseDir, hosts.OrigBackupName)
 	hasBackup, err := checkOrigBackupExists(origBackup, d)
 	if err != nil {
-		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка проверки %s: %v", hosts.OrigBackupName, err))
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.backup_check", hosts.OrigBackupName, err))
 		return 1
 	}
 	hostDetail, changed, err := performRestore(origBackup, hasBackup, d)
@@ -114,66 +115,66 @@ func runRestore(ctx context.Context, cfg config, start time.Time, d deps) int {
 			lines = append(lines, spLine)
 		}
 	} else {
-		lines = append(lines, "DNS-кэш не сбрасывался")
+		lines = append(lines, i18n.T("cli.scan.dns_not_flushed"))
 	}
 	fmt.Fprintln(d.stdout)
-	ui.RenderSummary(d.stdout, d.theme, "Восстановление завершено", formatElapsed(d.now().Sub(start)), lines, false)
+	ui.RenderSummary(d.stdout, d.theme, i18n.T("cli.restore.summary"), formatElapsed(d.now().Sub(start)), lines, false)
 	return 0
 }
 
 func performRestore(origBackup string, hasBackup bool, d deps) (string, bool, error) {
 	if hasBackup {
 		if err := d.restoreHosts(d.hostsPath, origBackup); err != nil {
-			return "", false, fmt.Errorf("ошибка восстановления hosts из %s: %w", hosts.OrigBackupName, err)
+			return "", false, fmt.Errorf(i18n.T("cli.err.restore_backup"), hosts.OrigBackupName, err)
 		}
-		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", "восстановлен из "+hosts.OrigBackupName, "")
-		return "hosts восстановлен из " + hosts.OrigBackupName, true, nil
+		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.Tf("cli.restore.from_backup", hosts.OrigBackupName), "")
+		return i18n.Tf("cli.restore.from_backup_line", hosts.OrigBackupName), true, nil
 	}
 	changed, err := removeManagedViaDeps(d, domains.AllManagedHosts(true))
 	if err != nil {
-		return "", false, fmt.Errorf("ошибка очистки управляемого блока в hosts: %w", err)
+		return "", false, fmt.Errorf(i18n.T("cli.err.restore_block"), err)
 	}
 	if !changed {
-		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", "управляемые записи Spotify не найдены (без изменений)", "")
-		return fmt.Sprintf("управляемые записи Spotify не найдены (копия %s не найдена)", hosts.OrigBackupName), false, nil
+		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.T("cli.remove.none_detail"), "")
+		return i18n.Tf("cli.restore.none_line", hosts.OrigBackupName), false, nil
 	}
-	ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", fmt.Sprintf("удалён блок %s и записи Spotify", hosts.BeginMarker), "")
-	return fmt.Sprintf("удалён блок %s (копия %s не найдена)", hosts.BeginMarker, hosts.OrigBackupName), true, nil
+	ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.Tf("cli.restore.block_detail", hosts.BeginMarker), "")
+	return i18n.Tf("cli.restore.block_line", hosts.BeginMarker, hosts.OrigBackupName), true, nil
 }
 
 func flushDNSReport(ctx context.Context, d deps) string {
 	if err := d.flushDNS(ctx); err != nil {
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Не удалось сбросить DNS-кэш: %v", err))
-		return "DNS-кэш: не удалось сбросить"
+		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.scan.dns_flush_warn", err))
+		return i18n.T("cli.scan.dns_flush_failed")
 	}
-	ui.RenderStepOK(d.stdout, d.theme, "DNS-кэш", "сброшен", "")
-	return "DNS-кэш сброшен"
+	ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.dns"), i18n.T("cli.scan.dns_flushed"), "")
+	return i18n.T("cli.scan.dns_flushed_line")
 }
 
 func renderNoCandidatesState(d deps) {
 	fmt.Fprintln(d.stdout)
-	ui.RenderEmptyState(d.stdout, d.theme, "Не найдено ни одного IP-кандидата", []string{
-		"Проверьте подключение к интернету, VPN или настройки фаервола.",
-		"Добавьте рабочие IP в " + ipsFileName + " рядом с программой.",
-		"Запустите --doctor для диагностики или --restore для отката hosts.",
+	ui.RenderEmptyState(d.stdout, d.theme, i18n.T("cli.empty.no_candidates_title"), []string{
+		i18n.T("cli.empty.no_candidates_h1"),
+		i18n.Tf("cli.empty.no_candidates_h2", ipsFileName),
+		i18n.T("cli.empty.no_candidates_h3"),
 	})
 }
 
 func renderNoAliveState(d deps) {
 	fmt.Fprintln(d.stdout)
-	ui.RenderEmptyState(d.stdout, d.theme, "Ни один IP не ответил на open.spotify.com", []string{
-		"Проверьте интернет, отключите VPN/прокси и повторите попытку.",
-		"Увеличьте --timeout или попробуйте флаг --extra-cdn.",
-		"Запустите --doctor для диагностики или --restore для отката hosts.",
+	ui.RenderEmptyState(d.stdout, d.theme, i18n.T("cli.empty.no_alive_title"), []string{
+		i18n.T("cli.empty.no_alive_h1"),
+		i18n.T("cli.empty.no_alive_h2"),
+		i18n.T("cli.empty.no_alive_h3"),
 	})
 }
 
 func renderNoWorkingState(d deps, minPass, totalDomains int) {
 	fmt.Fprintln(d.stdout)
-	ui.RenderEmptyState(d.stdout, d.theme, fmt.Sprintf("Рабочие IP (минимум %d/%d доменов) не найдены", minPass, totalDomains), []string{
-		fmt.Sprintf("Попробуйте снизить порог --min-pass (сейчас %d) или добавить --extra-cdn.", minPass),
-		"Проверьте интернет/VPN и повторите проверку позже.",
-		"Запустите --doctor для диагностики или --restore для отката hosts.",
+	ui.RenderEmptyState(d.stdout, d.theme, i18n.Tf("cli.empty.no_working_title", minPass, totalDomains), []string{
+		i18n.Tf("cli.empty.no_working_h1", minPass),
+		i18n.T("cli.empty.no_working_h2"),
+		i18n.T("cli.empty.no_working_h3"),
 	})
 }
 
@@ -187,7 +188,7 @@ func collectCandidates(ctx context.Context, ipsPath string, d deps) ([]string, b
 	localIPs, err := d.loadIPs(ipsPath)
 	localLoadOK := err == nil
 	if err != nil {
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Не удалось прочитать %s: %v", ipsFileName, err))
+		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.err.ips_read_warn", ipsFileName, err))
 	}
 	seeded := localIPs
 	if st, stErr := d.readStatus(d.hostsPath, d.baseDir); stErr == nil && st.Active {
@@ -196,14 +197,14 @@ func collectCandidates(ctx context.Context, ipsPath string, d deps) ([]string, b
 		}
 	}
 	var onlineIPs, warnings []string
-	stepErr := d.runStep(ctx, d.stdout, d.theme, "Источники", func(ctx context.Context, _ ui.StepReporter) (ui.StepOutcome, error) {
+	stepErr := d.runStep(ctx, d.stdout, d.theme, i18n.T("cli.step.sources"), func(ctx context.Context, _ ui.StepReporter) (ui.StepOutcome, error) {
 		fetchStart := d.now()
 		onlineIPs, warnings = d.fetchOnlineIPs(ctx, d.sourceURLs, nil, sourceFetchLimit)
 		if err := ctx.Err(); err != nil {
 			return ui.StepOutcome{Failed: true, Summary: err.Error()}, err
 		}
 		return ui.StepOutcome{
-			Summary: fmt.Sprintf("%d IP из %d списков", len(onlineIPs), len(d.sourceURLs)),
+			Summary: i18n.Tf("cli.scan.sources_summary", len(onlineIPs), len(d.sourceURLs)),
 			Elapsed: formatElapsed(d.now().Sub(fetchStart)),
 		}, nil
 	})
@@ -216,33 +217,33 @@ func collectCandidates(ctx context.Context, ipsPath string, d deps) ([]string, b
 		renderNoCandidatesState(d)
 		return localIPs, localLoadOK, nil, errEmptyState
 	}
-	ui.RenderStepInfo(d.stdout, d.theme, "Кандидаты", fmt.Sprintf("%d локальных + %d онлайн → %d уникальных", len(localIPs), len(onlineIPs), len(candidates)))
+	ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.step.candidates"), i18n.Tf("cli.scan.candidates_summary", len(localIPs), len(onlineIPs), len(candidates)))
 	return localIPs, localLoadOK, candidates, nil
 }
 
 func runStage1(ctx context.Context, candidates []string, d deps) ([]string, error) {
 	var alive []string
-	stepErr := d.runStep(ctx, d.stdout, d.theme, "Доступность", func(ctx context.Context, rep ui.StepReporter) (ui.StepOutcome, error) {
+	stepErr := d.runStep(ctx, d.stdout, d.theme, i18n.T("cli.step.stage1"), func(ctx context.Context, rep ui.StepReporter) (ui.StepOutcome, error) {
 		start := d.now()
 		var err error
 		alive, err = d.checkStage1(ctx, candidates, func(done, total, aliveCount int) {
-			rep.Update(done, total, fmt.Sprintf("живых: %d", aliveCount))
+			rep.Update(done, total, i18n.Tf("cli.scan.stage1_progress", aliveCount))
 		})
 		elapsed := formatElapsed(d.now().Sub(start))
 		if err != nil {
 			return ui.StepOutcome{Failed: true, Summary: err.Error()}, err
 		}
 		if len(alive) == 0 {
-			return ui.StepOutcome{Failed: true, Summary: fmt.Sprintf("живых 0/%d", len(candidates))}, errEmptyState
+			return ui.StepOutcome{Failed: true, Summary: i18n.Tf("cli.scan.stage1_summary", 0, len(candidates))}, errEmptyState
 		}
-		return ui.StepOutcome{Summary: fmt.Sprintf("живых %d/%d", len(alive), len(candidates)), Elapsed: elapsed}, nil
+		return ui.StepOutcome{Summary: i18n.Tf("cli.scan.stage1_summary", len(alive), len(candidates)), Elapsed: elapsed}, nil
 	})
 	if stepErr != nil {
 		if errors.Is(stepErr, errEmptyState) {
 			renderNoAliveState(d)
 			return nil, errEmptyState
 		}
-		return nil, fmt.Errorf("ошибка проверки доступности: %w", stepErr)
+		return nil, fmt.Errorf(i18n.T("cli.err.stage1"), stepErr)
 	}
 	return alive, nil
 }
@@ -250,20 +251,20 @@ func runStage1(ctx context.Context, candidates []string, d deps) ([]string, erro
 func runStage2(ctx context.Context, alive []string, checks []domains.DomainCheck, d deps) ([]probe.IPResult, error) {
 	totalDomains := len(checks)
 	var results []probe.IPResult
-	stepErr := d.runStep(ctx, d.stdout, d.theme, "Домены и обложки", func(ctx context.Context, rep ui.StepReporter) (ui.StepOutcome, error) {
+	stepErr := d.runStep(ctx, d.stdout, d.theme, i18n.T("cli.step.stage2"), func(ctx context.Context, rep ui.StepReporter) (ui.StepOutcome, error) {
 		start := d.now()
 		var err error
 		results, err = d.fullCheck(ctx, alive, checks, func(done, total int) {
-			rep.Update(done, total, fmt.Sprintf("%d IP × %d доменов", len(alive), totalDomains))
+			rep.Update(done, total, i18n.Tf("cli.scan.stage2_summary", len(alive), totalDomains))
 		})
 		elapsed := formatElapsed(d.now().Sub(start))
 		if err != nil {
 			return ui.StepOutcome{Failed: true, Summary: err.Error()}, err
 		}
-		return ui.StepOutcome{Summary: fmt.Sprintf("%d IP × %d доменов", len(results), totalDomains), Elapsed: elapsed}, nil
+		return ui.StepOutcome{Summary: i18n.Tf("cli.scan.stage2_summary", len(results), totalDomains), Elapsed: elapsed}, nil
 	})
 	if stepErr != nil {
-		return nil, fmt.Errorf("ошибка проверки доменов и обложек: %w", stepErr)
+		return nil, fmt.Errorf(i18n.T("cli.err.stage2"), stepErr)
 	}
 	return results, nil
 }
@@ -275,9 +276,9 @@ func saveScanReports(cfg config, resultsPath string, results []probe.IPResult, t
 	entries := toResultEntries(results, cfg.MinPass)
 	now := d.now()
 	if err := d.writeResults(resultsPath, now, entries, totalDomains, cfg.MinPass); err != nil {
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Не удалось сохранить %s: %v", resultsFileName, err))
+		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.err.results_save_warn", resultsFileName, err))
 	} else {
-		ui.RenderStepOK(d.stdout, d.theme, "Отчёт", resultsFileName, "")
+		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.report"), resultsFileName, "")
 	}
 	if d.saveResultsJSON != nil {
 		jsonPath := filepath.Join(d.baseDir, resultsJSONFileName)
@@ -286,7 +287,7 @@ func saveScanReports(cfg config, resultsPath string, results []probe.IPResult, t
 			ElapsedSec: elapsed.Seconds(), Results: entries,
 		}
 		if err := d.saveResultsJSON(jsonPath, snap); err != nil {
-			ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Не удалось сохранить %s: %v", resultsJSONFileName, err))
+			ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.err.results_save_warn", resultsJSONFileName, err))
 		}
 	}
 }
@@ -317,7 +318,7 @@ func saveWorkingIPs(ctx context.Context, cfg config, ipsPath string, localIPs []
 		return err
 	}
 	if !localLoadOK {
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Обновление %s пропущено из-за ошибки чтения файла.", ipsFileName))
+		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.err.ips_skip_update", ipsFileName))
 		return nil
 	}
 	workingIPs := make([]string, len(working))
@@ -325,7 +326,7 @@ func saveWorkingIPs(ctx context.Context, cfg config, ipsPath string, localIPs []
 		workingIPs[i] = r.IP
 	}
 	if err := d.saveIPs(ipsPath, localIPs, workingIPs, cfg.Prune); err != nil {
-		ui.RenderStepWarn(d.stderr, d.theme, fmt.Sprintf("Не удалось обновить %s: %v", ipsFileName, err))
+		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.err.ips_update_warn", ipsFileName, err))
 	}
 	return nil
 }
@@ -355,13 +356,13 @@ func applySelection(ctx context.Context, cfg config, ipsPath string, localIPs []
 	}
 	changed, err := writeHostsChoice(cfg, sel, d)
 	if err != nil {
-		return probe.IPResult{}, false, "", fmt.Errorf("ошибка обновления hosts: %w", err)
+		return probe.IPResult{}, false, "", errors.New(i18n.Tf("cli.err.hosts_update", err))
 	}
 	if !changed {
-		ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", fmt.Sprintf("%s (без изменений, DNS не сбрасывался)", sel.IP), "")
-		return sel, false, "без изменений (DNS не сбрасывался)", nil
+		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.Tf("cli.scan.hosts_unchanged", sel.IP), "")
+		return sel, false, i18n.T("cli.scan.dns_unchanged"), nil
 	}
-	ui.RenderStepOK(d.stdout, d.theme, "Файл hosts", fmt.Sprintf("%s (%d доменов)", sel.IP, len(sel.PassedDomains)), "")
+	ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.Tf("cli.scan.hosts_updated", sel.IP, len(sel.PassedDomains)), "")
 	dnsLine := flushDNSReport(ctx, d)
 	return sel, true, dnsLine, nil
 }
@@ -372,7 +373,7 @@ func elevateWith(action string, fn func() error, d deps) (bool, int) {
 	}
 	ui.RenderPermissionNotice(d.stdout, d.theme, action)
 	if err := fn(); err != nil {
-		ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Не удалось перезапустить с правами администратора: %v", err))
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.elevate_relaunch", err))
 		return true, 1
 	}
 	return true, 0
@@ -382,9 +383,9 @@ func maybeElevate(cfg config, d deps) (bool, int) {
 	if cfg.Check || cfg.Status || cfg.Doctor || cfg.DryRun || cfg.Tray || cfg.Watch || cfg.Autostart != "" || cfg.Pick != "" || cfg.Remove {
 		return false, 0
 	}
-	action := "обновления hosts"
+	action := i18n.T("cli.action.update_hosts")
 	if cfg.Restore {
-		action = "восстановления hosts"
+		action = i18n.T("cli.action.restore_hosts")
 	}
 	return elevateWith(action, d.relaunchAdmin, d)
 }
@@ -393,17 +394,17 @@ func reportCheckResult(cfg config, workingCount, totalDomains int, start time.Ti
 	if workingCount == 0 {
 		renderNoWorkingState(d, cfg.MinPass, totalDomains)
 	}
-	status := fmt.Sprintf("Найдено рабочих IP: %d (минимум %d/%d доменов)", workingCount, cfg.MinPass, totalDomains)
+	status := i18n.Tf("cli.scan.check_found", workingCount, cfg.MinPass, totalDomains)
 	if workingCount == 0 {
-		status = fmt.Sprintf("Рабочих IP (минимум %d/%d доменов) не найдено", cfg.MinPass, totalDomains)
+		status = i18n.Tf("cli.scan.check_none", cfg.MinPass, totalDomains)
 	}
-	note := "Режим --check: файлы и hosts не изменены"
+	note := i18n.T("cli.scan.check_mode_note")
 	if cfg.DryRun {
-		note = "Режим --dry-run: файлы и hosts не изменены"
+		note = i18n.T("cli.scan.dry_mode_note")
 	}
 	isErr := workingCount == 0
 	fmt.Fprintln(d.stdout)
-	ui.RenderSummary(d.stdout, d.theme, "Проверка завершена", formatElapsed(d.now().Sub(start)), []string{status, note}, isErr)
+	ui.RenderSummary(d.stdout, d.theme, i18n.T("cli.scan.check_done"), formatElapsed(d.now().Sub(start)), []string{status, note}, isErr)
 	if isErr {
 		return 1
 	}
@@ -416,14 +417,14 @@ func reportApplySummary(sel probe.IPResult, totalDomains int, dnsLine, spotifyLi
 		miscMark = "✅"
 	}
 	lines := []string{
-		fmt.Sprintf("IP: %s · %d/%d доменов · пинг %s", sel.IP, sel.PassedCount, totalDomains, storage.FormatLatency(sel.Latency, sel.LatencyFailed)),
-		fmt.Sprintf("Обложки (%s): %s · %s", miscCDNHost, miscMark, dnsLine),
+		i18n.Tf("cli.scan.apply_ip_line", sel.IP, sel.PassedCount, totalDomains, storage.FormatLatency(sel.Latency, sel.LatencyFailed)),
+		i18n.Tf("cli.scan.apply_covers_line", miscCDNHost, miscMark, dnsLine),
 	}
 	if spotifyLine != "" {
 		lines = append(lines, spotifyLine)
 	}
 	fmt.Fprintln(d.stdout)
-	ui.RenderSummary(d.stdout, d.theme, "Готово", formatElapsed(d.now().Sub(start)), lines, false)
+	ui.RenderSummary(d.stdout, d.theme, i18n.T("cli.scan.apply_done"), formatElapsed(d.now().Sub(start)), lines, false)
 }
 
 func runApplyAction(ctx context.Context, cfg config, start time.Time, d deps) int {
@@ -432,14 +433,14 @@ func runApplyAction(ctx context.Context, cfg config, start time.Time, d deps) in
 	localIPs, localLoadOK, candidates, err := collectCandidates(ctx, ipsPath, d)
 	if err != nil {
 		if !errors.Is(err, errEmptyState) {
-			ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка: %v.", err))
+			ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.generic", err))
 		}
 		return 1
 	}
 	working, totalDomains, err := runProbes(ctx, cfg, candidates, resultsPath, d)
 	if err != nil {
 		if !errors.Is(err, errEmptyState) {
-			ui.RenderStepErr(d.stderr, d.theme, fmt.Sprintf("Ошибка: %v.", err))
+			ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.generic", err))
 		}
 		return 1
 	}
@@ -453,7 +454,7 @@ func runApplyAction(ctx context.Context, cfg config, start time.Time, d deps) in
 	sel, changed, dnsLine, err := applySelection(ctx, cfg, ipsPath, localIPs, localLoadOK, working, totalDomains, d)
 	if err != nil {
 		if errors.Is(err, ui.ErrCancelled) {
-			ui.RenderStepInfo(d.stdout, d.theme, "Выбор отменён", "hosts и ips.txt не изменены")
+			ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.scan.selection_cancel"), i18n.T("cli.scan.selection_cancel_d"))
 			return 0
 		}
 		ui.RenderStepErr(d.stderr, d.theme, err.Error())

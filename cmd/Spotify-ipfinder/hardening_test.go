@@ -148,6 +148,28 @@ func TestRotatingLogSanitizesAndPreservesOnRenameFailure(t *testing.T) {
 	if !strings.Contains(string(after), "hello") || !strings.Contains(string(after), "additional line") {
 		t.Fatalf("rename failure must preserve existing log and append, got %q", string(after))
 	}
+
+	// Normal rotation moves current log to .1 and opens a fresh file with O_EXCL.
+	rotDir := t.TempDir()
+	rotPath := logFilePath(rotDir)
+	lg3, err := openRotatingLog(rotPath, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lg3.Printf("first line")
+	lg3.Printf("second line triggers clean rotation to .1")
+	lg3.Close()
+	bkData, err := os.ReadFile(rotPath + ".1")
+	if err != nil {
+		t.Fatalf("expected rotated backup .1: %v", err)
+	}
+	curData, err := os.ReadFile(rotPath)
+	if err != nil {
+		t.Fatalf("expected fresh log after rotation: %v", err)
+	}
+	if !strings.Contains(string(bkData), "first line") || !strings.Contains(string(curData), "second line") || strings.Contains(string(curData), "first line") {
+		t.Fatalf("unexpected rotation split: bk=%q cur=%q", string(bkData), string(curData))
+	}
 }
 
 func TestTrayAdapterSpawnShutdownCheckUpdateAndConfigOverlay(t *testing.T) {
