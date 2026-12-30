@@ -1,0 +1,87 @@
+// Package iputil validates, filters, and parses public IPv4 candidate addresses.
+package iputil
+
+import (
+	"bufio"
+	"io"
+	"net/netip"
+	"strings"
+)
+
+// nonPublicIPv4Prefixes lists all IPv4 ranges that must never be probed as public hosts.
+var nonPublicIPv4Prefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // "This network" (RFC 1122)
+	netip.MustParsePrefix("10.0.0.0/8"),      // Private-Use (RFC 1918)
+	netip.MustParsePrefix("100.64.0.0/10"),   // Shared Address Space / CGNAT (RFC 6598)
+	netip.MustParsePrefix("127.0.0.0/8"),     // Loopback (RFC 1122)
+	netip.MustParsePrefix("169.254.0.0/16"),  // Link-Local (RFC 3927)
+	netip.MustParsePrefix("172.16.0.0/12"),   // Private-Use (RFC 1918)
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments (RFC 6890)
+	netip.MustParsePrefix("192.0.2.0/24"),    // Documentation TEST-NET-1 (RFC 5737)
+	netip.MustParsePrefix("192.168.0.0/16"),  // Private-Use (RFC 1918)
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking (RFC 2544)
+	netip.MustParsePrefix("198.51.100.0/24"), // Documentation TEST-NET-2 (RFC 5737)
+	netip.MustParsePrefix("203.0.113.0/24"),  // Documentation TEST-NET-3 (RFC 5737)
+	netip.MustParsePrefix("224.0.0.0/4"),     // Multicast (RFC 5771)
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved for Future Use, incl. 255.255.255.255/32 (RFC 1112)
+}
+
+// IsPublicIPv4 reports whether addr is a valid, unmapped public IPv4 address.
+// IPv6 addresses and IPv4-in-IPv6 mapped addresses are explicitly rejected.
+func IsPublicIPv4(addr netip.Addr) bool {
+	if !addr.Is4() {
+		return false
+	}
+	for _, prefix := range nonPublicIPv4Prefixes {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseIPv4 trims surrounding whitespace and parses a strict unmapped IPv4 address.
+func ParseIPv4(s string) (netip.Addr, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(s))
+	if err != nil || !addr.Is4() {
+		return netip.Addr{}, false
+	}
+	return addr, true
+}
+
+// ParseIPv4Candidates reads lines from r (supporting arbitrarily long lines),
+// strips '#' comments, extracts the first whitespace-delimited token per line,
+// keeps only valid public IPv4 addresses, and deduplicates them preserving order.
+func ParseIPv4Candidates(r io.Reader) []string {
+	if r == nil {
+		return nil
+	}
+
+	br := bufio.NewReader(r)
+	seen := make(map[string]struct{})
+	var out []string
+
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			if idx := strings.IndexByte(line, '#'); idx >= 0 {
+				line = line[:idx]
+			}
+			fields := strings.Fields(line)
+			if len(fields) > 0 {
+				if addr, ok := ParseIPv4(fields[0]); ok && IsPublicIPv4(addr) {
+					canonical := addr.String()
+					if _, exists := seen[canonical]; !exists {
+						seen[canonical] = struct{}{}
+						out = append(out, canonical)
+					}
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+
+	return out
+}
