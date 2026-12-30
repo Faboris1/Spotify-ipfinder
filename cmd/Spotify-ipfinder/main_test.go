@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ func newTestDeps(t *testing.T) (deps, *bytes.Buffer, *bytes.Buffer) {
 	var stdout, stderr bytes.Buffer
 	baseDir := t.TempDir()
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
 
 	d := deps{
 		baseDir:          baseDir,
@@ -102,6 +104,8 @@ func newTestDeps(t *testing.T) (deps, *bytes.Buffer, *bytes.Buffer) {
 		launchTrayDetached: func(string, []string) error { return nil },
 		fileExists:         func(string) bool { return false },
 		now: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
 			now = now.Add(25 * time.Millisecond)
 			return now
 		},
