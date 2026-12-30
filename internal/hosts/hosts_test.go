@@ -576,3 +576,103 @@ func TestUpdate_DuplicateDomainsAndReadOnlyTarget(t *testing.T) {
 		t.Errorf("expected deduplicated lowercase domain entry, got:\n%s", got)
 	}
 }
+
+func TestUpdate_ReplacesLegacyMarkerBlockPreservingUserAndAdblock(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	hostsPath := filepath.Join(tmpDir, "hosts")
+	backupDir := filepath.Join(tmpDir, "backups")
+
+	initial := strings.Join([]string{
+		"127.0.0.1 localhost",
+		"0.0.0.0 spotify.com # adblock sinkhole",
+		"140.82.121.4 github.com",
+		legacyBeginMarker,
+		"104.199.65.124 spotify.com",
+		"104.199.65.124 open.spotify.com",
+		"104.199.65.124 legacy-only.example",
+		legacyEndMarker,
+		"162.159.135.42 discord.com",
+		"",
+	}, "\n")
+
+	if err := os.WriteFile(hostsPath, []byte(initial), 0644); err != nil {
+		t.Fatalf("write initial hosts: %v", err)
+	}
+
+	if err := Update(hostsPath, backupDir, "185.233.200.10", []string{"spotify.com", "open.spotify.com"}, testManagedHosts); err != nil {
+		t.Fatalf("Update failed: %v", err)
+	}
+
+	gotBytes, err := os.ReadFile(hostsPath)
+	if err != nil {
+		t.Fatalf("read hosts: %v", err)
+	}
+	got := string(gotBytes)
+
+	mustContain := []string{
+		"127.0.0.1 localhost",
+		"0.0.0.0 spotify.com # adblock sinkhole",
+		"140.82.121.4 github.com",
+		"162.159.135.42 discord.com",
+		BeginMarker,
+		"185.233.200.10 spotify.com",
+		"185.233.200.10 open.spotify.com",
+		EndMarker,
+	}
+	for _, want := range mustContain {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+
+	mustNotContain := []string{
+		legacyBeginMarker,
+		legacyEndMarker,
+		"104.199.65.124",
+		"legacy-only.example",
+	}
+	for _, forbidden := range mustNotContain {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("unexpected %q in:\n%s", forbidden, got)
+		}
+	}
+	if strings.Count(got, BeginMarker) != 1 || strings.Count(got, EndMarker) != 1 {
+		t.Errorf("expected exactly 1 new managed block, got:\n%s", got)
+	}
+
+	t.Run("unclosed legacy begin preserves user lines below", func(t *testing.T) {
+		t.Parallel()
+		subDir := t.TempDir()
+		subHosts := filepath.Join(subDir, "hosts")
+		subBackups := filepath.Join(subDir, "backups")
+		content := strings.Join([]string{
+			"127.0.0.1 localhost",
+			legacyBeginMarker,
+			"104.199.65.124 spotify.com",
+			"0.0.0.0 api.spotify.com # adblock",
+			"140.82.121.4 github.com",
+			"",
+		}, "\n")
+		if err := os.WriteFile(subHosts, []byte(content), 0644); err != nil {
+			t.Fatalf("write hosts: %v", err)
+		}
+		if err := Update(subHosts, subBackups, "185.233.200.10", []string{"spotify.com"}, testManagedHosts); err != nil {
+			t.Fatalf("Update failed: %v", err)
+		}
+		outBytes, err := os.ReadFile(subHosts)
+		if err != nil {
+			t.Fatalf("read hosts: %v", err)
+		}
+		out := string(outBytes)
+		if strings.Contains(out, legacyBeginMarker) || strings.Contains(out, "104.199.65.124") {
+			t.Errorf("expected legacy begin and old managed entry removed:\n%s", out)
+		}
+		for _, want := range []string{"0.0.0.0 api.spotify.com # adblock", "140.82.121.4 github.com", BeginMarker, EndMarker} {
+			if !strings.Contains(out, want) {
+				t.Errorf("missing %q in:\n%s", want, out)
+			}
+		}
+	})
+}

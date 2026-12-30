@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/domains"
+	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 )
 
 func testCertPool(t *testing.T, srv *httptest.Server) *x509.CertPool {

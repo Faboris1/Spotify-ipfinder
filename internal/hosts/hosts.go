@@ -13,14 +13,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/iputil"
+	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 )
 
 const (
-	// BeginMarker starts the hosts block managed by zapret-spotify-ipfinder.
-	BeginMarker = "# BEGIN zapret-spotify-ipfinder"
-	// EndMarker ends the hosts block managed by zapret-spotify-ipfinder.
-	EndMarker = "# END zapret-spotify-ipfinder"
+	// BeginMarker starts the hosts block managed by Spotify-ipfinder.
+	BeginMarker = "# BEGIN Spotify-ipfinder"
+	// EndMarker ends the hosts block managed by Spotify-ipfinder.
+	EndMarker = "# END Spotify-ipfinder"
+
+	legacyBeginMarker = "# BEGIN zapret-spotify-ipfinder"
+	legacyEndMarker   = "# END zapret-spotify-ipfinder"
 
 	origBackupName   = "hosts.orig.backup"
 	latestBackupName = "hosts.backup"
@@ -308,9 +311,10 @@ func splitLines(content string) []string {
 	return lines
 }
 
-// stripManagedContent removes paired BEGIN..END marker blocks (unclosed BEGIN
-// or orphan END marker lines are removed individually without swallowing user
-// entries below them) and strips non-adblock host entries in managedHosts.
+// stripManagedContent removes paired BEGIN..END marker blocks (including legacy
+// zapret-spotify-ipfinder markers; unclosed BEGIN or orphan END marker lines
+// are removed individually without swallowing user entries below them) and strips
+// non-adblock host entries in managedHosts.
 // It returns the kept lines and the multiset list of non-empty lines that must
 // be preserved in the final output.
 func stripManagedContent(content string, managedHosts []string) (kept []string, expected []string) {
@@ -319,29 +323,45 @@ func stripManagedContent(content string, managedHosts []string) (kept []string, 
 		managed[strings.ToLower(strings.TrimSpace(h))] = struct{}{}
 	}
 
+	type markerEntry struct {
+		idx    int
+		legacy bool
+	}
+
 	lines := splitLines(content)
 	drop := make([]bool, len(lines))
-	stack := make([]int, 0, 2)
+	stack := make([]markerEntry, 0, 2)
 
 	for i, line := range lines {
-		switch strings.TrimSpace(line) {
+		trimmed := strings.TrimSpace(line)
+		switch trimmed {
 		case BeginMarker:
-			stack = append(stack, i)
-		case EndMarker:
-			if len(stack) > 0 {
-				start := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
+			stack = append(stack, markerEntry{idx: i, legacy: false})
+		case legacyBeginMarker:
+			stack = append(stack, markerEntry{idx: i, legacy: true})
+		case EndMarker, legacyEndMarker:
+			isLegacy := trimmed == legacyEndMarker
+			matched := -1
+			for k := len(stack) - 1; k >= 0; k-- {
+				if stack[k].legacy == isLegacy {
+					matched = k
+					break
+				}
+			}
+			if matched >= 0 {
+				start := stack[matched].idx
 				for j := start; j <= i; j++ {
 					drop[j] = true
 				}
+				stack = stack[:matched]
 			} else {
 				drop[i] = true
 			}
 		}
 	}
 	// Only drop unclosed BEGIN marker lines themselves so user entries below survive.
-	for _, idx := range stack {
-		drop[idx] = true
+	for _, entry := range stack {
+		drop[entry.idx] = true
 	}
 
 	kept = make([]string, 0, len(lines))

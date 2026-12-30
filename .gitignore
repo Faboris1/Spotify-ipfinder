@@ -3,3 +3,4 @@
 results.txt
 coverage.out
 *.test
+dist/

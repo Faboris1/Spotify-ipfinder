@@ -16,17 +16,18 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/domains"
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/elevate"
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/hosts"
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/probe"
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/sources"
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/storage"
+	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
+	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
+	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
+	"github.com/Faboris1/Spotify-ipfinder/internal/sources"
+	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 )
 
+var appVersion = "1.0.0"
+
 const (
-	appName          = "zapret-spotify-ipfinder"
-	appVersion       = "1.0.0"
+	appName          = "Spotify-ipfinder"
 	ipsFileName      = "ips.txt"
 	resultsFileName  = "results.txt"
 	origBackupName   = "hosts.orig.backup"
@@ -122,7 +123,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs.BoolVar(&cfg.Auto, "auto", false, "автоматически выбрать лучший рабочий IP без меню")
 	fs.BoolVar(&cfg.ExtraCDN, "extra-cdn", false, "включить дополнительные CDN-домены Spotify (обложки)")
 	fs.BoolVar(&cfg.Prune, "prune", false, "удалить нерабочие IP из ips.txt (только если найдены рабочие)")
-	fs.BoolVar(&cfg.Restore, "restore", false, "восстановить hosts из hosts.orig.backup или удалить блок zapret-spotify-ipfinder")
+	fs.BoolVar(&cfg.Restore, "restore", false, "восстановить hosts из hosts.orig.backup или удалить блок Spotify-ipfinder")
 	fs.BoolVar(&cfg.Version, "version", false, "показать версию и выйти")
 	fs.IntVar(&cfg.Concurrency, "concurrency", 32, "количество параллельных проверок (>= 1)")
 	fs.DurationVar(&cfg.Timeout, "timeout", 4*time.Second, "таймаут одного запроса (> 0)")

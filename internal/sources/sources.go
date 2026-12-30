@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/iputil"
+	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 )
 
 const (

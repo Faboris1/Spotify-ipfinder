@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/domains"
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/probe"
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/storage"
+	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
+	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
+	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 )
 
 func newTestDeps(t *testing.T) (deps, *bytes.Buffer, *bytes.Buffer) {

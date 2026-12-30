@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Faboris1/zapret-spotify-ipfinder-go/internal/iputil"
+	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 )
 
 // ResultEntry stores the probe outcome for a single candidate IP.
