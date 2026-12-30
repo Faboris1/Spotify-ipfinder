@@ -100,6 +100,12 @@ To roll back completely, run `.\Spotify-ipfinder.exe --restore` or pick option `
 
 The public IPs come from third-party SNI proxies. Traffic stays TLS-encrypted, so proxies cannot read it, though their operators can still see your IP address, requested domains, and connection time.
 
+## Attribution
+
+The general concept of checking public SNI proxy IPs against Spotify domains and updating Windows `hosts` was inspired by the batch script [mreclick/zapret-spotify-ipfinder](https://github.com/mreclick/zapret-spotify-ipfinder).
+
+Spotify-ipfinder is an independent implementation written from scratch in Go by Doni Moore ([@Faboris1](https://github.com/Faboris1)). No source code, scripts, assets, or files from that repository were copied or reused. This codebase is an original work rather than a fork or derivative work, and is licensed under GNU AGPL-3.0-or-later.
+
 ## License
 
 [GNU AGPL-3.0-or-later](./LICENSE) — Doni Moore ([@Faboris1](https://github.com/Faboris1))
