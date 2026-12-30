@@ -4,7 +4,7 @@
 
 **English** | [Русский](./README.ru.md)
 
-Windows CLI that finds working proxy IPs for Spotify (including Liked Songs covers) and updates hosts safely.
+Windows utility with a system tray flyout and CLI that finds working proxy IPs for Spotify (including Liked Songs covers) and updates hosts safely.
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-1DB954.svg)](./LICENSE)
 [![CI](https://github.com/Faboris1/Spotify-ipfinder/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Faboris1/Spotify-ipfinder/actions/workflows/ci.yml)
@@ -12,7 +12,7 @@ Windows CLI that finds working proxy IPs for Spotify (including Liked Songs cove
 [![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-191414?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iIzFEQjk1NCI+PHBhdGggZD0iTTAgMy40NDlMOS43NSAyLjF2OS40NTFIMG0xMC45NDktOS42MDJMMjQgMHYxMS40SDEwLjk0OU0wIDEyLjZoOS43NXY5LjQ1MUwwIDIwLjY5OU0xMC45NDkgMTIuNkgyNFYyNGwtMTIuOS0xLjgwMSIvPjwvc3ZnPg==)](https://github.com/Faboris1/Spotify-ipfinder/releases)
 
-![Spotify-ipfinder](./assets/preview.png)
+![Spotify-ipfinder Tray](./assets/preview-tray.png)
 
 </div>
 
@@ -22,16 +22,26 @@ Spotify-ipfinder is a single-file native Go `.exe` for Windows (no Python, no `c
 
 ## What's inside
 
-- Arrow-key Bubble Tea terminal menu and a native Win32 system tray icon with a background 4-domain watchdog (`open.spotify.com`, `api.spotify.com`, `accounts.spotify.com`, `misc.scdn.co`). The watchdog checks for geo-blocks and dropped internet before switching IPs and never throws surprise UAC popups.
-- Live `--watch` dashboard showing a ping sparkline, next-check countdown, recent event log, and hotkeys (`r` full scan, `l` quick 4-domain test, `p` pause/resume, `s` restart Spotify, `q` quit).
+- Native Win32 + GDI+ tray flyout with three tabs: Overview (live Bezier ping graph and recent events), IPs (one-click server list), and Settings (switches for watchdog, pause, auto-restart, notifications, and autostart). It ships without WebView2 or CGO as a single ~9.4 MB `.exe` with 0% idle CPU, handles Per-Monitor DPI scaling (100–200%), respects the Windows reduced-motion setting, and supports full keyboard navigation.
+- Left-clicking the tray icon toggles the flyout, and right-clicking opens a dark Windows context menu. The background 4-domain watchdog (`open.spotify.com`, `api.spotify.com`, `accounts.spotify.com`, `misc.scdn.co`) checks for geo-blocks and dropped internet before switching IPs and skips surprise UAC popups.
+- Arrow-key Bubble Tea terminal menu and live `--watch` dashboard showing a ping sparkline, next-check countdown, recent event log, and hotkeys (`r` full scan, `l` quick 4-domain test, `p` pause/resume, `s` restart Spotify, `q` quit).
 - `--doctor` diagnostics with IPv6 (`AAAA`) leak detection, `hosts` conflict scan, a passive GitHub Releases update check (`auto_update_check` in `config.json`), and a transient write-check probe that cleans up immediately.
-- Optional zero-UAC autostart via Windows Task Scheduler (`/RL HIGHEST`). `--autostart install` copies the binary to `%ProgramFiles%\Spotify-ipfinder\` so scheduled runs use an admin-protected file.
+- Optional zero-UAC autostart via Windows Task Scheduler (`/RL HIGHEST`). `--autostart install` copies the binary to `%ProgramFiles%\Spotify-ipfinder\` and runs it with `--tray --silent` at logon so startup stays hidden in the tray.
 - Elevated `hosts` backups live in `%ProgramData%\Spotify-ipfinder\`, and elevated Spotify restarts de-elevate back to the regular user token via Explorer.
 - Persistent settings in `config.json` (including `auto_update_check`, on by default) with automatic fallback to `%LOCALAPPDATA%\Spotify-ipfinder` when the exe folder is read-only. Read-only modes never write to disk.
 
+<details>
+<summary>Terminal UI preview</summary>
+
+<p align="center">
+  <img src="./assets/preview.png" alt="Spotify-ipfinder CLI">
+</p>
+
+</details>
+
 ## Install
 
-Download `Spotify-ipfinder.exe` from [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) and double-click it. On first launch it asks for a language (RU/EN) and opens the arrow-key menu; you can switch later via menu option `6` or the tray. It asks for administrator rights only when modifying `hosts` or Task Scheduler, and lets you start the tray icon and watchdog in the background with option `3`.
+Download `Spotify-ipfinder.exe` from [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) and double-click it. On first launch it asks for a language (RU/EN) and opens the arrow-key menu; you can switch later via menu option `6` or the tray. It asks for administrator rights only when modifying `hosts` or Task Scheduler, and option `3` launches the tray icon and opens the flyout.
 
 Or install with Go (requires Go 1.27.5+):
 
@@ -43,7 +53,7 @@ go install github.com/Faboris1/Spotify-ipfinder/cmd/Spotify-ipfinder@latest
 <summary>Build from source</summary>
 
 ```powershell
-go build -trimpath -ldflags="-s -w -X main.appVersion=2.1.1" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
+go build -trimpath -ldflags="-s -w -X main.appVersion=2.2.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
 go test ./...
 ```
 
@@ -75,6 +85,7 @@ go test ./...
 | `--prune` | `false` | Remove dead IPs from `ips.txt` when at least one working IP is found |
 | `--restore` | `false` | Restore `hosts.orig.backup`, or remove the managed block if no backup exists |
 | `--tray` | `false` | Run the system tray icon with the background watchdog |
+| `--silent` | `false` | Start the tray hidden without opening the flyout window (requires `--tray`) |
 | `--watch` | `false` | Open the live terminal watchdog dashboard |
 | `--doctor` | `false` | Run system, `hosts`, IPv6, and update diagnostics (runs a transient write-check probe that cleans up immediately) |
 | `--pick` | `""` | Test and apply a specific public IPv4 address (rejects IPs below `--min-pass`) |

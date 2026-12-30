@@ -23,8 +23,18 @@ func (c *Controller) Refresh() {}
 // Stop is a no-op on non-Windows platforms.
 func (c *Controller) Stop() {}
 
+// SignalExistingFlyout always returns false on non-Windows platforms.
+func SignalExistingFlyout() bool {
+	return false
+}
+
 // Run returns ErrUnsupported on non-Windows platforms.
 func Run(_ context.Context, _ Backend, _ func(*Controller)) error {
+	return ErrUnsupported
+}
+
+// RunWithOptions returns ErrUnsupported on non-Windows platforms.
+func RunWithOptions(_ context.Context, _ Backend, _ RunOptions, _ func(*Controller)) error {
 	return ErrUnsupported
 }
 

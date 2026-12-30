@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -53,6 +56,22 @@ func TestWin32StructLayouts(t *testing.T) {
 	}
 	if got := unsafe.Sizeof(iconInfo{}); got != 32 {
 		t.Errorf("sizeof(iconInfo) = %d, want 32", got)
+	}
+	if got := unsafe.Sizeof(winRect{}); got != 16 {
+		t.Errorf("sizeof(winRect) = %d, want 16", got)
+	}
+	if got := unsafe.Sizeof(notifyIconIdentifier{}); got != 40 {
+		t.Errorf("sizeof(notifyIconIdentifier) = %d, want 40", got)
+	}
+	var nii notifyIconIdentifier
+	if got := unsafe.Offsetof(nii.hWnd); got != 8 {
+		t.Errorf("offsetof(notifyIconIdentifier.hWnd) = %d, want 8", got)
+	}
+	if got := unsafe.Offsetof(nii.uID); got != 16 {
+		t.Errorf("offsetof(notifyIconIdentifier.uID) = %d, want 16", got)
+	}
+	if got := unsafe.Offsetof(nii.guidItem); got != 20 {
+		t.Errorf("offsetof(notifyIconIdentifier.guidItem) = %d, want 20", got)
 	}
 }
 
@@ -217,7 +236,7 @@ func TestNotifyQueueCapAndClosedGuard(t *testing.T) {
 
 	// Verify pendingStop path in handleMessage when menuOpen is true.
 	c2.menuOpen = true
-	if !c2.handleMessage(wmAppStop, 0) {
+	if !c2.handleMessage(wmAppStop, 0, 0) {
 		t.Fatal("wmAppStop should be handled")
 	}
 	if !c2.pendingStop || !c2.closed.Load() {
@@ -328,5 +347,336 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not exit on context cancel")
+	}
+}
+
+type fakeFlyout struct {
+	mu      sync.Mutex
+	toggles [][2]int32
+	shows   [][2]int32
+	hides   int
+	refresh int
+	closes  atomic.Int32
+	shownCh chan struct{}
+}
+
+func newFakeFlyout() *fakeFlyout {
+	return &fakeFlyout{shownCh: make(chan struct{}, 8)}
+}
+
+func (f *fakeFlyout) Toggle(x, y int32) {
+	f.mu.Lock()
+	f.toggles = append(f.toggles, [2]int32{x, y})
+	f.mu.Unlock()
+}
+
+func (f *fakeFlyout) Show(x, y int32) {
+	f.mu.Lock()
+	f.shows = append(f.shows, [2]int32{x, y})
+	f.mu.Unlock()
+	select {
+	case f.shownCh <- struct{}{}:
+	default:
+	}
+}
+
+func (f *fakeFlyout) Hide() {
+	f.mu.Lock()
+	f.hides++
+	f.mu.Unlock()
+}
+
+func (f *fakeFlyout) Refresh() {
+	f.mu.Lock()
+	f.refresh++
+	f.mu.Unlock()
+}
+
+func (f *fakeFlyout) Close() {
+	f.closes.Add(1)
+}
+
+func TestRenderAndCreateScanFrameIcons(t *testing.T) {
+	// Guard against invalid size / short buffer.
+	renderScanFramePixels(nil, 0, 0)
+	renderScanFramePixels(make([]uint32, 4), iconSize, 0)
+
+	var frames [scanFrameCount][iconSize * iconSize]uint32
+	for f := 0; f < scanFrameCount; f++ {
+		renderScanFramePixels(frames[f][:], iconSize, f)
+		if got := frames[f][0]; got != 0 {
+			t.Errorf("frame %d corner pixel = %#x, want 0", f, got)
+		}
+		center := frames[f][15*iconSize+15]
+		if center != (0xFF000000 | iconBrightHex) {
+			t.Errorf("frame %d center pixel = %#x, want %#x", f, center, 0xFF000000|iconBrightHex)
+		}
+		gap := frames[f][15*iconSize+22] // dist ~6.53 in dark gap
+		if gap != (0xFF000000 | iconBadgeBG) {
+			t.Errorf("frame %d gap pixel = %#x, want %#x", f, gap, 0xFF000000|iconBadgeBG)
+		}
+	}
+	// Verify rotation produces distinct frames and both bright arc + dim ring.
+	var hasBright, hasDim bool
+	for i := 0; i < iconSize*iconSize; i++ {
+		if frames[0][i] == (0xFF000000 | iconBrightHex) {
+			hasBright = true
+		}
+		if frames[0][i] == (0xFF000000 | iconDimRingHex) {
+			hasDim = true
+		}
+	}
+	if !hasBright || !hasDim {
+		t.Fatalf("frame 0 missing ring colors: hasBright=%v hasDim=%v", hasBright, hasDim)
+	}
+	if frames[0] == frames[3] {
+		t.Fatal("frame 0 and frame 3 should differ by 180° rotation")
+	}
+
+	var wrapped [iconSize * iconSize]uint32
+	renderScanFramePixels(wrapped[:], iconSize, -1)
+	if wrapped != frames[scanFrameCount-1] {
+		t.Fatal("negative frame -1 should wrap to frame 5")
+	}
+
+	var icons [scanFrameCount]uintptr
+	for i := 0; i < scanFrameCount; i++ {
+		h, err := createScanFrameIcon(i)
+		if err != nil || h == 0 {
+			destroyScanIconArray(&icons)
+			t.Fatalf("createScanFrameIcon(%d) failed: h=%#x err=%v", i, h, err)
+		}
+		icons[i] = h
+	}
+	destroyScanIconArray(&icons)
+	for i, h := range icons {
+		if h != 0 {
+			t.Errorf("destroyScanIconArray left icons[%d] = %#x", i, h)
+		}
+	}
+}
+
+func TestDarkMenusAndReducedMotionSafety(t *testing.T) {
+	enableDarkMenus()
+	applyDarkMenus()
+	if got := procByOrdinal(0, uxOrdSetPreferredAppMode); got != 0 {
+		t.Errorf("procByOrdinal(0, ...) = %#x, want 0", got)
+	}
+	if got := procByOrdinal(1, 0); got != 0 {
+		t.Errorf("procByOrdinal(1, 0) = %#x, want 0", got)
+	}
+	if _, _, build, ok := windowsVersionNumbers(); ok && build > 0xFFFF {
+		t.Errorf("windowsVersionNumbers returned unmasked build %#x", build)
+	}
+	_ = isReducedMotion()
+}
+
+func TestDarkMenuModeForBuild(t *testing.T) {
+	cases := []struct {
+		name     string
+		major    uint32
+		build    uint32
+		wantMode uintptr
+		wantOK   bool
+	}{
+		{"Win7", 6, 7601, 0, false},
+		{"Win10_1803", 10, 17134, 0, false},
+		{"Win10_1809", 10, 17763, preferredAppModeAllowDark, true},
+		{"Win10_1903", 10, 18362, preferredAppModeForceDark, true},
+		{"Win11", 10, 22000, preferredAppModeForceDark, true},
+		{"FutureMajor", 11, 1000, preferredAppModeForceDark, true},
+	}
+	for _, tc := range cases {
+		mode, ok := darkMenuModeForBuild(tc.major, tc.build)
+		if mode != tc.wantMode || ok != tc.wantOK {
+			t.Errorf("%s (%d.%d): got (%d, %v), want (%d, %v)",
+				tc.name, tc.major, tc.build, mode, ok, tc.wantMode, tc.wantOK)
+		}
+	}
+}
+
+func TestNewControllerCreatesWindowAndFilter(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	fb := &fakeBackend{snap: StateSnapshot{State: "ok", StatusText: "OK"}}
+	c, err := newController(fb, RunOptions{})
+	if err != nil {
+		t.Fatalf("newController failed: %v", err)
+	}
+	defer func() {
+		hwnd := c.hwnd
+		c.cleanup()
+		procDestroyWindow.Call(hwnd)
+	}()
+	if c.hwnd == 0 {
+		t.Fatal("expected non-zero hwnd")
+	}
+	if c.showFlyoutMsg == 0 {
+		t.Fatal("expected non-zero showFlyoutMsg")
+	}
+}
+
+func TestSignalAndRunWithOptionsFlyout(t *testing.T) {
+	if SignalExistingFlyout() {
+		t.Log("existing tray window found; skipping negative SignalExistingFlyout check")
+	}
+	if signalFlyoutForClass("SpotifyIPFinderNoSuchWindowClass_XYZ") {
+		t.Fatal("signalFlyoutForClass returned true for non-existent class")
+	}
+
+	fb := &fakeBackend{snap: StateSnapshot{State: "ok", StatusText: "OK"}}
+	ff := newFakeFlyout()
+	var factoryHwnd uintptr
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RunWithOptions(ctx, fb, RunOptions{
+			OpenOnStart: true,
+			FlyoutFactory: func(ownerHwnd uintptr) Flyout {
+				factoryHwnd = ownerHwnd
+				return ff
+			},
+		}, func(c *Controller) {
+			select {
+			case <-ff.shownCh:
+			case <-time.After(2 * time.Second):
+			}
+			SignalExistingFlyout()
+			select {
+			case <-ff.shownCh:
+			case <-time.After(2 * time.Second):
+			}
+			c.Refresh()
+			time.Sleep(30 * time.Millisecond)
+			c.Stop()
+		})
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("RunWithOptions failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("RunWithOptions did not exit")
+	}
+
+	if factoryHwnd == 0 {
+		t.Error("expected non-zero ownerHwnd passed to FlyoutFactory")
+	}
+	ff.mu.Lock()
+	shows, refresh := len(ff.shows), ff.refresh
+	ff.mu.Unlock()
+	if shows < 1 {
+		t.Errorf("expected at least 1 Show call (OpenOnStart / SignalExistingFlyout), got %d", shows)
+	}
+	if refresh < 1 {
+		t.Errorf("expected at least 1 Refresh call, got %d", refresh)
+	}
+	if got := ff.closes.Load(); got != 1 {
+		t.Errorf("expected Close called exactly once, got %d", got)
+	}
+}
+
+func TestHandleMessageFlyoutClicksAndScanTimer(t *testing.T) {
+	fb := &fakeBackend{snap: StateSnapshot{State: "scanning"}}
+	ff := newFakeFlyout()
+	c := &Controller{
+		backend:           fb,
+		flyout:            ff,
+		taskbarCreatedMsg: 0xC123,
+		showFlyoutMsg:     0xC124,
+		icons:             map[IconKind]uintptr{IconBrightGreen: 11, IconGreen: 22},
+		scanIcons:         [scanFrameCount]uintptr{100, 101, 102, 103, 104, 105},
+	}
+
+	// Left-click toggles flyout.
+	if !c.handleMessage(wmTrayCallback, 0, wmLButtonUp) {
+		t.Fatal("expected wmLButtonUp handled")
+	}
+	// Right-click hides flyout before popup menu (guard menuOpen so it never blocks).
+	c.menuOpen = true
+	if !c.handleMessage(wmTrayCallback, 0, wmRButtonUp) {
+		t.Fatal("expected wmRButtonUp handled")
+	}
+	c.menuOpen = false
+
+	// Show flyout registered message.
+	if !c.handleMessage(c.showFlyoutMsg, 0, 0) {
+		t.Fatal("expected showFlyoutMsg handled")
+	}
+	// Refresh forwards to flyout.
+	if !c.handleMessage(wmAppRefresh, 0, 0) {
+		t.Fatal("expected wmAppRefresh handled")
+	}
+
+	ff.mu.Lock()
+	if len(ff.toggles) != 1 || ff.hides != 1 || len(ff.shows) != 1 || ff.refresh != 1 {
+		t.Fatalf("unexpected flyout calls: toggles=%d hides=%d shows=%d refresh=%d",
+			len(ff.toggles), ff.hides, len(ff.shows), ff.refresh)
+	}
+	ff.mu.Unlock()
+
+	// Scan timer advances frame when scanning, stops immediately when not scanning.
+	c.scanTimerActive = true
+	if got := c.currentIconHandle("scanning"); got != 100 {
+		t.Fatalf("frame 0 handle = %d, want 100", got)
+	}
+	if !c.handleMessage(wmTimer, scanTimerID, 0) {
+		t.Fatal("expected scan wmTimer handled")
+	}
+	if c.scanFrame != 1 || c.currentIconHandle("scanning") != 101 {
+		t.Fatalf("expected scanFrame=1 handle=101, got frame=%d", c.scanFrame)
+	}
+	if c.handleMessage(wmTimer, 999, 0) {
+		t.Fatal("unexpected timer ID should not be handled")
+	}
+
+	// Reduced motion falls back to static IconBrightGreen and stops timer.
+	c.reducedMotion = true
+	if got := c.currentIconHandle("scanning"); got != 11 {
+		t.Fatalf("reduced motion handle = %d, want 11", got)
+	}
+	c.handleScanTimer()
+	if c.scanTimerActive || c.scanFrame != 0 {
+		t.Fatalf("expected timer stopped on reduced motion, active=%v frame=%d", c.scanTimerActive, c.scanFrame)
+	}
+
+	// State leaving "scanning" also stops timer cleanly.
+	c.reducedMotion = false
+	c.scanTimerActive = true
+	c.scanFrame = 4
+	fb.snap.State = "ok"
+	c.handleScanTimer()
+	if c.scanTimerActive || c.scanFrame != 0 {
+		t.Fatalf("expected timer stopped on state=ok, active=%v frame=%d", c.scanTimerActive, c.scanFrame)
+	}
+
+	// wmSettingChange returns false so DefWindowProcW also processes it.
+	if c.handleMessage(wmSettingChange, 0, 0) {
+		t.Fatal("expected wmSettingChange to return false")
+	}
+	// Unknown message returns false.
+	if c.handleMessage(0x1234, 0, 0) {
+		t.Fatal("expected unknown message to return false")
+	}
+
+	// Anchor helpers succeed with valid fallback coordinates.
+	if x, y, ok := c.trayRectAnchor(); ok || x != 0 || y != 0 {
+		t.Fatalf("expected no tray rect without icon, got (%d,%d,%v)", x, y, ok)
+	}
+	_, _ = workAreaBottomRight()
+	_, _ = c.trayAnchorOrWorkArea()
+	_, _ = c.trayAnchorOrCursor()
+
+	// Closing flyout is idempotent.
+	c.closeFlyout()
+	c.closeFlyout()
+	if ff.closes.Load() != 1 {
+		t.Fatalf("expected Close called once, got %d", ff.closes.Load())
 	}
 }

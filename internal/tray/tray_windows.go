@@ -18,51 +18,62 @@ var (
 	modKernel32 = syscall.NewLazyDLL("kernel32.dll")
 	modGdi32    = syscall.NewLazyDLL("gdi32.dll")
 
-	procRegisterClassExW    = modUser32.NewProc("RegisterClassExW")
-	procCreateWindowExW     = modUser32.NewProc("CreateWindowExW")
-	procDestroyWindow       = modUser32.NewProc("DestroyWindow")
-	procDefWindowProcW      = modUser32.NewProc("DefWindowProcW")
-	procGetMessageW         = modUser32.NewProc("GetMessageW")
-	procTranslateMessage    = modUser32.NewProc("TranslateMessage")
-	procDispatchMessageW    = modUser32.NewProc("DispatchMessageW")
-	procPostMessageW        = modUser32.NewProc("PostMessageW")
-	procPostQuitMessage     = modUser32.NewProc("PostQuitMessage")
-	procRegisterWindowMsgW  = modUser32.NewProc("RegisterWindowMessageW")
-	procCreatePopupMenu     = modUser32.NewProc("CreatePopupMenu")
-	procAppendMenuW         = modUser32.NewProc("AppendMenuW")
-	procCheckMenuRadioItem  = modUser32.NewProc("CheckMenuRadioItem")
-	procSetMenuDefaultItem  = modUser32.NewProc("SetMenuDefaultItem")
-	procTrackPopupMenuEx    = modUser32.NewProc("TrackPopupMenuEx")
-	procEndMenu             = modUser32.NewProc("EndMenu")
-	procDestroyMenu         = modUser32.NewProc("DestroyMenu")
-	procGetCursorPos        = modUser32.NewProc("GetCursorPos")
-	procSetForegroundWindow = modUser32.NewProc("SetForegroundWindow")
-	procGetDC               = modUser32.NewProc("GetDC")
-	procReleaseDC           = modUser32.NewProc("ReleaseDC")
-	procDestroyIcon         = modUser32.NewProc("DestroyIcon")
-	procCreateIconIndirect  = modUser32.NewProc("CreateIconIndirect")
-	procMessageBoxW         = modUser32.NewProc("MessageBoxW")
-	procShowWindow          = modUser32.NewProc("ShowWindow")
-	procShellNotifyIconW    = modShell32.NewProc("Shell_NotifyIconW")
-	procShellExecuteW       = modShell32.NewProc("ShellExecuteW")
-	procGetModuleHandleW    = modKernel32.NewProc("GetModuleHandleW")
-	procCreateMutexW        = modKernel32.NewProc("CreateMutexW")
-	procCloseHandle         = modKernel32.NewProc("CloseHandle")
-	procGetConsoleWindow    = modKernel32.NewProc("GetConsoleWindow")
-	procCreateDIBSection    = modGdi32.NewProc("CreateDIBSection")
-	procCreateBitmap        = modGdi32.NewProc("CreateBitmap")
-	procDeleteObject        = modGdi32.NewProc("DeleteObject")
-	wndProcCallback         = syscall.NewCallback(wndProc)
-	activeControllers       sync.Map // map[uintptr]*Controller
-	classNameDefault        = "SpotifyIPFinderTrayWindow"
+	procRegisterClassExW            = modUser32.NewProc("RegisterClassExW")
+	procCreateWindowExW             = modUser32.NewProc("CreateWindowExW")
+	procDestroyWindow               = modUser32.NewProc("DestroyWindow")
+	procDefWindowProcW              = modUser32.NewProc("DefWindowProcW")
+	procGetMessageW                 = modUser32.NewProc("GetMessageW")
+	procTranslateMessage            = modUser32.NewProc("TranslateMessage")
+	procDispatchMessageW            = modUser32.NewProc("DispatchMessageW")
+	procPostMessageW                = modUser32.NewProc("PostMessageW")
+	procPostQuitMessage             = modUser32.NewProc("PostQuitMessage")
+	procRegisterWindowMsgW          = modUser32.NewProc("RegisterWindowMessageW")
+	procChangeWindowMessageFilterEx = modUser32.NewProc("ChangeWindowMessageFilterEx")
+	procCreatePopupMenu             = modUser32.NewProc("CreatePopupMenu")
+	procAppendMenuW                 = modUser32.NewProc("AppendMenuW")
+	procCheckMenuRadioItem          = modUser32.NewProc("CheckMenuRadioItem")
+	procSetMenuDefaultItem          = modUser32.NewProc("SetMenuDefaultItem")
+	procTrackPopupMenuEx            = modUser32.NewProc("TrackPopupMenuEx")
+	procEndMenu                     = modUser32.NewProc("EndMenu")
+	procDestroyMenu                 = modUser32.NewProc("DestroyMenu")
+	procGetCursorPos                = modUser32.NewProc("GetCursorPos")
+	procSetForegroundWindow         = modUser32.NewProc("SetForegroundWindow")
+	procFindWindowW                 = modUser32.NewProc("FindWindowW")
+	procSetTimer                    = modUser32.NewProc("SetTimer")
+	procKillTimer                   = modUser32.NewProc("KillTimer")
+	procGetDC                       = modUser32.NewProc("GetDC")
+	procReleaseDC                   = modUser32.NewProc("ReleaseDC")
+	procDestroyIcon                 = modUser32.NewProc("DestroyIcon")
+	procCreateIconIndirect          = modUser32.NewProc("CreateIconIndirect")
+	procMessageBoxW                 = modUser32.NewProc("MessageBoxW")
+	procShowWindow                  = modUser32.NewProc("ShowWindow")
+	procShellNotifyIconW            = modShell32.NewProc("Shell_NotifyIconW")
+	procShellNotifyIconGetRct       = modShell32.NewProc("Shell_NotifyIconGetRect")
+	procShellExecuteW               = modShell32.NewProc("ShellExecuteW")
+	procGetModuleHandleW            = modKernel32.NewProc("GetModuleHandleW")
+	procCreateMutexW                = modKernel32.NewProc("CreateMutexW")
+	procCloseHandle                 = modKernel32.NewProc("CloseHandle")
+	procGetConsoleWindow            = modKernel32.NewProc("GetConsoleWindow")
+	procCreateDIBSection            = modGdi32.NewProc("CreateDIBSection")
+	procCreateBitmap                = modGdi32.NewProc("CreateBitmap")
+	procDeleteObject                = modGdi32.NewProc("DeleteObject")
+	wndProcCallback                 = syscall.NewCallback(wndProc)
+	activeControllers               sync.Map // map[uintptr]*Controller
+	classNameDefault                = "SpotifyIPFinderTrayWindow"
 )
 
 const (
 	trayIconID              = 1
+	scanTimerID             = 2
+	scanTimerIntervalMs     = 140
+	showFlyoutMsgName       = "SpotifyIPFinderShowFlyout"
+	spiGetWorkArea          = 0x0030
 	wsPopup                 = 0x80000000
 	wsExToolWindow          = 0x00000080
 	wmNull                  = 0x0000
 	wmDestroy               = 0x0002
+	wmSettingChange         = 0x001A
+	wmTimer                 = 0x0113
 	wmLButtonUp             = 0x0202
 	wmRButtonUp             = 0x0205
 	wmApp                   = 0x8000
@@ -79,6 +90,7 @@ const (
 	nifInfo                 = 0x00000010
 	niifInfo                = 0x00000001
 	errorClassAlreadyExists = 1410
+	msgfltAllow             = 1
 	maxNotifyQueue          = 32
 )
 
@@ -138,6 +150,21 @@ type winPoint struct {
 	y int32
 }
 
+type winRect struct {
+	left   int32
+	top    int32
+	right  int32
+	bottom int32
+}
+
+// notifyIconIdentifier matches Windows amd64 NOTIFYICONIDENTIFIER (40 bytes).
+type notifyIconIdentifier struct {
+	cbSize   uint32
+	hWnd     uintptr
+	uID      uint32
+	guidItem winGUID
+}
+
 type notifyPayload struct {
 	seq   uint64
 	title string
@@ -147,9 +174,15 @@ type notifyPayload struct {
 // Controller manages a running Windows system tray icon and message loop.
 type Controller struct {
 	backend           Backend
+	flyout            Flyout
 	hwnd              uintptr
 	taskbarCreatedMsg uint32
+	showFlyoutMsg     uint32
 	icons             map[IconKind]uintptr
+	scanIcons         [scanFrameCount]uintptr
+	scanFrame         int
+	scanTimerActive   bool
+	reducedMotion     bool
 	currentIcon       IconKind
 	hasIcon           bool
 	closed            atomic.Bool
@@ -212,16 +245,55 @@ func (c *Controller) Stop() {
 	})
 }
 
+// SignalExistingFlyout asks an already-running tray instance to show its flyout.
+func SignalExistingFlyout() bool {
+	return signalFlyoutForClass(classNameDefault)
+}
+
+func signalFlyoutForClass(className string) bool {
+	clsPtr, err := syscall.UTF16PtrFromString(className)
+	if err != nil {
+		return false
+	}
+	hwnd, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(clsPtr)), 0)
+	if hwnd == 0 {
+		return false
+	}
+	msg := registerWindowMsg(showFlyoutMsgName)
+	if msg == 0 {
+		return false
+	}
+	ret, _, _ := procPostMessageW.Call(hwnd, uintptr(msg), 0, 0)
+	return ret != 0
+}
+
+func registerWindowMsg(name string) uint32 {
+	ptr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return 0
+	}
+	msg, _, _ := procRegisterWindowMsgW.Call(uintptr(unsafe.Pointer(ptr)))
+	return uint32(msg)
+}
+
 // Run creates the hidden tray window, installs the notification icon, invokes
 // onReady, and runs the Win32 message loop until Stop is called or ctx ends.
 func Run(ctx context.Context, b Backend, onReady func(*Controller)) error {
+	return RunWithOptions(ctx, b, RunOptions{}, onReady)
+}
+
+// RunWithOptions creates the hidden tray window with optional flyout hooks on
+// a single locked Win32 UI thread and runs the message loop until stopped.
+func RunWithOptions(ctx context.Context, b Backend, opts RunOptions, onReady func(*Controller)) error {
 	if b == nil {
 		return fmt.Errorf("tray: nil backend")
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	c, err := newController(b)
+	enableDarkMenus()
+
+	c, err := newController(b, opts)
 	if err != nil {
 		return err
 	}
@@ -231,6 +303,9 @@ func Run(ctx context.Context, b Backend, onReady func(*Controller)) error {
 	defer activeControllers.Delete(c.hwnd)
 
 	c.installIcon()
+	if opts.OpenOnStart && c.flyout != nil && c.showFlyoutMsg != 0 {
+		procPostMessageW.Call(c.hwnd, uintptr(c.showFlyoutMsg), 0, 0)
+	}
 	stopCtx := watchContext(ctx, c)
 
 	if onReady != nil {
@@ -247,30 +322,56 @@ func Run(ctx context.Context, b Backend, onReady func(*Controller)) error {
 	return err
 }
 
-func newController(b Backend) (*Controller, error) {
+func newController(b Backend, opts RunOptions) (*Controller, error) {
 	hwnd, err := createTrayWindow(classNameDefault)
 	if err != nil {
 		return nil, err
 	}
-	msgName, _ := syscall.UTF16PtrFromString("TaskbarCreated")
-	tbMsg, _, _ := procRegisterWindowMsgW.Call(uintptr(unsafe.Pointer(msgName)))
+	icons, scanIcons, err := createAllTrayIcons()
+	if err != nil {
+		procDestroyWindow.Call(hwnd)
+		return nil, err
+	}
+	c := &Controller{
+		backend:           b,
+		hwnd:              hwnd,
+		taskbarCreatedMsg: registerWindowMsg("TaskbarCreated"),
+		showFlyoutMsg:     registerWindowMsg(showFlyoutMsgName),
+		icons:             icons,
+		scanIcons:         scanIcons,
+		reducedMotion:     isReducedMotion(),
+	}
+	// Allow non-elevated CLI launches to wake an elevated autostart tray flyout across UIPI.
+	if c.showFlyoutMsg != 0 && procChangeWindowMessageFilterEx.Find() == nil {
+		procChangeWindowMessageFilterEx.Call(hwnd, uintptr(c.showFlyoutMsg), msgfltAllow, 0)
+	}
+	if opts.FlyoutFactory != nil {
+		c.flyout = opts.FlyoutFactory(hwnd)
+	}
+	return c, nil
+}
 
+func createAllTrayIcons() (map[IconKind]uintptr, [scanFrameCount]uintptr, error) {
+	var scanIcons [scanFrameCount]uintptr
 	icons := make(map[IconKind]uintptr, 5)
 	for _, k := range []IconKind{IconGreen, IconBrightGreen, IconAmber, IconRed, IconGray} {
 		h, err := createStatusIcon(k)
 		if err != nil {
 			destroyAllIcons(icons)
-			procDestroyWindow.Call(hwnd)
-			return nil, err
+			return nil, scanIcons, err
 		}
 		icons[k] = h
 	}
-	return &Controller{
-		backend:           b,
-		hwnd:              hwnd,
-		taskbarCreatedMsg: uint32(tbMsg),
-		icons:             icons,
-	}, nil
+	for i := 0; i < scanFrameCount; i++ {
+		h, err := createScanFrameIcon(i)
+		if err != nil {
+			destroyAllIcons(icons)
+			destroyScanIconArray(&scanIcons)
+			return nil, scanIcons, err
+		}
+		scanIcons[i] = h
+	}
+	return icons, scanIcons, nil
 }
 
 func createTrayWindow(className string) (uintptr, error) {
@@ -342,40 +443,56 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return r
 	}
 	c := val.(*Controller)
-	if c.handleMessage(msg, lParam) {
+	if c.handleMessage(msg, wParam, lParam) {
 		return 0
 	}
 	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
 	return r
 }
 
-func (c *Controller) handleMessage(msg uint32, lParam uintptr) bool {
+func (c *Controller) handleMessage(msg uint32, wParam, lParam uintptr) bool {
 	switch msg {
 	case wmTrayCallback:
-		if uint32(lParam) == wmLButtonUp || uint32(lParam) == wmRButtonUp {
-			c.showPopupMenu()
-		}
+		c.handleTrayClick(uint32(lParam))
 		return true
 	case wmAppRefresh:
 		c.updateIcon()
+		if c.flyout != nil {
+			c.flyout.Refresh()
+		}
 		return true
+	case wmTimer:
+		if wParam == scanTimerID {
+			c.handleScanTimer()
+			return true
+		}
+		return false
+	case wmSettingChange:
+		c.handleSettingChange()
+		return false
 	case wmAppNotify:
 		c.flushNotifications()
 		return true
 	case wmAppStop:
-		c.closed.Store(true)
-		if c.menuOpen {
-			c.pendingStop = true
-			procEndMenu.Call()
-			return true
-		}
-		c.deleteIcon()
-		procDestroyWindow.Call(c.hwnd)
+		c.handleStop()
 		return true
 	case wmDestroy:
 		c.closed.Store(true)
+		c.stopScanTimer()
+		c.closeFlyout()
 		c.deleteIcon()
 		procPostQuitMessage.Call(0)
+		return true
+	}
+	return c.handleRegisteredMessage(msg)
+}
+
+func (c *Controller) handleRegisteredMessage(msg uint32) bool {
+	if c.showFlyoutMsg != 0 && msg == c.showFlyoutMsg {
+		if c.flyout != nil {
+			ax, ay := c.trayAnchorOrWorkArea()
+			c.flyout.Show(ax, ay)
+		}
 		return true
 	}
 	if c.taskbarCreatedMsg != 0 && msg == c.taskbarCreatedMsg {
@@ -383,6 +500,150 @@ func (c *Controller) handleMessage(msg uint32, lParam uintptr) bool {
 		return true
 	}
 	return false
+}
+
+func (c *Controller) handleTrayClick(button uint32) {
+	switch button {
+	case wmLButtonUp:
+		if c.flyout != nil {
+			ax, ay := c.trayAnchorOrCursor()
+			c.flyout.Toggle(ax, ay)
+			return
+		}
+		c.showPopupMenu()
+	case wmRButtonUp:
+		if c.flyout != nil {
+			c.flyout.Hide()
+		}
+		c.showPopupMenu()
+	}
+}
+
+func (c *Controller) handleSettingChange() {
+	c.reducedMotion = isReducedMotion()
+	if c.reducedMotion {
+		c.stopScanTimer()
+		if c.backend != nil && c.hwnd != 0 {
+			c.updateIcon()
+		}
+		return
+	}
+	if c.backend != nil && c.hwnd != 0 {
+		c.syncScanTimer(c.backend.Snapshot().State)
+	}
+}
+
+func (c *Controller) handleScanTimer() {
+	if c.backend == nil {
+		c.stopScanTimer()
+		return
+	}
+	snap := c.backend.Snapshot()
+	if snap.State != "scanning" || c.reducedMotion || c.closed.Load() {
+		c.stopScanTimer()
+		c.applyIcon(snap, nimModify, nifIcon|nifTip)
+		return
+	}
+	c.scanFrame = (c.scanFrame + 1) % scanFrameCount
+	c.applyIcon(snap, nimModify, nifIcon)
+}
+
+func (c *Controller) handleStop() {
+	c.closed.Store(true)
+	c.stopScanTimer()
+	c.closeFlyout()
+	if c.menuOpen {
+		c.pendingStop = true
+		procEndMenu.Call()
+		return
+	}
+	c.deleteIcon()
+	procDestroyWindow.Call(c.hwnd)
+}
+
+func (c *Controller) syncScanTimer(state string) {
+	want := state == "scanning" && !c.reducedMotion && !c.closed.Load() && c.hwnd != 0
+	if want && !c.scanTimerActive {
+		ret, _, _ := procSetTimer.Call(c.hwnd, scanTimerID, scanTimerIntervalMs, 0)
+		c.scanTimerActive = ret != 0
+		return
+	}
+	if !want && c.scanTimerActive {
+		c.stopScanTimer()
+	}
+}
+
+func (c *Controller) stopScanTimer() {
+	if !c.scanTimerActive {
+		return
+	}
+	if c.hwnd != 0 {
+		procKillTimer.Call(c.hwnd, scanTimerID)
+	}
+	c.scanTimerActive = false
+	c.scanFrame = 0
+}
+
+func (c *Controller) closeFlyout() {
+	if c.flyout == nil {
+		return
+	}
+	f := c.flyout
+	c.flyout = nil
+	f.Close()
+}
+
+func (c *Controller) trayAnchorOrCursor() (int32, int32) {
+	if x, y, ok := c.trayRectAnchor(); ok {
+		return x, y
+	}
+	var pt winPoint
+	if ret, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ret != 0 {
+		return pt.x, pt.y
+	}
+	return workAreaBottomRight()
+}
+
+func (c *Controller) trayAnchorOrWorkArea() (int32, int32) {
+	if x, y, ok := c.trayRectAnchor(); ok {
+		return x, y
+	}
+	return workAreaBottomRight()
+}
+
+func (c *Controller) trayRectAnchor() (int32, int32, bool) {
+	if c.hwnd == 0 || !c.hasIcon || procShellNotifyIconGetRct.Find() != nil {
+		return 0, 0, false
+	}
+	id := notifyIconIdentifier{
+		cbSize: uint32(unsafe.Sizeof(notifyIconIdentifier{})),
+		hWnd:   c.hwnd,
+		uID:    trayIconID,
+	}
+	var rc winRect
+	hr, _, _ := procShellNotifyIconGetRct.Call(uintptr(unsafe.Pointer(&id)), uintptr(unsafe.Pointer(&rc)))
+	if hr != 0 || rc.right <= rc.left || rc.bottom <= rc.top {
+		return 0, 0, false
+	}
+	return rc.left + (rc.right-rc.left)/2, rc.top + (rc.bottom-rc.top)/2, true
+}
+
+func workAreaBottomRight() (int32, int32) {
+	var rc winRect
+	ret, _, _ := procSystemParametersInf.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&rc)), 0)
+	if ret == 0 {
+		return 0, 0
+	}
+	return rc.right, rc.bottom
+}
+
+func (c *Controller) currentIconHandle(state string) uintptr {
+	if state == "scanning" && !c.reducedMotion {
+		if h := c.scanIcons[c.scanFrame%scanFrameCount]; h != 0 {
+			return h
+		}
+	}
+	return c.icons[IconKindForState(state)]
 }
 
 func (c *Controller) buildNID(snap StateSnapshot, flags uint32) notifyIconDataW {
@@ -394,30 +655,35 @@ func (c *Controller) buildNID(snap StateSnapshot, flags uint32) notifyIconDataW 
 		uID:              trayIconID,
 		uFlags:           flags,
 		uCallbackMessage: wmTrayCallback,
-		hIcon:            c.icons[kind],
+		hIcon:            c.currentIconHandle(snap.State),
 	}
 	copyUTF16(nid.szTip[:], FormatTooltip(snap))
 	return nid
 }
 
-func (c *Controller) installIcon() {
-	snap := c.backend.Snapshot()
-	nid := c.buildNID(snap, nifMessage|nifIcon|nifTip)
-	ret, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
-	c.hasIcon = ret != 0
-}
-
-func (c *Controller) updateIcon() {
-	snap := c.backend.Snapshot()
-	nid := c.buildNID(snap, nifMessage|nifIcon|nifTip)
-	action := uintptr(nimModify)
-	if !c.hasIcon {
+func (c *Controller) applyIcon(snap StateSnapshot, action uintptr, flags uint32) bool {
+	if !c.hasIcon && action == nimModify {
 		action = nimAdd
+		flags |= nifMessage | nifIcon | nifTip
 	}
+	nid := c.buildNID(snap, flags)
 	ret, _, _ := procShellNotifyIconW.Call(action, uintptr(unsafe.Pointer(&nid)))
 	if action == nimAdd {
 		c.hasIcon = ret != 0
 	}
+	return ret != 0
+}
+
+func (c *Controller) installIcon() {
+	snap := c.backend.Snapshot()
+	c.syncScanTimer(snap.State)
+	c.applyIcon(snap, nimAdd, nifMessage|nifIcon|nifTip)
+}
+
+func (c *Controller) updateIcon() {
+	snap := c.backend.Snapshot()
+	c.syncScanTimer(snap.State)
+	c.applyIcon(snap, nimModify, nifMessage|nifIcon|nifTip)
 }
 
 func (c *Controller) deleteIcon() {
@@ -458,14 +724,24 @@ func (c *Controller) flushNotifications() {
 }
 
 func (c *Controller) cleanup() {
+	c.stopScanTimer()
+	c.closeFlyout()
 	c.deleteIcon()
 	destroyAllIcons(c.icons)
 	c.icons = nil
+	destroyScanIconArray(&c.scanIcons)
 }
 
 func destroyAllIcons(icons map[IconKind]uintptr) {
 	for k, h := range icons {
 		destroyIcon(h)
 		delete(icons, k)
+	}
+}
+
+func destroyScanIconArray(icons *[scanFrameCount]uintptr) {
+	for i, h := range icons {
+		destroyIcon(h)
+		icons[i] = 0
 	}
 }

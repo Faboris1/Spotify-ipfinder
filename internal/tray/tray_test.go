@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
@@ -448,5 +449,50 @@ func TestTrayEnglishAndLanguageToggle(t *testing.T) {
 	}
 	if upd, ok := findItemByID(emptyMenu, CmdCheckUpdate); !ok || upd.Label != "Check for updates" {
 		t.Errorf("EN default update label = %+v", upd)
+	}
+}
+
+type noopFlyout struct{}
+
+func (noopFlyout) Toggle(_, _ int32) {}
+func (noopFlyout) Show(_, _ int32)   {}
+func (noopFlyout) Hide()             {}
+func (noopFlyout) Refresh()          {}
+func (noopFlyout) Close()            {}
+
+func TestStateSnapshotV220FieldsAndRunOptions(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	snap := StateSnapshot{
+		State:         "needs_apply",
+		LastPingMs:    42,
+		PingHistory:   []int{40, 41, 42},
+		NextCheckAt:   now.Add(30 * time.Second),
+		Failures:      1,
+		FailThreshold: 3,
+		PendingPassed: 9,
+		PendingTotal:  10,
+		PendingPingMs: 38,
+		Events: []Event{
+			{At: now, Level: "warn", Message: "latency spike"},
+		},
+		Version: "2.2.0",
+		Lang:    "EN",
+	}
+	if snap.LastPingMs != 42 || len(snap.PingHistory) != 3 || !snap.NextCheckAt.After(now) {
+		t.Fatalf("unexpected ping/schedule fields: %+v", snap)
+	}
+	if snap.Failures != 1 || snap.FailThreshold != 3 || snap.PendingPassed != 9 || snap.PendingTotal != 10 || snap.PendingPingMs != 38 {
+		t.Fatalf("unexpected failure/pending fields: %+v", snap)
+	}
+	if len(snap.Events) != 1 || snap.Events[0].Level != "warn" || snap.Version != "2.2.0" || snap.Lang != "EN" {
+		t.Fatalf("unexpected event/meta fields: %+v", snap)
+	}
+
+	opts := RunOptions{
+		FlyoutFactory: func(_ uintptr) Flyout { return noopFlyout{} },
+		OpenOnStart:   true,
+	}
+	if !opts.OpenOnStart || opts.FlyoutFactory(0) == nil {
+		t.Fatalf("unexpected RunOptions: %+v", opts)
 	}
 }

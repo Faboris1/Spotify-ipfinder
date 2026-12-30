@@ -22,7 +22,7 @@ func writeTempExe(t *testing.T, name string) string {
 func TestBuildTaskCommand(t *testing.T) {
 	t.Parallel()
 	got := BuildTaskCommand(` C:\Program Files\Spotify-ipfinder\app.exe `)
-	want := `"C:\Program Files\Spotify-ipfinder\app.exe" --tray`
+	want := `"C:\Program Files\Spotify-ipfinder\app.exe" --tray --silent`
 	if got != want {
 		t.Fatalf("BuildTaskCommand = %q; want %q", got, want)
 	}
@@ -118,7 +118,7 @@ func TestManager_QueryCreateDelete(t *testing.T) {
 	if err := m.createTask(context.Background(), src); err != nil {
 		t.Fatalf("createTask: %v", err)
 	}
-	wantCreate := []string{"/Create", "/F", "/TN", "CustomTask", "/TR", `"` + target + `" --tray`, "/SC", "ONLOGON", "/RL", "HIGHEST"}
+	wantCreate := []string{"/Create", "/F", "/TN", "CustomTask", "/TR", `"` + target + `" --tray --silent`, "/SC", "ONLOGON", "/RL", "HIGHEST"}
 	if !reflect.DeepEqual(gotArgs, wantCreate) {
 		t.Fatalf("create args = %v; want %v", gotArgs, wantCreate)
 	}

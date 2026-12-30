@@ -42,7 +42,7 @@ type Manager struct {
 
 // BuildTaskCommand formats the scheduled task action command line for exePath.
 func BuildTaskCommand(exePath string) string {
-	return fmt.Sprintf(`"%s" --tray`, strings.TrimSpace(exePath))
+	return fmt.Sprintf(`"%s" --tray --silent`, strings.TrimSpace(exePath))
 }
 
 func (m *Manager) taskName() string {

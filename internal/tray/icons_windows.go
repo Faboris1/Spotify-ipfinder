@@ -13,6 +13,7 @@ const (
 	biRGB           = 0
 	dibRGBColors    = 0
 	iconBadgeBG     = uint32(0x00121212) // #121212 dark Spotify badge
+	iconDimRingHex  = uint32(0x00282828) // #282828 dim base ring for scan sweep
 	iconGreenHex    = uint32(0x001DB954) // #1DB954 Spotify green
 	iconBrightHex   = uint32(0x001ED760) // #1ED760 bright green
 	iconAmberHex    = uint32(0x00F59E0B) // #F59E0B amber
@@ -23,6 +24,8 @@ const (
 	iconRingInRad   = 11.2
 	iconRingOutRad  = 14.4
 	iconBadgeRad    = 15.2
+	scanFrameCount  = 6
+	scanArcSpan     = 2.0 * math.Pi / 3.0 // 120° bright sweep arc
 )
 
 type bitmapInfoHeader struct {
@@ -68,13 +71,26 @@ func iconAccentColor(kind IconKind) uint32 {
 }
 
 func createStatusIcon(kind IconKind) (uintptr, error) {
+	accent := iconAccentColor(kind)
+	return createBadgeIcon(func(pixels []uint32, size int) {
+		renderBadgePixels(pixels, size, accent)
+	})
+}
+
+func createScanFrameIcon(frame int) (uintptr, error) {
+	return createBadgeIcon(func(pixels []uint32, size int) {
+		renderScanFramePixels(pixels, size, frame)
+	})
+}
+
+func createBadgeIcon(render func(pixels []uint32, size int)) (uintptr, error) {
 	hdc, _, _ := procGetDC.Call(0)
 	if hdc == 0 {
 		return 0, fmt.Errorf("tray: GetDC failed")
 	}
 	defer procReleaseDC.Call(0, hdc)
 
-	hColor, err := newBadgeDIB(hdc, kind)
+	hColor, err := newBadgeDIB(hdc, render)
 	if err != nil {
 		return 0, err
 	}
@@ -97,7 +113,7 @@ func createStatusIcon(kind IconKind) (uintptr, error) {
 // zeroMaskBits holds a zeroed 1bpp AND mask (32x32 / 8 = 128 bytes) so CreateBitmap never gets NULL.
 var zeroMaskBits [iconSize * 4]byte
 
-func newBadgeDIB(hdc uintptr, kind IconKind) (uintptr, error) {
+func newBadgeDIB(hdc uintptr, render func(pixels []uint32, size int)) (uintptr, error) {
 	bi := bitmapInfo{
 		bmiHeader: bitmapInfoHeader{
 			biSize:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
@@ -124,7 +140,7 @@ func newBadgeDIB(hdc uintptr, kind IconKind) (uintptr, error) {
 		return 0, fmt.Errorf("tray: CreateDIBSection failed: %w", err)
 	}
 	pixels := unsafe.Slice((*uint32)(bits), iconSize*iconSize)
-	renderBadgePixels(pixels, iconSize, iconAccentColor(kind))
+	render(pixels, iconSize)
 	return hColor, nil
 }
 
@@ -144,6 +160,55 @@ func renderBadgePixels(pixels []uint32, size int, accent uint32) {
 			pixels[y*size+x] = badgePixelColor(dist, accent)
 		}
 	}
+}
+
+func renderScanFramePixels(pixels []uint32, size int, frame int) {
+	if size <= 0 || len(pixels) < size*size {
+		return
+	}
+	f := ((frame % scanFrameCount) + scanFrameCount) % scanFrameCount
+	start := float64(f)*(math.Pi/3.0) - math.Pi/2.0
+	arcCenter := start + scanArcSpan/2.0
+	center := (float64(size) - 1.0) / 2.0
+	for y := 0; y < size; y++ {
+		dy := float64(y) - center
+		for x := 0; x < size; x++ {
+			dx := float64(x) - center
+			pixels[y*size+x] = scanFramePixelColor(dx, dy, arcCenter)
+		}
+	}
+}
+
+func scanFramePixelColor(dx, dy, arcCenter float64) uint32 {
+	dist := math.Hypot(dx, dy)
+	bgAlpha := smoothCoverage(iconBadgeRad - dist)
+	if bgAlpha <= 0 {
+		return 0
+	}
+	ringAlpha := smoothCoverage(iconRingOutRad-dist) * smoothCoverage(dist-iconRingInRad)
+	dotAlpha := smoothCoverage(iconDotRad - dist)
+	if dist > iconDotRad+0.5 && dist < iconInnerGapRad {
+		ringAlpha = 0
+	}
+	base := blendRGB(iconBadgeBG, iconDimRingHex, ringAlpha)
+	theta := math.Atan2(dy, dx)
+	delta := math.Remainder(theta-arcCenter, 2.0*math.Pi)
+	arcMask := smoothCoverage((scanArcSpan/2.0 - math.Abs(delta)) * dist)
+	accentAlpha := math.Max(ringAlpha*arcMask, dotAlpha)
+	return blendPremultipliedARGB(base, iconBrightHex, bgAlpha, accentAlpha)
+}
+
+func blendRGB(bg, fg uint32, mix float64) uint32 {
+	bgR := float64((bg >> 16) & 0xFF)
+	bgG := float64((bg >> 8) & 0xFF)
+	bgB := float64(bg & 0xFF)
+	fgR := float64((fg >> 16) & 0xFF)
+	fgG := float64((fg >> 8) & 0xFF)
+	fgB := float64(fg & 0xFF)
+	r := uint32(math.Round(bgR*(1-mix) + fgR*mix))
+	g := uint32(math.Round(bgG*(1-mix) + fgG*mix))
+	b := uint32(math.Round(bgB*(1-mix) + fgB*mix))
+	return (r << 16) | (g << 8) | b
 }
 
 func badgePixelColor(dist float64, accent uint32) uint32 {

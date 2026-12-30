@@ -4,7 +4,7 @@
 
 [English](./README.md) | **Русский**
 
-Консольная утилита для Windows, которая находит рабочие прокси-IP для Spotify (включая обложки «Любимых треков») и безопасно обновляет hosts.
+Утилита для Windows с панелью в системном трее и консольным интерфейсом, которая находит рабочие прокси-IP для Spotify (включая обложки «Любимых треков») и безопасно обновляет hosts.
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-1DB954.svg)](./LICENSE)
 [![CI](https://github.com/Faboris1/Spotify-ipfinder/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Faboris1/Spotify-ipfinder/actions/workflows/ci.yml)
@@ -12,7 +12,7 @@
 [![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-191414?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iIzFEQjk1NCI+PHBhdGggZD0iTTAgMy40NDlMOS43NSAyLjF2OS40NTFIMG0xMC45NDktOS42MDJMMjQgMHYxMS40SDEwLjk0OU0wIDEyLjZoOS43NXY5LjQ1MUwwIDIwLjY5OU0xMC45NDkgMTIuNkgyNFYyNGwtMTIuOS0xLjgwMSIvPjwvc3ZnPg==)](https://github.com/Faboris1/Spotify-ipfinder/releases)
 
-![Spotify-ipfinder](./assets/preview.png)
+![Spotify-ipfinder Tray](./assets/preview-tray.png)
 
 </div>
 
@@ -22,16 +22,26 @@ Spotify-ipfinder — нативный однофайловый `.exe` на Go д
 
 ## Возможности
 
-- Интерактивное меню Bubble Tea со стрелками и нативный значок в трее Win32 с фоновым сторожем на 4 домена (`open.spotify.com`, `api.spotify.com`, `accounts.spotify.com`, `misc.scdn.co`). Сторож учитывает геоблокировку и потерю интернета и не показывает неожиданные запросы UAC.
-- Живая панель `--watch` со спарклайном пинга, обратным отсчётом до проверки, журналом событий и горячими клавишами (`r` полное сканирование, `l` быстрый тест 4 доменов, `p` пауза/продолжить, `s` перезапуск Spotify, `q` выход).
+- Нативная панель (флайаут) Win32 + GDI+ в системном трее с тремя вкладками: «Обзор» (живой график пинга Безье и журнал событий), «Серверы» (выбор сервера в один клик) и «Настройки» (переключатели сторожа, паузы, автоперезапуска, уведомлений и автозапуска). Без WebView2 и CGO: один `.exe` размером около 9,4 МБ с нулевой нагрузкой на CPU в простое, масштабированием Per-Monitor DPI (100–200%), поддержкой системной настройки уменьшения анимаций и полной навигацией с клавиатуры.
+- Левый клик по значку в трее открывает или скрывает панель, правый клик вызывает тёмное контекстное меню Windows. Фоновый сторож на 4 домена (`open.spotify.com`, `api.spotify.com`, `accounts.spotify.com`, `misc.scdn.co`) проверяет геоблокировку и наличие интернета перед сменой IP и не показывает неожиданные запросы UAC.
+- Интерактивное меню Bubble Tea со стрелками и живая панель `--watch` со спарклайном пинга, обратным отсчётом до проверки, журналом событий и горячими клавишами (`r` полное сканирование, `l` быстрый тест 4 доменов, `p` пауза/продолжить, `s` перезапуск Spotify, `q` выход).
 - Диагностика `--doctor` с поиском утечек IPv6 (`AAAA`), проверкой конфликтов в `hosts`, пассивной проверкой обновлений на GitHub Releases (`auto_update_check` в `config.json`) и временной проверкой записи, которая сразу удаляет свой файл.
-- Необязательный автозапуск без UAC через Планировщик заданий Windows (`/RL HIGHEST`). Команда `--autostart install` копирует бинарник в `%ProgramFiles%\Spotify-ipfinder\`, чтобы задача запускала защищённую от правки пользователями копию.
+- Необязательный автозапуск без UAC через Планировщик заданий Windows (`/RL HIGHEST`). Команда `--autostart install` копирует бинарник в `%ProgramFiles%\Spotify-ipfinder\` и прописывает запуск с `--tray --silent`, чтобы при входе в Windows программа оставалась скрытой в трее.
 - При запуске с правами администратора резервные копии `hosts` сохраняются в `%ProgramData%\Spotify-ipfinder\`, а перезапуск Spotify возвращается к обычному токену пользователя через Проводник.
 - Настройки в `config.json` (включая `auto_update_check`, по умолчанию `true`) с автоматическим переходом на `%LOCALAPPDATA%\Spotify-ipfinder`, если папка с `.exe` недоступна для записи. Режимы только для чтения ничего не пишут на диск.
 
+<details>
+<summary>Превью консольного интерфейса</summary>
+
+<p align="center">
+  <img src="./assets/preview.png" alt="Spotify-ipfinder CLI">
+</p>
+
+</details>
+
 ## Установка
 
-Скачайте `Spotify-ipfinder.exe` со страницы [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) и запустите двойным кликом. При первом запуске откроется выбор языка (RU/EN), затем меню со стрелками; позже язык меняется пунктом `6` или из трея. Права администратора запрашиваются только при изменении `hosts` или Планировщика заданий, а пункт `3` запускает трей и фоновый сторож.
+Скачайте `Spotify-ipfinder.exe` со страницы [Releases](https://github.com/Faboris1/Spotify-ipfinder/releases) и запустите двойным кликом. При первом запуске откроется выбор языка (RU/EN), затем меню со стрелками; позже язык меняется пунктом `6` или из трея. Права администратора запрашиваются только при изменении `hosts` или Планировщика заданий, а пункт `3` запускает значок в трее и сразу открывает панель.
 
 Или установите через Go (нужен Go 1.27.5+):
 
@@ -43,7 +53,7 @@ go install github.com/Faboris1/Spotify-ipfinder/cmd/Spotify-ipfinder@latest
 <summary>Сборка из исходников</summary>
 
 ```powershell
-go build -trimpath -ldflags="-s -w -X main.appVersion=2.1.1" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
+go build -trimpath -ldflags="-s -w -X main.appVersion=2.2.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
 go test ./...
 ```
 
@@ -75,6 +85,7 @@ go test ./...
 | `--prune` | `false` | Удалить нерабочие IP из `ips.txt`, если найден хотя бы один рабочий |
 | `--restore` | `false` | Восстановить `hosts.orig.backup` или удалить только свой блок, если копии нет |
 | `--tray` | `false` | Запустить значок в системном трее с фоновым сторожем |
+| `--silent` | `false` | Запустить трей скрытно, не открывая панель (работает только с `--tray`) |
 | `--watch` | `false` | Открыть живую панель мониторинга сторожа в терминале |
 | `--doctor` | `false` | Диагностика системы, `hosts`, IPv6 и обновлений (делает временную проверку записи и сразу удаляет файл) |
 | `--pick` | `""` | Проверить и применить конкретный публичный IPv4-адрес (отклоняет IP ниже `--min-pass`) |

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	appcfg "github.com/Faboris1/Spotify-ipfinder/internal/config"
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
+	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 	"github.com/Faboris1/Spotify-ipfinder/internal/tray"
 	"github.com/Faboris1/Spotify-ipfinder/internal/ui"
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
@@ -251,30 +253,54 @@ func (a *trayAdapter) closeAndWait() {
 func mapWatchdogToTray(s watchdog.Snapshot, autostartInstalled bool) tray.StateSnapshot {
 	out := tray.StateSnapshot{
 		State: string(s.State), StatusText: s.StatusText, ActiveIP: s.ActiveIP,
-		DomainCount: s.DomainCount, HasCovers: s.HasCovers, WatchdogEnabled: s.WatchdogEnabled,
-		ManualPaused: s.ManualPaused, AutoRestartSpotify: s.AutoRestartSpotify,
-		NotificationsEnabled: s.NotificationsEnabled, IsAdmin: s.IsAdmin,
-		HasPending: s.PendingApply != nil, AutostartInstalled: autostartInstalled,
+		DomainCount: s.DomainCount, HasCovers: s.HasCovers,
+		LastPingMs: s.LastPingMs, PingHistory: slices.Clone(s.PingHistory),
+		NextCheckAt: s.NextCheckAt, Failures: s.Failures, FailThreshold: s.FailThreshold,
+		WatchdogEnabled: s.WatchdogEnabled, ManualPaused: s.ManualPaused,
+		AutoRestartSpotify: s.AutoRestartSpotify, NotificationsEnabled: s.NotificationsEnabled,
+		IsAdmin: s.IsAdmin, HasPending: s.PendingApply != nil,
+		AutostartInstalled: autostartInstalled, Version: appVersion,
+		Lang:             strings.ToUpper(string(i18n.Current())),
 		LatestReleaseTag: s.LatestReleaseTag, LatestReleaseURL: s.LatestReleaseURL,
+		Events:  mapWatchdogEvents(s.Events),
+		Choices: mapWatchdogChoices(s.LastResults, s.ActiveIP),
 	}
 	if s.PendingApply != nil {
 		out.PendingIP = s.PendingApply.IP
+		out.PendingPassed = s.PendingApply.PassedCount
+		out.PendingTotal = s.PendingApply.TotalDomains
+		if s.PendingApply.Latency > 0 {
+			out.PendingPingMs = int(s.PendingApply.Latency / time.Millisecond)
+		}
 	}
-	for _, r := range s.LastResults {
+	return out
+}
+
+func mapWatchdogEvents(events []watchdog.Event) []tray.Event {
+	if len(events) == 0 {
+		return nil
+	}
+	out := make([]tray.Event, len(events))
+	for i, ev := range events {
+		out[i] = tray.Event{At: ev.At, Level: ev.Level, Message: ev.Message}
+	}
+	return out
+}
+
+func mapWatchdogChoices(results []storage.ResultEntry, activeIP string) []tray.IPChoice {
+	if len(results) == 0 {
+		return nil
+	}
+	out := make([]tray.IPChoice, 0, len(results))
+	for _, r := range results {
 		pingMs := 0
 		if !r.LatencyFailed && r.Latency > 0 {
 			pingMs = int(r.Latency / time.Millisecond)
 		}
-		hasCovers := false
-		for _, dom := range r.PassedDomains {
-			if dom == miscCDNHost {
-				hasCovers = true
-				break
-			}
-		}
-		out.Choices = append(out.Choices, tray.IPChoice{
+		hasCovers := slices.Contains(r.PassedDomains, miscCDNHost)
+		out = append(out, tray.IPChoice{
 			IP: r.IP, Passed: r.PassedCount, Total: r.TotalDomains,
-			PingMs: pingMs, Working: r.Working, HasCovers: hasCovers, Active: r.IP == s.ActiveIP,
+			PingMs: pingMs, Working: r.Working, HasCovers: hasCovers, Active: r.IP == activeIP,
 		})
 	}
 	return out
@@ -437,6 +463,8 @@ func (a *trayAdapter) Elevate() {
 		cfg := a.cfg
 		explicit := maps.Clone(a.explicit)
 		a.cfgMu.Unlock()
+		cfg.Silent = false
+		delete(explicit, "silent")
 		args := buildForwardArgs(cfg, explicit, "--tray --from-elevation-restart")
 		if err := a.d.relaunchWithArgs(args); err != nil {
 			a.notify(appName, i18n.Tf("cli.tray.notify_elevate_err", err))
@@ -470,17 +498,21 @@ func (a *trayAdapter) CheckUpdate() {
 }
 
 func (a *trayAdapter) OpenDataDir() {
-	if err := a.openTarget(a.dataDir); err != nil {
-		a.log.Printf("open data dir error: %v", err)
-		a.notify(i18n.T("cli.tray.notify_datadir"), i18n.Tf("cli.tray.notify_datadir_err", err))
-	}
+	a.spawn(func() {
+		if err := a.openTarget(a.dataDir); err != nil {
+			a.log.Printf("open data dir error: %v", err)
+			a.notify(i18n.T("cli.tray.notify_datadir"), i18n.Tf("cli.tray.notify_datadir_err", err))
+		}
+	})
 }
 
 func (a *trayAdapter) OpenLog() {
-	if err := a.openTarget(a.logPath); err != nil {
-		a.log.Printf("open log error: %v", err)
-		a.notify(i18n.T("cli.tray.notify_log"), i18n.Tf("cli.tray.notify_log_err", err))
-	}
+	a.spawn(func() {
+		if err := a.openTarget(a.logPath); err != nil {
+			a.log.Printf("open log error: %v", err)
+			a.notify(i18n.T("cli.tray.notify_log"), i18n.Tf("cli.tray.notify_log_err", err))
+		}
+	})
 }
 
 func (a *trayAdapter) Confirm(title, message string) bool {
@@ -557,6 +589,9 @@ func runTray(ctx context.Context, cfg config, explicit map[string]bool, appCfg a
 		return reportTrayError(nil, d, i18n.Tf("cli.tray.mutex_err", err))
 	}
 	if !acquired {
+		if !cfg.Silent {
+			tray.SignalExistingFlyout()
+		}
 		return 0
 	}
 	defer release()
@@ -566,7 +601,11 @@ func runTray(ctx context.Context, cfg config, explicit map[string]bool, appCfg a
 	trayCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	adapter, wd := initTrayAdapter(trayCtx, cfg, explicit, appCfg, logPath, logger, d)
-	err = tray.Run(trayCtx, adapter, func(ctrl *tray.Controller) { startTrayBackground(trayCtx, adapter, wd, ctrl) })
+	opts := tray.RunOptions{
+		FlyoutFactory: newTrayFlyoutFactory(adapter),
+		OpenOnStart:   !cfg.Silent,
+	}
+	err = tray.RunWithOptions(trayCtx, adapter, opts, func(ctrl *tray.Controller) { startTrayBackground(trayCtx, adapter, wd, ctrl) })
 	adapter.setController(nil)
 	cancel()
 	wd.Stop()

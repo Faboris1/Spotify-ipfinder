@@ -5,6 +5,7 @@ package tray
 import (
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
@@ -40,6 +41,29 @@ type IPChoice struct {
 	Active    bool
 }
 
+// Event describes a single recent watchdog event displayed in the flyout.
+type Event struct {
+	At      time.Time
+	Level   string
+	Message string
+}
+
+// Flyout is implemented by the native tray flyout panel without creating an
+// import cycle between internal/tray and internal/flyout.
+type Flyout interface {
+	Toggle(anchorX, anchorY int32)
+	Show(anchorX, anchorY int32)
+	Hide()
+	Refresh()
+	Close()
+}
+
+// RunOptions configures optional native flyout integration for RunWithOptions.
+type RunOptions struct {
+	FlyoutFactory func(ownerHwnd uintptr) Flyout
+	OpenOnStart   bool
+}
+
 // StateSnapshot is the decoupled UI view passed into the tray package.
 type StateSnapshot struct {
 	State                string
@@ -54,6 +78,17 @@ type StateSnapshot struct {
 	IsAdmin              bool
 	HasPending           bool
 	PendingIP            string
+	PendingPassed        int
+	PendingTotal         int
+	PendingPingMs        int
+	LastPingMs           int
+	PingHistory          []int
+	NextCheckAt          time.Time
+	Failures             int
+	FailThreshold        int
+	Events               []Event
+	Version              string
+	Lang                 string
 	AutostartInstalled   bool
 	LatestReleaseTag     string
 	LatestReleaseURL     string

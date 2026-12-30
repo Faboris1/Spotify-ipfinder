@@ -31,7 +31,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
 )
 
-var appVersion = "2.1.1"
+var appVersion = "2.2.0"
 
 var errEmptyState = errors.New("empty state")
 
@@ -60,6 +60,7 @@ type config struct {
 	Prune                bool
 	Restore              bool
 	Tray                 bool
+	Silent               bool
 	Watch                bool
 	Doctor               bool
 	Pick                 string
@@ -260,6 +261,9 @@ func validateModeConflicts(cfg config) error {
 	if cfg.Remove && cfg.ExtraCDN {
 		return errors.New(i18n.T("cli.err.flag_remove_mix"))
 	}
+	if cfg.Silent && !cfg.Tray {
+		return errors.New(i18n.T("cli.err.flag_silent_mix"))
+	}
 	return validateActionCombinations(cfg)
 }
 
@@ -361,6 +365,7 @@ func registerFlags(fs *flag.FlagSet, cfg *config) {
 	fs.BoolVar(&cfg.Prune, "prune", false, "удалить нерабочие IP из ips.txt (только если найдены рабочие)")
 	fs.BoolVar(&cfg.Restore, "restore", false, "восстановить hosts из hosts.orig.backup или удалить блок Spotify-ipfinder")
 	fs.BoolVar(&cfg.Tray, "tray", false, "запустить значок в системном трее с фоновым сторожем")
+	fs.BoolVar(&cfg.Silent, "silent", false, "запустить трей скрытно без открытия окна флайаута")
 	fs.BoolVar(&cfg.Watch, "watch", false, "запустить живую панель мониторинга watchdog")
 	fs.BoolVar(&cfg.Doctor, "doctor", false, "выполнить диагностику системы и сети (только чтение)")
 	fs.StringVar(&cfg.Pick, "pick", "", "проверить и применить конкретный публичный IPv4")
@@ -453,6 +458,7 @@ func buildForwardArgs(cfg config, explicit map[string]bool, actionFlag string) [
 	args = appendBoolFlag(args, explicit, "no-color", cfg.NoColor)
 	args = appendBoolFlag(args, explicit, "restart-spotify", cfg.RestartSpotify)
 	args = appendBoolFlag(args, explicit, "dry-run", cfg.DryRun)
+	args = appendBoolFlag(args, explicit, "silent", cfg.Silent)
 	args = appendLangFlag(args, cfg, explicit)
 	if cfg.DataDir != "" {
 		args = append(args, "--data-dir", cfg.DataDir)
