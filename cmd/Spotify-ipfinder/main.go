@@ -33,7 +33,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
 )
 
-var appVersion = "2.3.0"
+var appVersion = "2.3.1"
 
 var errEmptyState = errors.New("empty state")
 

@@ -5,6 +5,7 @@ package flyout
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -61,6 +62,9 @@ var (
 	procGdipDeleteStringFormat        = modGdiplus.NewProc("GdipDeleteStringFormat")
 	procGdipDrawString                = modGdiplus.NewProc("GdipDrawString")
 	procGdipMeasureString             = modGdiplus.NewProc("GdipMeasureString")
+	procGdipCreateBitmapFromScan0     = modGdiplus.NewProc("GdipCreateBitmapFromScan0")
+	procGdipDrawImageRectI            = modGdiplus.NewProc("GdipDrawImageRectI")
+	procGdipDisposeImage              = modGdiplus.NewProc("GdipDisposeImage")
 
 	gdipOnce     sync.Once
 	gdipInitErr  error
@@ -91,6 +95,7 @@ const (
 	gpStringFormatFlagsNoWrap       = 0x00001000
 	gpStringTrimmingEllipsisChar    = 3
 	gpCombineModeReplace            = 0
+	gpPixelFormat32bppPARGB         = 0x000E200B
 )
 
 type gdipStartupInput struct {
@@ -644,6 +649,55 @@ func (gp *gpGraphics) measureTextWidth(text string, size float32, weight int) fl
 		font, uintptr(unsafe.Pointer(&layout)), sf, uintptr(unsafe.Pointer(&bound)), 0, 0,
 	)
 	return float32(float64(bound.W) / gp.scale)
+}
+
+func (gp *gpGraphics) drawPARGBSprite(r Rect, pixels []byte, w, h int) {
+	if w <= 0 || h <= 0 || len(pixels) < w*h*4 {
+		return
+	}
+	src := pixels[:w*h*4]
+	if gp.alphaMul < 0.999 {
+		src = scalePARGBAlpha(src, Clamp01(gp.alphaMul))
+	}
+	var bmp uintptr
+	st, _, _ := procGdipCreateBitmapFromScan0.Call(
+		uintptr(w), uintptr(h), uintptr(w*4),
+		gpPixelFormat32bppPARGB,
+		uintptr(unsafe.Pointer(&src[0])),
+		uintptr(unsafe.Pointer(&bmp)),
+	)
+	if st != 0 || bmp == 0 {
+		runtime.KeepAlive(src)
+		return
+	}
+	dx := int32(math.Round(float64(gp.sc(r.X))))
+	dy := int32(math.Round(float64(gp.sc(r.Y))))
+	dw := int32(math.Round(float64(gp.sc(r.W))))
+	dh := int32(math.Round(float64(gp.sc(r.H))))
+	procGdipDrawImageRectI.Call(gp.g, bmp, uintptr(dx), uintptr(dy), uintptr(dw), uintptr(dh))
+	procGdipDisposeImage.Call(bmp)
+	runtime.KeepAlive(src)
+}
+
+func scalePARGBAlpha(src []byte, mul float64) []byte {
+	tmp := make([]byte, len(src))
+	for i := 0; i < len(src); i += 4 {
+		a := uint8(math.Round(float64(src[i+3]) * mul))
+		b := uint8(math.Round(float64(src[i+0]) * mul))
+		g := uint8(math.Round(float64(src[i+1]) * mul))
+		rv := uint8(math.Round(float64(src[i+2]) * mul))
+		if b > a {
+			b = a
+		}
+		if g > a {
+			g = a
+		}
+		if rv > a {
+			rv = a
+		}
+		tmp[i+0], tmp[i+1], tmp[i+2], tmp[i+3] = b, g, rv, a
+	}
+	return tmp
 }
 
 func min32(a, b float32) float32 {

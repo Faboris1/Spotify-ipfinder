@@ -38,7 +38,7 @@ go install github.com/Faboris1/Spotify-ipfinder/cmd/Spotify-ipfinder@latest
 <summary>Сборка из исходников</summary>
 
 ```powershell
-go build -trimpath -ldflags="-s -w -X main.appVersion=2.3.0" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
+go build -trimpath -ldflags="-s -w -X main.appVersion=2.3.1" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
 go test ./...
 ```
 

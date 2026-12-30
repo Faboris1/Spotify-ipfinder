@@ -10,6 +10,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/brand"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
@@ -181,15 +182,14 @@ func paintStateToDC(hdc uintptr, scale float64, s *State, now time.Time) error {
 }
 
 func paintHeader(gp *gpGraphics, s *State, lay Layout) {
-	accent := statusColor(s.Snap.State)
 	if s.Snap.State == "scanning" {
 		if s.Anim.ReducedMotion {
-			drawIconStatusEmblem(gp, lay.StatusEmblem, ColorBrandGreenHover)
+			drawIconStatusEmblem(gp, lay.StatusEmblem, brand.StatusScan)
 		} else {
 			drawIconSignalWaveScan(gp, lay.StatusEmblem, s.Anim.EQTime)
 		}
 	} else {
-		drawIconStatusEmblem(gp, lay.StatusEmblem, accent)
+		drawIconStatusEmblem(gp, lay.StatusEmblem, brandStatusForState(s.Snap.State))
 	}
 
 	gp.drawText("Spotify-ipfinder", lay.BrandTitle, FontSizeBrandTitle, 700, ColorTextPrimary, gpStringAlignNear)
@@ -223,7 +223,7 @@ func paintVersionPill(gp *gpGraphics, s *State, lay Layout) {
 	}
 	ver := s.Snap.Version
 	if ver == "" {
-		ver = "2.3.0"
+		ver = "2.3.1"
 	}
 	if ver[0] != 'v' && ver[0] != 'V' {
 		ver = "v" + ver

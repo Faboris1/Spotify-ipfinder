@@ -4,55 +4,27 @@ package tray
 
 import (
 	"fmt"
-	"math"
+	"runtime"
 	"unsafe"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/brand"
 )
 
 const (
-	iconSize         = 32
-	biRGB            = 0
-	dibRGBColors     = 0
-	iconBadgeBG      = uint32(0x00121212) // #121212 dark inner cutout emblem
-	iconGreenHex     = uint32(0x001DB954) // #1DB954 Spotify green
-	iconBrightHex    = uint32(0x001ED760) // #1ED760 bright green
-	iconAmberHex     = uint32(0x00F59E0B) // #F59E0B amber
-	iconRedHex       = uint32(0x00F15E6C) // #F15E6C coral red
-	iconGrayHex      = uint32(0x007A8288) // #7A8288 muted gray
-	iconBadgeRad     = 15.2
-	iconWaveOriginX  = 9.5
-	iconWaveOriginY  = 22.5
-	iconWaveDotRad   = 2.6
-	iconWaveHalfW    = 1.45
-	iconWaveStartRad = -82.0 * math.Pi / 180.0
-	iconWaveEndRad   = -8.0 * math.Pi / 180.0
-	scanFrameCount   = 6
-	scanWaveMinMix   = 0.28
+	defaultIconSize = 32
+	minIconSize     = 16
+	maxIconSize     = 64
+	biRGB           = 0
+	dibRGBColors    = 0
+	scanFrameCount  = brand.ScanFrameCount
 )
 
-var iconWaveRadii = [3]float64{7.4, 12.0, 16.6}
-
-type waveArc struct {
-	radius float64
-	ep0X   float64
-	ep0Y   float64
-	ep1X   float64
-	ep1Y   float64
-}
-
-var iconWaveArcs = [3]waveArc{
-	newWaveArc(iconWaveRadii[0]),
-	newWaveArc(iconWaveRadii[1]),
-	newWaveArc(iconWaveRadii[2]),
-}
-
-func newWaveArc(radius float64) waveArc {
-	return waveArc{
-		radius: radius,
-		ep0X:   iconWaveOriginX + radius*math.Cos(iconWaveStartRad),
-		ep0Y:   iconWaveOriginY + radius*math.Sin(iconWaveStartRad),
-		ep1X:   iconWaveOriginX + radius*math.Cos(iconWaveEndRad),
-		ep1Y:   iconWaveOriginY + radius*math.Sin(iconWaveEndRad),
-	}
+var allIconKinds = [...]IconKind{
+	IconGreen,
+	IconBrightGreen,
+	IconAmber,
+	IconRed,
+	IconGray,
 }
 
 type bitmapInfoHeader struct {
@@ -82,48 +54,189 @@ type iconInfo struct {
 	hbmColor uintptr
 }
 
-func iconAccentColor(kind IconKind) uint32 {
+func clampIconSize(size int) int {
+	if size < minIconSize {
+		return minIconSize
+	}
+	if size > maxIconSize {
+		return maxIconSize
+	}
+	return size
+}
+
+// andMaskBytesLen returns the byte length of a WORD-aligned 1bpp AND mask.
+func andMaskBytesLen(size int) int {
+	if size <= 0 {
+		return 0
+	}
+	stride := ((size + 15) / 16) * 2
+	return stride * size
+}
+
+func queryTrayDPI(hwnd uintptr) uint32 {
+	if hwnd != 0 && procGetDpiForWindow.Find() == nil {
+		if dpi, _, _ := procGetDpiForWindow.Call(hwnd); dpi > 0 {
+			return uint32(dpi)
+		}
+	}
+	if procGetDpiForSystem.Find() == nil {
+		if dpi, _, _ := procGetDpiForSystem.Call(); dpi > 0 {
+			return uint32(dpi)
+		}
+	}
+	return 96
+}
+
+func nativeTrayIconSize(hwnd uintptr) int {
+	dpi := queryTrayDPI(hwnd)
+	var raw uintptr
+	if dpi > 0 && procGetSystemMetricsForDpi.Find() == nil {
+		raw, _, _ = procGetSystemMetricsForDpi.Call(smCxSmIcon, uintptr(dpi))
+	}
+	if raw == 0 {
+		raw, _, _ = procGetSystemMetrics.Call(smCxSmIcon)
+	}
+	if raw == 0 {
+		return defaultIconSize
+	}
+	return clampIconSize(int(raw))
+}
+
+func statusForIconKind(kind IconKind) brand.Status {
 	switch kind {
 	case IconGreen:
-		return iconGreenHex
+		return brand.StatusOK
 	case IconBrightGreen:
-		return iconBrightHex
+		return brand.StatusScan
 	case IconAmber:
-		return iconAmberHex
+		return brand.StatusAmber
 	case IconRed:
-		return iconRedHex
+		return brand.StatusRed
 	default:
-		return iconGrayHex
+		return brand.StatusGray
 	}
 }
 
+func renderBadgePixels(pixels []uint32, size int, kind IconKind) {
+	if size <= 0 || len(pixels) < size*size {
+		return
+	}
+	brand.RenderStraightBGRA(pixels, size, statusForIconKind(kind), -1)
+}
+
+func renderScanFramePixels(pixels []uint32, size int, frame int) {
+	if size <= 0 || len(pixels) < size*size {
+		return
+	}
+	f := ((frame % scanFrameCount) + scanFrameCount) % scanFrameCount
+	brand.RenderStraightBGRA(pixels, size, brand.StatusScan, float64(f)/float64(scanFrameCount))
+}
+
 func createStatusIcon(kind IconKind) (uintptr, error) {
-	accent := iconAccentColor(kind)
-	return createBadgeIcon(func(pixels []uint32, size int) {
-		renderBadgePixels(pixels, size, accent)
+	return createStatusIconAtSize(kind, nativeTrayIconSize(0))
+}
+
+func createStatusIconAtSize(kind IconKind, size int) (uintptr, error) {
+	size = clampIconSize(size)
+	return createBadgeIcon(size, func(pixels []uint32, s int) {
+		renderBadgePixels(pixels, s, kind)
 	})
 }
 
 func createScanFrameIcon(frame int) (uintptr, error) {
-	return createBadgeIcon(func(pixels []uint32, size int) {
-		renderScanFramePixels(pixels, size, frame)
+	return createScanFrameIconAtSize(frame, nativeTrayIconSize(0))
+}
+
+func createScanFrameIconAtSize(frame, size int) (uintptr, error) {
+	size = clampIconSize(size)
+	return createBadgeIcon(size, func(pixels []uint32, s int) {
+		renderScanFramePixels(pixels, s, frame)
 	})
 }
 
-func createBadgeIcon(render func(pixels []uint32, size int)) (uintptr, error) {
+func createAllTrayIconsAtSize(size int) (map[IconKind]uintptr, [scanFrameCount]uintptr, error) {
+	size = clampIconSize(size)
+	var scanIcons [scanFrameCount]uintptr
+	icons := make(map[IconKind]uintptr, len(allIconKinds))
+	for _, k := range allIconKinds {
+		h, err := createStatusIconAtSize(k, size)
+		if err != nil {
+			destroyAllIcons(icons)
+			return nil, scanIcons, err
+		}
+		icons[k] = h
+	}
+	for i := 0; i < scanFrameCount; i++ {
+		h, err := createScanFrameIconAtSize(i, size)
+		if err != nil {
+			destroyAllIcons(icons)
+			destroyScanIconArray(&scanIcons)
+			return nil, scanIcons, err
+		}
+		scanIcons[i] = h
+	}
+	return icons, scanIcons, nil
+}
+
+func (c *Controller) hasAllIcons() bool {
+	if len(c.icons) < len(allIconKinds) {
+		return false
+	}
+	for _, k := range allIconKinds {
+		if c.icons[k] == 0 {
+			return false
+		}
+	}
+	for _, h := range c.scanIcons {
+		if h == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Controller) rebuildIconsForSize(newSize int) bool {
+	if c == nil || newSize < minIconSize || newSize > maxIconSize {
+		return false
+	}
+	if newSize == c.iconSize && c.hasAllIcons() {
+		return false
+	}
+	icons, scanIcons, err := createAllTrayIconsAtSize(newSize)
+	if err != nil {
+		return false
+	}
+	oldIcons := c.icons
+	oldScan := c.scanIcons
+	c.icons = icons
+	c.scanIcons = scanIcons
+	c.iconSize = newSize
+	destroyAllIcons(oldIcons)
+	destroyScanIconArray(&oldScan)
+	return true
+}
+
+func (c *Controller) rebuildIconsIfDPIChanged() bool {
+	return c.rebuildIconsForSize(nativeTrayIconSize(c.hwnd))
+}
+
+func createBadgeIcon(size int, render func(pixels []uint32, size int)) (uintptr, error) {
+	size = clampIconSize(size)
 	hdc, _, _ := procGetDC.Call(0)
 	if hdc == 0 {
 		return 0, fmt.Errorf("tray: GetDC failed")
 	}
 	defer procReleaseDC.Call(0, hdc)
 
-	hColor, err := newBadgeDIB(hdc, render)
+	hColor, err := newBadgeDIB(hdc, size, render)
 	if err != nil {
 		return 0, err
 	}
 	defer procDeleteObject.Call(hColor)
 
-	hMask, _, err := procCreateBitmap.Call(iconSize, iconSize, 1, 1, uintptr(unsafe.Pointer(&zeroMaskBits[0])))
+	mask := make([]byte, andMaskBytesLen(size))
+	hMask, _, err := procCreateBitmap.Call(uintptr(size), uintptr(size), 1, 1, uintptr(unsafe.Pointer(&mask[0])))
+	runtime.KeepAlive(mask)
 	if hMask == 0 {
 		return 0, fmt.Errorf("tray: CreateBitmap failed: %w", err)
 	}
@@ -137,15 +250,12 @@ func createBadgeIcon(render func(pixels []uint32, size int)) (uintptr, error) {
 	return hIcon, nil
 }
 
-// zeroMaskBits holds a zeroed 1bpp AND mask (32x32 / 8 = 128 bytes) so CreateBitmap never gets NULL.
-var zeroMaskBits [iconSize * 4]byte
-
-func newBadgeDIB(hdc uintptr, render func(pixels []uint32, size int)) (uintptr, error) {
+func newBadgeDIB(hdc uintptr, size int, render func(pixels []uint32, size int)) (uintptr, error) {
 	bi := bitmapInfo{
 		bmiHeader: bitmapInfoHeader{
 			biSize:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
-			biWidth:       iconSize,
-			biHeight:      -iconSize, // top-down DIB
+			biWidth:       int32(size),
+			biHeight:      -int32(size), // top-down DIB
 			biPlanes:      1,
 			biBitCount:    32,
 			biCompression: biRGB,
@@ -166,8 +276,8 @@ func newBadgeDIB(hdc uintptr, render func(pixels []uint32, size int)) (uintptr, 
 		}
 		return 0, fmt.Errorf("tray: CreateDIBSection failed: %w", err)
 	}
-	pixels := unsafe.Slice((*uint32)(bits), iconSize*iconSize)
-	render(pixels, iconSize)
+	pixels := unsafe.Slice((*uint32)(bits), size*size)
+	render(pixels, size)
 	return hColor, nil
 }
 
@@ -175,119 +285,4 @@ func destroyIcon(h uintptr) {
 	if h != 0 {
 		procDestroyIcon.Call(h)
 	}
-}
-
-func renderBadgePixels(pixels []uint32, size int, accent uint32) {
-	if size <= 0 || len(pixels) < size*size {
-		return
-	}
-	scale := float64(size) / float64(iconSize)
-	center := (float64(size) - 1.0) / 2.0
-	weights := [3]float64{1, 1, 1}
-	for y := 0; y < size; y++ {
-		for x := 0; x < size; x++ {
-			px := float64(x) / scale
-			py := float64(y) / scale
-			dist := math.Hypot(float64(x)-center, float64(y)-center) / scale
-			pixels[y*size+x] = signalWavePixel(px, py, dist, accent, weights)
-		}
-	}
-}
-
-func renderScanFramePixels(pixels []uint32, size int, frame int) {
-	if size <= 0 || len(pixels) < size*size {
-		return
-	}
-	f := ((frame % scanFrameCount) + scanFrameCount) % scanFrameCount
-	weights := scanWaveWeights(f)
-	scale := float64(size) / float64(iconSize)
-	center := (float64(size) - 1.0) / 2.0
-	for y := 0; y < size; y++ {
-		for x := 0; x < size; x++ {
-			px := float64(x) / scale
-			py := float64(y) / scale
-			dist := math.Hypot(float64(x)-center, float64(y)-center) / scale
-			pixels[y*size+x] = signalWavePixel(px, py, dist, iconBrightHex, weights)
-		}
-	}
-}
-
-func scanWaveWeights(frame int) [3]float64 {
-	var w [3]float64
-	base := float64(frame) / float64(scanFrameCount)
-	for i := range w {
-		phase := 2.0 * math.Pi * (base - float64(i)/3.0)
-		w[i] = scanWaveMinMix + (1.0-scanWaveMinMix)*(0.5+0.5*math.Cos(phase))
-	}
-	return w
-}
-
-func signalWavePixel(x, y, discDist float64, accent uint32, waveWeights [3]float64) uint32 {
-	bgAlpha := smoothCoverage(iconBadgeRad - discDist)
-	if bgAlpha <= 0 {
-		return 0
-	}
-	cutout := smoothCoverage(iconWaveDotRad - math.Hypot(x-iconWaveOriginX, y-iconWaveOriginY))
-	for i, arc := range iconWaveArcs {
-		cov := smoothCoverage(iconWaveHalfW - distToWaveArc(x, y, arc))
-		if cov*waveWeights[i] > cutout {
-			cutout = cov * waveWeights[i]
-		}
-	}
-	return blendPremultipliedARGB(accent, iconBadgeBG, bgAlpha, cutout)
-}
-
-func distToWaveArc(x, y float64, arc waveArc) float64 {
-	vx := x - iconWaveOriginX
-	vy := y - iconWaveOriginY
-	ang := math.Atan2(vy, vx)
-	mid := (iconWaveStartRad + iconWaveEndRad) * 0.5
-	halfSpan := (iconWaveEndRad - iconWaveStartRad) * 0.5
-	delta := math.Remainder(ang-mid, 2.0*math.Pi)
-	if math.Abs(delta) <= halfSpan {
-		return math.Abs(math.Hypot(vx, vy) - arc.radius)
-	}
-	if delta < 0 {
-		return math.Hypot(x-arc.ep0X, y-arc.ep0Y)
-	}
-	return math.Hypot(x-arc.ep1X, y-arc.ep1Y)
-}
-
-func badgePixelColor(dist float64, accent uint32) uint32 {
-	bgAlpha := smoothCoverage(iconBadgeRad - dist)
-	if bgAlpha <= 0 {
-		return 0
-	}
-	return blendPremultipliedARGB(accent, iconBadgeBG, bgAlpha, 0)
-}
-
-func smoothCoverage(edgeDist float64) float64 {
-	v := edgeDist + 0.5
-	if v <= 0 {
-		return 0
-	}
-	if v >= 1 {
-		return 1
-	}
-	return v
-}
-
-func blendPremultipliedARGB(bg, fg uint32, bgAlpha, fgMix float64) uint32 {
-	bgR := float64((bg >> 16) & 0xFF)
-	bgG := float64((bg >> 8) & 0xFF)
-	bgB := float64(bg & 0xFF)
-
-	fgR := float64((fg >> 16) & 0xFF)
-	fgG := float64((fg >> 8) & 0xFF)
-	fgB := float64(fg & 0xFF)
-
-	r := (bgR*(1-fgMix) + fgR*fgMix) * bgAlpha
-	g := (bgG*(1-fgMix) + fgG*fgMix) * bgAlpha
-	b := (bgB*(1-fgMix) + fgB*fgMix) * bgAlpha
-	a := 255.0 * bgAlpha
-
-	return (uint32(math.Round(a)) << 24) |
-		(uint32(math.Round(r)) << 16) |
-		(uint32(math.Round(g)) << 8) |
-		uint32(math.Round(b))
 }

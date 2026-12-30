@@ -2,7 +2,28 @@
 
 package flyout
 
-import "math"
+import (
+	"math"
+	"sync"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/brand"
+)
+
+const (
+	brandScanFrames     = 12
+	brandSpriteCacheMax = 32
+)
+
+type brandSpriteKey struct {
+	size   int
+	status brand.Status
+	frame  int
+}
+
+var (
+	brandSpriteMu    sync.Mutex
+	brandSpriteCache = make(map[brandSpriteKey][]byte, brandSpriteCacheMax)
+)
 
 // iconGrid maps a strict 24x24 Lucide/Spotify coordinate grid onto logical pixels.
 type iconGrid struct {
@@ -77,37 +98,75 @@ func (g iconGrid) arc(cx, cy, r, startDeg, sweepDeg float32, argb uint32) {
 	g.gp.drawArc(c.X, c.Y, rr, rr, startDeg, sweepDeg, argb, g.sw)
 }
 
-func drawSignalWaveArcs(gp *gpGraphics, r Rect, discARGB uint32, waveCols [3]uint32) {
-	cx := r.X + r.W/2
-	cy := r.Y + r.H/2
-	s := min32(r.W, r.H)
-	g := newIconGrid(gp, cx, cy, s)
-	gp.fillEllipse(cx, cy, s/2, s/2, discARGB)
-	g.fillCircle(7.2, 16.8, 1.95, ColorBgCanvas)
-	sw := 1.85 * g.unit
-	if sw < 1.1 {
-		sw = 1.1
+func cachedBrandSprite(size int, status brand.Status, frame int) []byte {
+	if size < 1 {
+		size = 1
 	}
-	c := g.pt(7.2, 16.8)
-	radii := [3]float32{5.4, 8.9, 12.4}
-	for i, rad := range radii {
-		rr := rad * g.unit
-		gp.drawArc(c.X, c.Y, rr, rr, -80, 70, waveCols[i], sw)
+	if frame < 0 {
+		frame = -1
+	} else {
+		frame %= brandScanFrames
+	}
+	key := brandSpriteKey{size: size, status: status, frame: frame}
+	brandSpriteMu.Lock()
+	if px, ok := brandSpriteCache[key]; ok {
+		brandSpriteMu.Unlock()
+		return px
+	}
+	brandSpriteMu.Unlock()
+
+	phase := -1.0
+	if frame >= 0 {
+		phase = float64(frame) / float64(brandScanFrames)
+	}
+	px := brand.RenderPremulBGRABytes(size, status, phase)
+
+	brandSpriteMu.Lock()
+	if len(brandSpriteCache) >= brandSpriteCacheMax {
+		clear(brandSpriteCache)
+	}
+	brandSpriteCache[key] = px
+	brandSpriteMu.Unlock()
+	return px
+}
+
+func brandStatusForState(state string) brand.Status {
+	switch state {
+	case "ok":
+		return brand.StatusOK
+	case "scanning":
+		return brand.StatusScan
+	case "suspect", "pending", "needs_apply", "offline", "cooldown":
+		return brand.StatusAmber
+	case "error":
+		return brand.StatusRed
+	default:
+		return brand.StatusGray
 	}
 }
 
-func drawIconStatusEmblem(gp *gpGraphics, r Rect, accentARGB uint32) {
-	waves := [3]uint32{ColorBgCanvas, ColorBgCanvas, ColorBgCanvas}
-	drawSignalWaveArcs(gp, r, accentARGB, waves)
+func drawBrandEmblem(gp *gpGraphics, r Rect, status brand.Status, frame int) {
+	px := int(math.Round(float64(min32(r.W, r.H)) * gp.scale))
+	if px < 1 {
+		px = 1
+	}
+	gp.drawPARGBSprite(r, cachedBrandSprite(px, status, frame), px, px)
+}
+
+func drawIconStatusEmblem(gp *gpGraphics, r Rect, status brand.Status) {
+	drawBrandEmblem(gp, r, status, -1)
 }
 
 func drawIconSignalWaveScan(gp *gpGraphics, r Rect, eqTime float64) {
-	var waves [3]uint32
-	for i := 0; i < 3; i++ {
-		mix := 0.28 + 0.72*(0.5+0.5*math.Sin(eqTime*3.2-float64(i)*0.75))
-		waves[i] = LerpARGB(ColorBrandGreenHover, ColorBgCanvas, mix)
+	phase := math.Mod(eqTime*0.85, 1.0)
+	if phase < 0 {
+		phase += 1.0
 	}
-	drawSignalWaveArcs(gp, r, ColorBrandGreenHover, waves)
+	frame := int(phase * float64(brandScanFrames))
+	if frame >= brandScanFrames {
+		frame = brandScanFrames - 1
+	}
+	drawBrandEmblem(gp, r, brand.StatusScan, frame)
 }
 
 func drawIconEQ(gp *gpGraphics, cx, cy, size float32, argb uint32, bars [3]float64) {

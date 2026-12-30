@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/brand"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
@@ -504,7 +505,7 @@ func paintServerRowLead(gp *gpGraphics, s *State, row ServerRowLayout, c1 Rect, 
 	case row.Server.Active && s.Snap.State == "scanning":
 		drawIconEQ(gp, c1.X+19.5, cy, 14, ColorBrandGreenHover, s.Anim.EQBars())
 	case row.Server.Active:
-		drawIconStatusEmblem(gp, Rect{c1.X + 10.5, cy - 9, 18, 18}, ColorBrandGreen)
+		drawIconStatusEmblem(gp, Rect{c1.X + 10.5, cy - 9, 18, 18}, brand.StatusOK)
 	case hover > 0.45:
 		drawIconPlayTriangle(gp, cx, cy, 12, ColorTextPrimary)
 	case row.Index == 0:

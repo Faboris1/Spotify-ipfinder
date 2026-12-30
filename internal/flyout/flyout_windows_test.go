@@ -13,6 +13,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/brand"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
@@ -604,23 +605,29 @@ func countRectPixelDiffs(a, b *image.RGBA, r Rect) int {
 
 func TestSignalWaveEmblemAndScan(t *testing.T) {
 	i18n.Set(i18n.LangEN)
+	emRect := Rect{16, 14, 28, 28}
 	okImg := renderEmblemFrame(t, "ok", 0, false)
-	// Solid green disc top-left-ish inside r={16,14,28,28} and dark origin dot at (7.2,16.8) -> (24.4, 33.6).
-	assertPixelClose(t, okImg, 21, 20, ColorBrandGreen, 12, "signal wave disc ok")
-	assertPixelClose(t, okImg, 24, 34, ColorBgCanvas, 12, "signal wave origin dot")
+	okDisc := okImg.RGBAAt(21, 20)
+	if okDisc.G < 160 || okDisc.G <= okDisc.R+40 {
+		t.Fatalf("expected emerald gradient disc pixel for ok at (21,20), got %+v", okDisc)
+	}
+	if em, ob := countEmeraldAndObsidian(okImg, emRect, 1.0); em < 20 || ob < 10 {
+		t.Fatalf("expected Variant 1 ok emblem emerald+obsidian pixels, got em=%d ob=%d", em, ob)
+	}
 
 	errImg := renderEmblemFrame(t, "error", 0, false)
-	assertPixelClose(t, errImg, 21, 20, ColorErrorRed, 12, "signal wave disc error")
+	errDisc := errImg.RGBAAt(21, 20)
+	if errDisc.R < 180 || errDisc.R <= errDisc.G+40 {
+		t.Fatalf("expected red gradient disc pixel for error at (21,20), got %+v", errDisc)
+	}
 
 	scanA := renderEmblemFrame(t, "scanning", 0.0, false)
 	scanB := renderEmblemFrame(t, "scanning", 0.5, false)
-	emRect := Rect{16, 14, 28, 28}
 	if diffs := countRectPixelDiffs(scanA, scanB, emRect); diffs == 0 {
-		t.Fatal("expected scanning Signal Wave Emblem arcs to animate across eqTime")
+		t.Fatal("expected scanning Variant 1 emblem to animate across eqTime")
 	}
-	assertPixelClose(t, scanA, 24, 34, ColorBgCanvas, 12, "scanning origin dot stays dark")
 
-	// Under ReducedMotion, scanning emblem renders static crisp #1ED760 emblem regardless of eqTime.
+	// Under ReducedMotion, scanning emblem renders static StatusScan emblem regardless of eqTime.
 	rmA := renderEmblemFrame(t, "scanning", 0.0, true)
 	rmB := renderEmblemFrame(t, "scanning", 0.5, true)
 	if diffs := countRectPixelDiffs(rmA, rmB, emRect); diffs != 0 {
@@ -708,7 +715,7 @@ func TestUpdateBannerAndCoverFallback(t *testing.T) {
 			snap.UpdateState = tc.updState
 			snap.UpdateProgress = tc.pct
 			snap.CoverFallbackIP = "104.199.65.12"
-			snap.Version = "" // exercises v2.3.0 fallback
+			snap.Version = "" // exercises v2.3.1 fallback
 			img, err := RenderSnapshotImage(snap, TabOverview, 96, now)
 			if err != nil {
 				t.Fatalf("render update %s (%s): %v", tc.name, lang, err)
@@ -828,4 +835,173 @@ func TestInstantLangSwitchSameFrame(t *testing.T) {
 		t.Fatalf("expected Hero status row to re-render immediately on EN->RU switch, got %d diff pixels", diffs)
 	}
 	i18n.Set(i18n.LangEN)
+}
+
+func TestBrandStatusMappingAndSpriteCacheCap(t *testing.T) {
+	cases := []struct {
+		state string
+		want  brand.Status
+	}{
+		{"ok", brand.StatusOK},
+		{"scanning", brand.StatusScan},
+		{"suspect", brand.StatusAmber},
+		{"pending", brand.StatusAmber},
+		{"needs_apply", brand.StatusAmber},
+		{"offline", brand.StatusAmber},
+		{"cooldown", brand.StatusAmber},
+		{"error", brand.StatusRed},
+		{"paused", brand.StatusGray},
+		{"starting", brand.StatusGray},
+		{"unknown", brand.StatusGray},
+	}
+	for _, tc := range cases {
+		if got := brandStatusForState(tc.state); got != tc.want {
+			t.Errorf("brandStatusForState(%q) = %v, want %v", tc.state, got, tc.want)
+		}
+	}
+
+	brandSpriteMu.Lock()
+	clear(brandSpriteCache)
+	brandSpriteMu.Unlock()
+
+	for i := 0; i < 40; i++ {
+		sz := 16 + (i % 10)
+		fr := (i % brandScanFrames)
+		px := cachedBrandSprite(sz, brand.StatusScan, fr)
+		if len(px) != sz*sz*4 {
+			t.Fatalf("cachedBrandSprite(%d,%d) len=%d want %d", sz, fr, len(px), sz*sz*4)
+		}
+	}
+	staticPx := cachedBrandSprite(18, brand.StatusOK, -1)
+	if len(staticPx) != 18*18*4 {
+		t.Fatalf("static sprite len=%d want %d", len(staticPx), 18*18*4)
+	}
+	cachedAgain := cachedBrandSprite(18, brand.StatusOK, -1)
+	if len(cachedAgain) != len(staticPx) {
+		t.Fatalf("cache hit mismatch")
+	}
+
+	brandSpriteMu.Lock()
+	n := len(brandSpriteCache)
+	brandSpriteMu.Unlock()
+	if n == 0 || n > brandSpriteCacheMax {
+		t.Fatalf("brandSpriteCache size = %d, want 1..%d", n, brandSpriteCacheMax)
+	}
+}
+
+func countEmeraldAndObsidian(img *image.RGBA, r Rect, scale float64) (emerald, obsidian int) {
+	x0 := int(math.Floor(float64(r.X) * scale))
+	y0 := int(math.Floor(float64(r.Y) * scale))
+	x1 := int(math.Ceil(float64(r.X+r.W) * scale))
+	y1 := int(math.Ceil(float64(r.Y+r.H) * scale))
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			c := img.RGBAAt(x, y)
+			if c.G >= 140 && c.G > c.R+40 && c.G > c.B+20 {
+				emerald++
+			}
+			if c.R < 40 && c.G < 48 && c.B < 40 {
+				obsidian++
+			}
+		}
+	}
+	return emerald, obsidian
+}
+
+func TestBrandEmblemRenderedAt144DPI(t *testing.T) {
+	i18n.Set(i18n.LangEN)
+	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
+	const dpi = 144
+	const scale = 1.5
+
+	snap := sampleRichSnapshot()
+	img, err := RenderSnapshotImage(snap, TabOverview, dpi, now)
+	if err != nil {
+		t.Fatalf("RenderSnapshotImage overview 144dpi: %v", err)
+	}
+	lay := ComputeLayout(snap, TabOverview, 0)
+	em, ob := countEmeraldAndObsidian(img, lay.StatusEmblem, scale)
+	if em < 30 || ob < 15 {
+		t.Fatalf("header StatusEmblem at 144dpi: emerald=%d obsidian=%d (expected Variant 1 logo)", em, ob)
+	}
+
+	srvImg, err := RenderSnapshotImage(snap, TabServers, dpi, now)
+	if err != nil {
+		t.Fatalf("RenderSnapshotImage servers 144dpi: %v", err)
+	}
+	srvLay := ComputeLayout(snap, TabServers, 0)
+	if len(srvLay.ServersRows) == 0 {
+		t.Fatal("expected at least one server row")
+	}
+	c1 := srvLay.ServersRows[0].ColIndex
+	cy := c1.Y + c1.H/2
+	iconRect := Rect{c1.X + 10.5, cy - 9, 18, 18}
+	em, ob = countEmeraldAndObsidian(srvImg, iconRect, scale)
+	if em < 20 || ob < 10 {
+		t.Fatalf("active server row emblem at 144dpi: emerald=%d obsidian=%d", em, ob)
+	}
+
+	// Verify alpha-blended sprite blit path (scalePARGBAlpha) & scanning state.
+	scanSnap := snap
+	scanSnap.State = "scanning"
+	scanImg, err := RenderSnapshotImage(scanSnap, TabOverview, dpi, now)
+	if err != nil {
+		t.Fatalf("RenderSnapshotImage scanning 144dpi: %v", err)
+	}
+	em, ob = countEmeraldAndObsidian(scanImg, lay.StatusEmblem, scale)
+	if em < 30 || ob < 10 {
+		t.Fatalf("scanning header StatusEmblem at 144dpi: emerald=%d obsidian=%d", em, ob)
+	}
+	src := cachedBrandSprite(12, brand.StatusOK, -1)
+	scaled := scalePARGBAlpha(src, 0.5)
+	for i := 0; i < len(scaled); i += 4 {
+		if scaled[i] > scaled[i+3] || scaled[i+1] > scaled[i+3] || scaled[i+2] > scaled[i+3] {
+			t.Fatalf("scalePARGBAlpha violated premultiplied invariant at byte %d", i)
+		}
+	}
+}
+
+func TestWindowIconsLifecycle(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	w, err := New(0, Callbacks{Snapshot: sampleRichSnapshot})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if w.hIconSm == 0 || w.hIconBig == 0 || w.iconDPI <= 0 {
+		w.Close()
+		t.Fatalf("expected non-zero initial icons, got sm=%x big=%x dpi=%d", w.hIconSm, w.hIconBig, w.iconDPI)
+	}
+	sm96, big96 := w.hIconSm, w.hIconBig
+	w.applyWindowIcons(w.iconDPI)
+	if w.hIconSm != sm96 || w.hIconBig != big96 {
+		w.Close()
+		t.Fatalf("expected same-DPI applyWindowIcons to be a no-op")
+	}
+
+	nextDPI := 144
+	if w.iconDPI == 144 {
+		nextDPI = 96
+	}
+	w.applyWindowIcons(nextDPI)
+	if w.hIconSm == 0 || w.hIconBig == 0 || w.iconDPI != nextDPI {
+		w.Close()
+		t.Fatalf("expected icons rebuilt for dpi=%d, got sm=%x big=%x dpi=%d", nextDPI, w.hIconSm, w.hIconBig, w.iconDPI)
+	}
+	if w.hIconSm == sm96 || w.hIconBig == big96 {
+		w.Close()
+		t.Fatalf("expected fresh HICON handles on DPI change")
+	}
+
+	w.Close()
+	if w.hIconSm != 0 || w.hIconBig != 0 || w.iconDPI != 0 {
+		t.Fatalf("expected icons destroyed on Close, got sm=%x big=%x dpi=%d", w.hIconSm, w.hIconBig, w.iconDPI)
+	}
+	// Idempotent second destroy.
+	w.destroyWindowIcons()
+
+	if _, err := createBrandHICON(0, brand.StatusOK); err == nil {
+		t.Fatal("expected error for zero icon size")
+	}
 }

@@ -43,6 +43,10 @@ var (
 	procKillTimer                   = modUser32.NewProc("KillTimer")
 	procGetDC                       = modUser32.NewProc("GetDC")
 	procReleaseDC                   = modUser32.NewProc("ReleaseDC")
+	procGetSystemMetrics            = modUser32.NewProc("GetSystemMetrics")
+	procGetSystemMetricsForDpi      = modUser32.NewProc("GetSystemMetricsForDpi")
+	procGetDpiForWindow             = modUser32.NewProc("GetDpiForWindow")
+	procGetDpiForSystem             = modUser32.NewProc("GetDpiForSystem")
 	procDestroyIcon                 = modUser32.NewProc("DestroyIcon")
 	procCreateIconIndirect          = modUser32.NewProc("CreateIconIndirect")
 	procMessageBoxW                 = modUser32.NewProc("MessageBoxW")
@@ -68,6 +72,7 @@ const (
 	scanTimerIntervalMs     = 140
 	showFlyoutMsgName       = "SpotifyIPFinderShowFlyout"
 	spiGetWorkArea          = 0x0030
+	smCxSmIcon              = 49
 	wsPopup                 = 0x80000000
 	wsExToolWindow          = 0x00000080
 	wmNull                  = 0x0000
@@ -76,6 +81,7 @@ const (
 	wmTimer                 = 0x0113
 	wmLButtonUp             = 0x0202
 	wmRButtonUp             = 0x0205
+	wmDpiChanged            = 0x02E0
 	wmApp                   = 0x8000
 	wmTrayCallback          = wmApp + 1
 	wmAppRefresh            = wmApp + 2
@@ -180,6 +186,7 @@ type Controller struct {
 	showFlyoutMsg     uint32
 	icons             map[IconKind]uintptr
 	scanIcons         [scanFrameCount]uintptr
+	iconSize          int
 	scanFrame         int
 	scanTimerActive   bool
 	reducedMotion     bool
@@ -327,7 +334,8 @@ func newController(b Backend, opts RunOptions) (*Controller, error) {
 	if err != nil {
 		return nil, err
 	}
-	icons, scanIcons, err := createAllTrayIcons()
+	size := nativeTrayIconSize(hwnd)
+	icons, scanIcons, err := createAllTrayIconsAtSize(size)
 	if err != nil {
 		procDestroyWindow.Call(hwnd)
 		return nil, err
@@ -339,6 +347,7 @@ func newController(b Backend, opts RunOptions) (*Controller, error) {
 		showFlyoutMsg:     registerWindowMsg(showFlyoutMsgName),
 		icons:             icons,
 		scanIcons:         scanIcons,
+		iconSize:          size,
 		reducedMotion:     isReducedMotion(),
 	}
 	// Allow non-elevated CLI launches to wake an elevated autostart tray flyout across UIPI.
@@ -349,29 +358,6 @@ func newController(b Backend, opts RunOptions) (*Controller, error) {
 		c.flyout = opts.FlyoutFactory(hwnd)
 	}
 	return c, nil
-}
-
-func createAllTrayIcons() (map[IconKind]uintptr, [scanFrameCount]uintptr, error) {
-	var scanIcons [scanFrameCount]uintptr
-	icons := make(map[IconKind]uintptr, 5)
-	for _, k := range []IconKind{IconGreen, IconBrightGreen, IconAmber, IconRed, IconGray} {
-		h, err := createStatusIcon(k)
-		if err != nil {
-			destroyAllIcons(icons)
-			return nil, scanIcons, err
-		}
-		icons[k] = h
-	}
-	for i := 0; i < scanFrameCount; i++ {
-		h, err := createScanFrameIcon(i)
-		if err != nil {
-			destroyAllIcons(icons)
-			destroyScanIconArray(&scanIcons)
-			return nil, scanIcons, err
-		}
-		scanIcons[i] = h
-	}
-	return icons, scanIcons, nil
 }
 
 func createTrayWindow(className string) (uintptr, error) {
@@ -470,6 +456,12 @@ func (c *Controller) handleMessage(msg uint32, wParam, lParam uintptr) bool {
 	case wmSettingChange:
 		c.handleSettingChange()
 		return false
+	case wmDpiChanged:
+		c.rebuildIconsIfDPIChanged()
+		if c.hasIcon && c.backend != nil {
+			c.updateIcon()
+		}
+		return true
 	case wmAppNotify:
 		c.flushNotifications()
 		return true
@@ -496,6 +488,7 @@ func (c *Controller) handleRegisteredMessage(msg uint32) bool {
 		return true
 	}
 	if c.taskbarCreatedMsg != 0 && msg == c.taskbarCreatedMsg {
+		c.rebuildIconsIfDPIChanged()
 		c.installIcon()
 		return true
 	}

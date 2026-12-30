@@ -57,7 +57,6 @@ var (
 	procDeleteObject                  = modGdi32.NewProc("DeleteObject")
 	procDeleteDC                      = modGdi32.NewProc("DeleteDC")
 	procBitBlt                        = modGdi32.NewProc("BitBlt")
-	procDwmSetWindowAttribute         = modDwmapi.NewProc("DwmSetWindowAttribute")
 
 	flyoutClassOnce sync.Once
 	flyoutClassErr  error
@@ -110,11 +109,6 @@ const (
 	processPerMonitorDPIAware       = 2
 	spiGetClientAreaAnim            = 0x1042
 	flyoutAnimTimerID               = 1
-
-	dwmwaUseImmersiveDarkMode   = 20
-	dwmwaWindowCornerPreference = 33
-	dwmwaBorderColor            = 34
-	dwmwcpRound                 = 2
 
 	vkTab    = 0x09
 	vkReturn = 0x0D
@@ -198,6 +192,9 @@ type Window struct {
 	appliedW           int
 	appliedH           int
 	backbuf            *dibBuffer
+	hIconSm            uintptr
+	hIconBig           uintptr
+	iconDPI            int
 	lastTick           time.Time
 	lastDeactivateHide time.Time
 	closed             bool
@@ -405,9 +402,14 @@ func (w *Window) Close() {
 	w.syncTimer(false, 0)
 	w.freeBackbuf()
 	if w.hwnd != 0 {
+		procSendMessageW.Call(w.hwnd, wmSetIcon, iconSmall, 0)
+		procSendMessageW.Call(w.hwnd, wmSetIcon, iconBig, 0)
+		w.destroyWindowIcons()
 		activeFlyouts.Delete(w.hwnd)
 		procDestroyWindow.Call(w.hwnd)
 		w.hwnd = 0
+	} else {
+		w.destroyWindowIcons()
 	}
 }
 
@@ -419,6 +421,7 @@ func (w *Window) updateDPI(dpi int) {
 	w.scale = float64(dpi) / 96.0
 	w.winW = int(math.Round(float64(LogicalWidth) * w.scale))
 	w.winH = int(math.Round(float64(LogicalHeight) * w.scale))
+	w.applyWindowIcons(dpi)
 }
 
 func (w *Window) refreshReducedMotion() {
@@ -559,6 +562,7 @@ func (w *Window) handleLifecycleMsg(msg uint32, wParam, _ uintptr) (bool, uintpt
 	case wmDestroy:
 		w.syncTimer(false, 0)
 		w.freeBackbuf()
+		w.destroyWindowIcons()
 		activeFlyouts.Delete(w.hwnd)
 		return true, 0
 	}
@@ -723,18 +727,6 @@ func mapVK(vk uintptr, shift bool) KeyCode {
 	default:
 		return KeyNone
 	}
-}
-
-func applyDWMChrome(hwnd uintptr) {
-	if procDwmSetWindowAttribute.Find() != nil {
-		return
-	}
-	dark := int32(1)
-	procDwmSetWindowAttribute.Call(hwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&dark)), unsafe.Sizeof(dark))
-	round := int32(dwmwcpRound)
-	procDwmSetWindowAttribute.Call(hwnd, dwmwaWindowCornerPreference, uintptr(unsafe.Pointer(&round)), unsafe.Sizeof(round))
-	border := ColorDWMBorderRef
-	procDwmSetWindowAttribute.Call(hwnd, dwmwaBorderColor, uintptr(unsafe.Pointer(&border)), unsafe.Sizeof(border))
 }
 
 func monitorFromPoint(x, y int32) uintptr {

@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/brand"
 )
 
 func TestWin32StructLayouts(t *testing.T) {
@@ -94,55 +96,57 @@ func TestCopyUTF16(t *testing.T) {
 
 func TestCreateAndDestroyStatusIcons(t *testing.T) {
 	kinds := []IconKind{IconGreen, IconBrightGreen, IconAmber, IconRed, IconGray}
-	for _, k := range kinds {
-		h, err := createStatusIcon(k)
-		if err != nil {
-			t.Fatalf("createStatusIcon(%v) failed: %v", k, err)
+	for _, size := range []int{16, 24, 32} {
+		for _, k := range kinds {
+			h, err := createStatusIconAtSize(k, size)
+			if err != nil {
+				t.Fatalf("createStatusIconAtSize(%v, %d) failed: %v", k, size, err)
+			}
+			if h == 0 {
+				t.Fatalf("createStatusIconAtSize(%v, %d) returned zero handle", k, size)
+			}
+			destroyIcon(h)
 		}
-		if h == 0 {
-			t.Fatalf("createStatusIcon(%v) returned zero handle", k)
-		}
-		destroyIcon(h)
 	}
+	h, err := createStatusIcon(IconGreen)
+	if err != nil || h == 0 {
+		t.Fatalf("createStatusIcon(IconGreen) failed: h=%#x err=%v", h, err)
+	}
+	destroyIcon(h)
 	// Destroy zero handle is a safe no-op.
 	destroyIcon(0)
 
-	if got := badgePixelColor(20, iconGreenHex); got != 0 {
-		t.Errorf("outside badge pixel should be transparent, got %#x", got)
-	}
-	if got := badgePixelColor(0, iconGreenHex); got != (0xFF000000 | iconGreenHex) {
-		t.Errorf("center disc pixel = %#x, want %#x", got, 0xFF000000|iconGreenHex)
-	}
-
 	// Guard against invalid size / short buffer.
-	renderBadgePixels(nil, 0, iconGreenHex)
-	renderBadgePixels(make([]uint32, 4), iconSize, iconGreenHex)
+	renderBadgePixels(nil, 0, IconGreen)
+	renderBadgePixels(make([]uint32, 4), 16, IconGreen)
 
-	var pixels [iconSize * iconSize]uint32
-	renderBadgePixels(pixels[:], iconSize, iconGreenHex)
-	if pixels[0] != 0 {
-		t.Errorf("corner pixel = %#x, want 0", pixels[0])
-	}
-	var hasDisc, hasDark bool
-	center := (float64(iconSize) - 1.0) / 2.0
-	for y := 0; y < iconSize; y++ {
-		for x := 0; x < iconSize; x++ {
-			p := pixels[y*iconSize+x]
-			if p == (0xFF000000 | iconGreenHex) {
-				hasDisc = true
+	seenCenters := make(map[uint32]IconKind, len(kinds))
+	for _, k := range kinds {
+		const sz = 32
+		pixels := make([]uint32, sz*sz)
+		renderBadgePixels(pixels, sz, k)
+		if pixels[0] != 0 || pixels[sz-1] != 0 || pixels[(sz-1)*sz] != 0 || pixels[sz*sz-1] != 0 {
+			t.Errorf("kind %v corners not transparent: tl=%#x tr=%#x bl=%#x br=%#x",
+				k, pixels[0], pixels[sz-1], pixels[(sz-1)*sz], pixels[sz*sz-1])
+		}
+		hasPartialEdge := false
+		for i, p := range pixels {
+			a, r, g, b := (p>>24)&0xFF, (p>>16)&0xFF, (p>>8)&0xFF, p&0xFF
+			if a == 0 && (r != 0 || g != 0 || b != 0) {
+				t.Fatalf("kind %v pixel %d has non-zero RGB with zero alpha: %#x", k, i, p)
 			}
-			if p == (0xFF000000 | iconBadgeBG) {
-				hasDark = true
-				dx := float64(x) - center
-				dy := float64(y) - center
-				if d := dx*dx + dy*dy; d > 14.0*14.0 {
-					t.Errorf("dark cutout pixel (%d,%d) exceeds r=14.0 inner margin (d2=%.2f)", x, y, d)
-				}
+			if a > 0 && a < 200 && (r > a || g > a || b > a) {
+				hasPartialEdge = true
 			}
 		}
-	}
-	if !hasDisc || !hasDark {
-		t.Fatalf("signal wave badge missing colors: hasDisc=%v hasDark=%v", hasDisc, hasDark)
+		if !hasPartialEdge {
+			t.Errorf("kind %v expected straight-alpha anti-aliased edge pixels (RGB > A)", k)
+		}
+		sample := pixels[25*sz+22]
+		if prev, dup := seenCenters[sample]; dup {
+			t.Errorf("kind %v shares disc color %#x with %v", k, sample, prev)
+		}
+		seenCenters[sample] = k
 	}
 }
 
@@ -425,40 +429,18 @@ func (f *fakeFlyout) Close() {
 }
 
 func TestRenderAndCreateScanFrameIcons(t *testing.T) {
-	// Guard against invalid size / short buffer.
 	renderScanFramePixels(nil, 0, 0)
-	renderScanFramePixels(make([]uint32, 4), iconSize, 0)
+	renderScanFramePixels(make([]uint32, 4), defaultIconSize, 0)
 
-	var frames [scanFrameCount][iconSize * iconSize]uint32
+	const sz = defaultIconSize
+	var frames [scanFrameCount][sz * sz]uint32
 	for f := 0; f < scanFrameCount; f++ {
-		renderScanFramePixels(frames[f][:], iconSize, f)
+		renderScanFramePixels(frames[f][:], sz, f)
 		if got := frames[f][0]; got != 0 {
 			t.Errorf("frame %d corner pixel = %#x, want 0", f, got)
 		}
-		// Origin dot at (9.5, 22.5) stays solid dark #121212 on every frame.
-		origin := frames[f][22*iconSize+9]
-		if origin != (0xFF000000 | iconBadgeBG) {
-			t.Errorf("frame %d origin dot pixel = %#x, want %#x", f, origin, 0xFF000000|iconBadgeBG)
-		}
-		// Bottom-right disc area outside arcs stays solid bright green #1ED760.
-		disc := frames[f][25*iconSize+22]
-		if disc != (0xFF000000 | iconBrightHex) {
-			t.Errorf("frame %d disc pixel = %#x, want %#x", f, disc, 0xFF000000|iconBrightHex)
-		}
 	}
-	// Verify every scan frame differs (cascading wave animation) and contains disc + dark pixels.
-	var hasBright, hasDark bool
-	for i := 0; i < iconSize*iconSize; i++ {
-		if frames[0][i] == (0xFF000000 | iconBrightHex) {
-			hasBright = true
-		}
-		if frames[0][i] == (0xFF000000 | iconBadgeBG) {
-			hasDark = true
-		}
-	}
-	if !hasBright || !hasDark {
-		t.Fatalf("frame 0 missing signal wave colors: hasBright=%v hasDark=%v", hasBright, hasDark)
-	}
+	assertFrameBrandColors(t, frames[0][:])
 	for i := 0; i < scanFrameCount; i++ {
 		for j := i + 1; j < scanFrameCount; j++ {
 			if frames[i] == frames[j] {
@@ -466,13 +448,33 @@ func TestRenderAndCreateScanFrameIcons(t *testing.T) {
 			}
 		}
 	}
-
-	var wrapped [iconSize * iconSize]uint32
-	renderScanFramePixels(wrapped[:], iconSize, -1)
+	var wrapped [sz * sz]uint32
+	renderScanFramePixels(wrapped[:], sz, -1)
 	if wrapped != frames[scanFrameCount-1] {
 		t.Fatal("negative frame -1 should wrap to frame 5")
 	}
+	verifyCreateAndDestroyScanIcons(t)
+}
 
+func assertFrameBrandColors(t *testing.T, pixels []uint32) {
+	t.Helper()
+	var hasBright, hasDark bool
+	for _, p := range pixels {
+		a, r, g, b := (p>>24)&0xFF, (p>>16)&0xFF, (p>>8)&0xFF, p&0xFF
+		if a == 255 && g > r+40 && g > b+20 && g > 140 {
+			hasBright = true
+		}
+		if a == 255 && r < 45 && g < 60 && b < 45 {
+			hasDark = true
+		}
+	}
+	if !hasBright || !hasDark {
+		t.Fatalf("frame 0 missing brand colors: hasBright=%v hasDark=%v", hasBright, hasDark)
+	}
+}
+
+func verifyCreateAndDestroyScanIcons(t *testing.T) {
+	t.Helper()
 	var icons [scanFrameCount]uintptr
 	for i := 0; i < scanFrameCount; i++ {
 		h, err := createScanFrameIcon(i)
@@ -488,6 +490,203 @@ func TestRenderAndCreateScanFrameIcons(t *testing.T) {
 			t.Errorf("destroyScanIconArray left icons[%d] = %#x", i, h)
 		}
 	}
+}
+
+func TestNativeTrayIconSizeAndHelpers(t *testing.T) {
+	if sz := nativeTrayIconSize(0); sz < minIconSize || sz > maxIconSize {
+		t.Fatalf("nativeTrayIconSize(0) = %d, want [%d, %d]", sz, minIconSize, maxIconSize)
+	}
+	for _, tc := range []struct {
+		in, want int
+	}{
+		{-5, 16}, {0, 16}, {15, 16}, {16, 16}, {24, 24}, {32, 32}, {64, 64}, {96, 64},
+	} {
+		if got := clampIconSize(tc.in); got != tc.want {
+			t.Errorf("clampIconSize(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		size, want int
+	}{
+		{-1, 0}, {0, 0}, {16, 32}, {17, 68}, {24, 96}, {32, 128}, {48, 288}, {64, 512},
+	} {
+		if got := andMaskBytesLen(tc.size); got != tc.want {
+			t.Errorf("andMaskBytesLen(%d) = %d, want %d", tc.size, got, tc.want)
+		}
+	}
+	statusCases := []struct {
+		kind IconKind
+		want brand.Status
+	}{
+		{IconGreen, brand.StatusOK},
+		{IconBrightGreen, brand.StatusScan},
+		{IconAmber, brand.StatusAmber},
+		{IconRed, brand.StatusRed},
+		{IconGray, brand.StatusGray},
+		{IconKind(99), brand.StatusGray},
+	}
+	for _, tc := range statusCases {
+		if got := statusForIconKind(tc.kind); got != tc.want {
+			t.Errorf("statusForIconKind(%v) = %v, want %v", tc.kind, got, tc.want)
+		}
+	}
+}
+
+func TestRebuildIconsForSizeAndDPIChanged(t *testing.T) {
+	if (*Controller)(nil).rebuildIconsForSize(24) {
+		t.Fatal("nil controller must return false")
+	}
+	icons, scanIcons, err := createAllTrayIconsAtSize(16)
+	if err != nil {
+		t.Fatalf("createAllTrayIconsAtSize(16) failed: %v", err)
+	}
+	c := &Controller{icons: icons, scanIcons: scanIcons, iconSize: 16}
+	defer c.cleanup()
+
+	if !c.hasAllIcons() {
+		t.Fatal("expected hasAllIcons() == true")
+	}
+	// Same size and invalid sizes keep existing handles intact.
+	origGreen := c.icons[IconGreen]
+	if c.rebuildIconsForSize(16) || c.rebuildIconsForSize(0) || c.rebuildIconsForSize(128) {
+		t.Fatal("rebuildIconsForSize should return false for same or invalid sizes")
+	}
+	if c.icons[IconGreen] != origGreen || c.iconSize != 16 {
+		t.Fatal("handles or size changed on no-op rebuild")
+	}
+
+	// Changing size swaps handles and keeps all slots populated.
+	if !c.rebuildIconsForSize(24) {
+		t.Fatal("expected rebuildIconsForSize(24) to return true")
+	}
+	if c.iconSize != 24 || !c.hasAllIcons() {
+		t.Fatalf("unexpected state after rebuild: size=%d hasAll=%v", c.iconSize, c.hasAllIcons())
+	}
+
+	// Missing icon forces rebuild even when size matches.
+	c.icons[IconRed] = 0
+	if c.hasAllIcons() {
+		t.Fatal("expected hasAllIcons() == false when IconRed is zero")
+	}
+	if !c.rebuildIconsForSize(24) || !c.hasAllIcons() {
+		t.Fatal("expected rebuildIconsForSize(24) to restore missing icon")
+	}
+
+	// wmDpiChanged returns true so wndProc stops default handling.
+	if !c.handleMessage(wmDpiChanged, 0, 0) {
+		t.Fatal("expected wmDpiChanged to be handled")
+	}
+}
+
+func TestDrawIconExReadback(t *testing.T) {
+	const (
+		bgPixel = uint32(0x00202020) // #202020 dark taskbar
+		bgLum   = 32.0
+	)
+	for _, size := range []int{24, 16} {
+		t.Run(fmt.Sprintf("%dx%d", size, size), func(t *testing.T) {
+			hIcon, err := createStatusIconAtSize(IconGreen, size)
+			if err != nil {
+				t.Fatalf("createStatusIconAtSize failed: %v", err)
+			}
+			defer destroyIcon(hIcon)
+			rendered := drawIconOntoBG(t, hIcon, size, bgPixel)
+			src := make([]uint32, size*size)
+			renderBadgePixels(src, size, IconGreen)
+			checkDrawIconExPixels(t, rendered, src, size, bgPixel, bgLum)
+		})
+	}
+}
+
+func drawIconOntoBG(t *testing.T, hIcon uintptr, size int, bgPixel uint32) []uint32 {
+	t.Helper()
+	var (
+		procDrawIconEx         = modUser32.NewProc("DrawIconEx")
+		procCreateCompatibleDC = modGdi32.NewProc("CreateCompatibleDC")
+		procSelectObject       = modGdi32.NewProc("SelectObject")
+		procDeleteDC           = modGdi32.NewProc("DeleteDC")
+		procGdiFlush           = modGdi32.NewProc("GdiFlush")
+	)
+	screenDC, _, _ := procGetDC.Call(0)
+	if screenDC == 0 {
+		t.Fatal("GetDC failed")
+	}
+	defer procReleaseDC.Call(0, screenDC)
+	memDC, _, _ := procCreateCompatibleDC.Call(screenDC)
+	if memDC == 0 {
+		t.Fatal("CreateCompatibleDC failed")
+	}
+	defer procDeleteDC.Call(memDC)
+	bi := bitmapInfo{bmiHeader: bitmapInfoHeader{
+		biSize:  uint32(unsafe.Sizeof(bitmapInfoHeader{})),
+		biWidth: int32(size), biHeight: -int32(size),
+		biPlanes: 1, biBitCount: 32, biCompression: biRGB,
+	}}
+	var bits unsafe.Pointer
+	hDib, _, _ := procCreateDIBSection.Call(memDC, uintptr(unsafe.Pointer(&bi)), dibRGBColors, uintptr(unsafe.Pointer(&bits)), 0, 0)
+	if hDib == 0 || bits == nil {
+		t.Fatal("CreateDIBSection failed")
+	}
+	defer procDeleteObject.Call(hDib)
+	oldObj, _, _ := procSelectObject.Call(memDC, hDib)
+	defer procSelectObject.Call(memDC, oldObj)
+	pixels := unsafe.Slice((*uint32)(bits), size*size)
+	for i := range pixels {
+		pixels[i] = bgPixel
+	}
+	if ok, _, err := procDrawIconEx.Call(memDC, 0, 0, hIcon, uintptr(size), uintptr(size), 0, 0, 0x0003); ok == 0 {
+		t.Fatalf("DrawIconEx failed: %v", err)
+	}
+	procGdiFlush.Call()
+	out := make([]uint32, size*size)
+	copy(out, pixels)
+	return out
+}
+
+func checkDrawIconExPixels(t *testing.T, pixels, src []uint32, size int, bgPixel uint32, bgLum float64) {
+	t.Helper()
+	for _, idx := range [4]int{0, size - 1, (size - 1) * size, size*size - 1} {
+		if pixels[idx]&0x00FFFFFF != bgPixel {
+			t.Errorf("corner idx %d = %#06x, want %#06x", idx, pixels[idx]&0x00FFFFFF, bgPixel)
+		}
+	}
+	var hasEmerald, hasWave bool
+	minEdgeLum, minEdgeRGB, minEdgeSrc := 999.0, uint32(0), uint32(0)
+	minEdgeX, minEdgeY := -1, -1
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			rgb := pixels[y*size+x] & 0x00FFFFFF
+			r, g, b := (rgb>>16)&0xFF, (rgb>>8)&0xFF, rgb&0xFF
+			hasEmerald = hasEmerald || (g > r+40 && g > b+20 && g > 120)
+			hasWave = hasWave || (rgb != bgPixel && r < 55 && g < 60 && b < 55)
+			if rgb != bgPixel && isNeighborBG(pixels, size, x, y, bgPixel) {
+				if lum := 0.2126*float64(r) + 0.7152*float64(g) + 0.0722*float64(b); lum < minEdgeLum {
+					minEdgeLum, minEdgeRGB, minEdgeSrc = lum, rgb, src[y*size+x]
+					minEdgeX, minEdgeY = x, y
+				}
+			}
+		}
+	}
+	t.Logf("size=%d DrawIconEx edge minLum=%.2f (bgLum=%.2f) at (%d,%d) RGB=#%06X srcARGB=#%08X",
+		size, minEdgeLum, bgLum, minEdgeX, minEdgeY, minEdgeRGB, minEdgeSrc)
+	if !hasEmerald || !hasWave {
+		t.Fatalf("missing rendered colors: hasEmerald=%v hasWave=%v", hasEmerald, hasWave)
+	}
+	if minEdgeLum < bgLum-1.5 {
+		t.Errorf("dark halo fringe detected: minEdgeLum=%.2f (< %.2f) RGB=#%06X at (%d,%d)",
+			minEdgeLum, bgLum-1.5, minEdgeRGB, minEdgeX, minEdgeY)
+	}
+}
+
+func isNeighborBG(pixels []uint32, size, x, y int, bgPixel uint32) bool {
+	dirs := [4][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}
+	for _, d := range dirs {
+		nx, ny := x+d[0], y+d[1]
+		if nx >= 0 && nx < size && ny >= 0 && ny < size && pixels[ny*size+nx]&0x00FFFFFF == bgPixel {
+			return true
+		}
+	}
+	return false
 }
 
 func TestDarkMenusAndReducedMotionSafety(t *testing.T) {
