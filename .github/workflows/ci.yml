@@ -118,7 +118,7 @@ jobs:
           import sys
 
           expected = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-          for rel in ("assets/preview.png", "assets/preview-tray.png"):
+          for rel in ("assets/preview.png", "assets/preview-tray.png", "assets/preview-tray-ru.png"):
               png_path = Path(rel)
               if not png_path.is_file():
                   sys.exit(f"Missing {rel}")
@@ -146,7 +146,7 @@ jobs:
               if marker.lower() in license_text.lower():
                   sys.exit(f"LICENSE must not contain template text matching {marker!r}")
 
-          print("Validated assets/preview.png, assets/preview-tray.png PNG signatures and LICENSE text.")
+          print("Validated assets/preview.png, assets/preview-tray.png, assets/preview-tray-ru.png PNG signatures and LICENSE text.")
           EOF
 
   pr-commits:
