@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -1148,11 +1149,19 @@ func TestWindowOnShownPrevFgConfirmDepthAndUpdateStates(t *testing.T) {
 		t.Fatalf("Show while visible overwrote prevFg: got %#x", w.prevFg)
 	}
 
-	// stepTimer keeps timer alive while update is busy ("checking").
+	// stepTimer keeps timer alive while update is busy ("checking") when animations are enabled,
+	// and stops the timer when ReducedMotion is active (e.g. headless Windows Server runners).
+	w.state.SetReducedMotion(false)
 	w.stepTimer(0.016)
 	if !w.timerRunning {
-		t.Fatal("expected animation timer running during UpdateState=checking")
+		t.Fatal("expected animation timer running during UpdateState=checking with ReducedMotion=false")
 	}
+	w.state.SetReducedMotion(true)
+	w.stepTimer(0.016)
+	if w.timerRunning {
+		t.Fatal("expected animation timer stopped during UpdateState=checking with ReducedMotion=true")
+	}
+	w.state.SetReducedMotion(false)
 
 	// confirmDepth ignores mouse/keyboard clicks and WA_INACTIVE hide.
 	w.confirmDepth = 1
@@ -1183,4 +1192,91 @@ func TestWindowOnShownPrevFgConfirmDepthAndUpdateStates(t *testing.T) {
 	if !w.closed.Load() || w.hwnd.Load() != 0 {
 		t.Fatalf("wmDestroy did not clear closed/hwnd: closed=%v hwnd=%#x", w.closed.Load(), w.hwnd.Load())
 	}
+}
+
+func TestBrandWordmarkFredokaTwoTone(t *testing.T) {
+	if FontSizeBrandTitle != 16.5 {
+		t.Fatalf("FontSizeBrandTitle = %v, want 16.5", FontSizeBrandTitle)
+	}
+	if coll, fam := loadEmbeddedFontFamily(nil); coll != 0 || fam != 0 {
+		t.Fatalf("loadEmbeddedFontFamily(nil) = (%x, %x), want (0, 0)", coll, fam)
+	}
+	fam := ensureBrandFontFamily()
+	if fam == 0 {
+		t.Fatal("ensureBrandFontFamily() = 0, expected embedded Fredoka SemiBold loaded via PrivateFontCollection")
+	}
+	var nameBuf [64]uint16
+	modGdiplus.NewProc("GdipGetFamilyName").Call(fam, uintptr(unsafe.Pointer(&nameBuf[0])), 0)
+	famName := windowsUTF16ToString(nameBuf[:])
+	if !strings.Contains(famName, "Fredoka") {
+		t.Fatalf("unexpected embedded brand font family name %q (silent fallback?)", famName)
+	}
+
+	i18n.Set(i18n.LangEN)
+	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
+	const dpi = 144
+	const scale = 1.5
+	snap := sampleRichSnapshot()
+	img, err := RenderSnapshotImage(snap, TabOverview, dpi, now)
+	if err != nil {
+		t.Fatalf("RenderSnapshotImage 144dpi: %v", err)
+	}
+
+	lay := ComputeLayout(snap, TabOverview, 0)
+	x0 := int(math.Floor(float64(lay.BrandTitle.X) * scale))
+	y0 := int(math.Floor(float64(lay.BrandTitle.Y) * scale))
+	x1 := int(math.Ceil(float64(lay.BrandTitle.X+lay.BrandTitle.W) * scale))
+	y1 := int(math.Ceil(float64(lay.BrandTitle.Y+lay.BrandTitle.H) * scale))
+
+	whitePx, greenPx := 0, 0
+	maxWhiteX, minGreenX := -1, x1
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			c := img.RGBAAt(x, y)
+			if c.R > 200 && c.G > 200 && c.B > 200 {
+				whitePx++
+				if x > maxWhiteX {
+					maxWhiteX = x
+				}
+			}
+			if c.G > 180 && int(c.G) > int(c.R)+80 && int(c.G) > int(c.B)+60 {
+				greenPx++
+				if x < minGreenX {
+					minGreenX = x
+				}
+			}
+		}
+	}
+	if whitePx < 80 {
+		t.Fatalf("expected >=80 bright white 'Spotify' pixels in BrandTitle, got %d", whitePx)
+	}
+	if greenPx < 80 {
+		t.Fatalf("expected >=80 bright emerald 'ipfinder' pixels in BrandTitle, got %d", greenPx)
+	}
+	if maxWhiteX >= minGreenX {
+		t.Fatalf("expected white 'Spotify' left of green 'ipfinder': maxWhiteX=%d minGreenX=%d", maxWhiteX, minGreenX)
+	}
+
+	// Zero text bleed into the gap (logical X=242..247) before VersionPill (X=248).
+	gapX0 := int(math.Floor(242 * scale))
+	gapX1 := int(math.Ceil(247 * scale))
+	for y := y0; y < y1; y++ {
+		for x := gapX0; x <= gapX1; x++ {
+			assertPixelClose(t, img, x, y, ColorBgCanvas, 2, "BrandTitle-to-VersionPill gap")
+		}
+	}
+}
+
+func windowsUTF16ToString(s []uint16) string {
+	for i, v := range s {
+		if v == 0 {
+			s = s[:i]
+			break
+		}
+	}
+	out := make([]rune, len(s))
+	for i, v := range s {
+		out[i] = rune(v)
+	}
+	return string(out)
 }

@@ -99,3 +99,17 @@ func TestCrossPlatformBasics(t *testing.T) {
 		t.Fatalf("IsReparsePoint(missing) err = %v; want os.ErrNotExist", err)
 	}
 }
+
+func TestIsUNCPath(t *testing.T) {
+	t.Parallel()
+	for _, yes := range []string{`\\server\share`, `//server/share`, `\\?\C:\Windows`} {
+		if !isUNCPath(yes) {
+			t.Errorf("isUNCPath(%q) = false; want true", yes)
+		}
+	}
+	for _, no := range []string{"", `C:\Windows`, "/etc/hosts", "relative/path"} {
+		if isUNCPath(no) {
+			t.Errorf("isUNCPath(%q) = true; want false", no)
+		}
+	}
+}

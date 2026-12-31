@@ -11,22 +11,36 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
+func joinWindowsPath(base string, elems ...string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(base), `\/`)
+	parts := make([]string, 0, len(elems)+1)
+	if trimmed != "" {
+		parts = append(parts, trimmed)
+	}
+	for _, elem := range elems {
+		if e := strings.Trim(strings.TrimSpace(elem), `\/`); e != "" {
+			parts = append(parts, e)
+		}
+	}
+	return strings.Join(parts, `\`)
+}
+
 func resolveSystemDir(getSysDir func() (string, error), systemRoot string) string {
 	if dir, err := getSysDir(); err == nil && strings.TrimSpace(dir) != "" {
-		return filepath.Clean(strings.TrimSpace(dir))
+		return strings.TrimRight(strings.TrimSpace(dir), `\/`)
 	}
 	if strings.TrimSpace(systemRoot) == "" {
 		systemRoot = `C:\Windows`
 	}
-	return filepath.Join(strings.TrimSpace(systemRoot), "System32")
+	return joinWindowsPath(systemRoot, "System32")
 }
 
 func windowsHostsPathFromDir(sysDir string) string {
-	return filepath.Join(sysDir, "drivers", "etc", "hosts")
+	return joinWindowsPath(sysDir, "drivers", "etc", "hosts")
 }
 
 func ipconfigPathFromDir(sysDir string) string {
-	return filepath.Join(sysDir, "ipconfig.exe")
+	return joinWindowsPath(sysDir, "ipconfig.exe")
 }
 
 // ProtectedIPCDir returns the Admin-owned IPC subdirectory beneath

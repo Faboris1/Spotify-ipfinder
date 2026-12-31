@@ -59,6 +59,9 @@ func TestAllTabLayoutsAndInvariants(t *testing.T) {
 
 	// Verify exact 548px bottom anchors across ALL Overview modes (bottom pad = 16px).
 	ov := ComputeLayout(Snapshot{}, TabOverview, 0)
+	if ov.BrandTitle != (Rect{52, 14, 190, 28}) || ov.BrandTitle.X+ov.BrandTitle.W >= ov.VersionPill.X {
+		t.Fatalf("brand title mismatch: brand=%+v version=%+v", ov.BrandTitle, ov.VersionPill)
+	}
 	if ov.ActivityCard.Y+ov.ActivityCard.H != 532 || ov.ActivityRowCount != 3 || ov.HeroCard.H != 150 {
 		t.Fatalf("overview normal mismatch: hero=%+v activity=%+v rows=%d", ov.HeroCard, ov.ActivityCard, ov.ActivityRowCount)
 	}

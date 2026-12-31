@@ -66,10 +66,10 @@ func TestResolveSystemDir(t *testing.T) {
 	if got := resolveSystemDir(func() (string, error) { return `E:\Win\System32`, nil }, `D:\Other`); got != `E:\Win\System32` {
 		t.Fatalf("got %q", got)
 	}
-	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, `D:\Win`); got != filepath.Join(`D:\Win`, "System32") {
+	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, `D:\Win`); got != `D:\Win\System32` {
 		t.Fatalf("fallback got %q", got)
 	}
-	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, ""); got != filepath.Join(`C:\Windows`, "System32") {
+	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, ""); got != `C:\Windows\System32` {
 		t.Fatalf("default fallback got %q", got)
 	}
 }

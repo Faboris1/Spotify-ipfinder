@@ -143,8 +143,13 @@ func (a *trayAdapter) wakeUpdateLoop() {
 	}
 }
 
-func (a *trayAdapter) recordPollResult(at time.Time, err error, delay time.Duration) {
+func (a *trayAdapter) setUpdatePollInFlight(inFlight bool) {
 	a.updatePollMu.Lock()
+	a.updatePollInFlight = inFlight
+	a.updatePollMu.Unlock()
+}
+
+func (a *trayAdapter) recordPollResultLocked(at time.Time, err error, delay time.Duration) {
 	a.lastUpdateCheckAt = at
 	a.lastUpdateCheckFailed = err != nil
 	var rlErr *updater.RateLimitError
@@ -153,18 +158,34 @@ func (a *trayAdapter) recordPollResult(at time.Time, err error, delay time.Durat
 	} else if errors.As(err, &rlErr) && delay > 0 {
 		a.rateLimitedUntil = at.Add(delay)
 	}
+}
+
+func (a *trayAdapter) recordPollResult(at time.Time, err error, delay time.Duration) {
+	a.updatePollMu.Lock()
+	a.recordPollResultLocked(at, err, delay)
+	a.updatePollMu.Unlock()
+}
+
+func (a *trayAdapter) finishAutoPoll(at time.Time, err error, delay time.Duration) {
+	a.updatePollMu.Lock()
+	a.recordPollResultLocked(at, err, delay)
+	a.updatePollInFlight = false
 	a.updatePollMu.Unlock()
 }
 
 func (a *trayAdapter) shouldWakeForStaleUpdate(snap watchdog.Snapshot, now time.Time, staleAfter time.Duration) bool {
-	if !snap.AutoUpdateCheck {
+	if !snap.AutoUpdateCheck || a.checkUpdateBusy.Load() {
 		return false
 	}
 	a.updatePollMu.Lock()
+	inFlight := a.updatePollInFlight
 	failed := a.lastUpdateCheckFailed
 	lastAt := a.lastUpdateCheckAt
 	rlUntil := a.rateLimitedUntil
 	a.updatePollMu.Unlock()
+	if inFlight {
+		return false
+	}
 	if !rlUntil.IsZero() && now.Before(rlUntil) {
 		return false
 	}
@@ -247,18 +268,20 @@ func (a *trayAdapter) runAutoUpdateLoop() {
 			delay = 0
 			continue
 		}
+		a.setUpdatePollInFlight(true)
 		_, err := a.svc.CheckForUpdate(a.ctx, true)
 		now := a.now()
 		if a.ctx.Err() != nil {
+			a.setUpdatePollInFlight(false)
 			return
 		}
 		if err != nil {
 			a.log.Printf("auto update check error: %v", err)
 			delay, errStreak = nextErrorPollDelay(cfg, err, errStreak, now)
-			a.recordPollResult(now, err, delay)
+			a.finishAutoPoll(now, err, delay)
 			continue
 		}
-		a.recordPollResult(now, nil, 0)
+		a.finishAutoPoll(now, nil, 0)
 		errStreak = 0
 		delay = cfg.pollInterval
 	}
