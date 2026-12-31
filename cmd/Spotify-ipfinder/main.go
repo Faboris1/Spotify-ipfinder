@@ -34,7 +34,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
-var appVersion = "2.3.5"
+var appVersion = "2.3.6"
 
 var errEmptyState = errors.New("empty state")
 

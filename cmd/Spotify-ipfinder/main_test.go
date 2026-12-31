@@ -641,10 +641,10 @@ func TestRunVersionHelpAndElevation(t *testing.T) {
 		t.Fatalf("version exit code = %d, want 0", code)
 	}
 	assertNoANSI(t, "version", stdout.String())
-	if appVersion != "2.3.5" {
-		t.Fatalf("appVersion = %q, want 2.3.5", appVersion)
+	if appVersion != "2.3.6" {
+		t.Fatalf("appVersion = %q, want 2.3.6", appVersion)
 	}
-	if !strings.Contains(stdout.String(), appName) || !strings.Contains(stdout.String(), "v2.3.5") {
+	if !strings.Contains(stdout.String(), appName) || !strings.Contains(stdout.String(), "v2.3.6") {
 		t.Fatalf("unexpected version output: %q", stdout.String())
 	}
 
