@@ -377,7 +377,7 @@ func TestRubikAllLabelsFitLayoutRects(t *testing.T) {
 			{"version_pill", "v2.3.5", FontSizeBadge, 700, layOv.VersionPill.W, 0},
 			{"lang_pill", i18n.T("flyout.lang_code"), FontSizeBadge, 700, layOv.LangPill.W, 0},
 			{"tab_overview", i18n.T("flyout.tab.overview"), FontSizeTab, 700, layOv.TabRects[0].W, 0},
-			{"tab_servers_with_badge", i18n.T("flyout.tab.servers"), FontSizeTab, 700, layOv.TabRects[1].W, 5 + badgeW},
+			{"tab_servers_with_badge", i18n.T("flyout.tab.servers"), FontSizeTab, 700, layOv.TabRects[1].W, 6 + badgeW},
 			{"tab_settings", i18n.T("flyout.tab.settings"), FontSizeTab, 700, layOv.TabRects[2].W, 0},
 			{"update_btn", i18n.T("flyout.update.btn"), FontSizeBody, 700, layOv.UpdateApplyBtn.W, 0},
 			{"pending_apply", i18n.T("flyout.pending.apply"), FontSizeBody, 700, layOv.PendingApplyBtn.W, 0},
@@ -390,7 +390,7 @@ func TestRubikAllLabelsFitLayoutRects(t *testing.T) {
 			{"quick_ok", i18n.Tf("flyout.quick.ok", 185), FontSizeBody, 700, layOv.QuickCheckBtn.W, 20},
 			{"quick_fail", i18n.T("flyout.quick.fail"), FontSizeBody, 700, layOv.QuickCheckBtn.W, 20},
 			{"restart_spotify", i18n.T("flyout.btn.restart_spotify"), FontSizeBody, 600, layOv.RestartSpotifyBtn.W, 20},
-			{"activity_open_log", i18n.T("flyout.activity.open_log"), FontSizeTimestamp, 600, layOv.ActivityOpenLog.W - 15, 0},
+			{"activity_open_log", i18n.T("flyout.activity.open_log"), FontSizeTimestamp, 600, layOv.ActivityOpenLog.W - 16, 15},
 			{"servers_empty_cta", i18n.T("flyout.servers.empty_cta"), FontSizeCTA, 700, laySrvEmpty.ServersEmptyCTA.W, 0},
 			{"settings_watchdog", i18n.T("flyout.settings.watchdog"), FontSizeBody, 400, 280, 0},
 			{"settings_pause", i18n.T("flyout.settings.pause"), FontSizeBody, 400, 280, 0},
@@ -402,10 +402,10 @@ func TestRubikAllLabelsFitLayoutRects(t *testing.T) {
 			{"restore_hosts", i18n.T("flyout.settings.restore_hosts"), FontSizeBody, 600, laySet.RestoreHostsBtn.W - 12, 20},
 			{"elevate", i18n.T("flyout.settings.elevate"), FontSizeBody, 600, laySet.ElevateBtn.W - 12, 20},
 			{"admin_active", i18n.T("flyout.settings.admin_active"), FontSizeBody, 600, laySet.ElevateBtn.W - 12, 20},
-			{"util_folder", i18n.T("flyout.settings.folder"), FontSizeTimestamp, 600, laySet.UtilFolderBtn.W - 4, 0},
-			{"util_log", i18n.T("flyout.settings.log"), FontSizeTimestamp, 600, laySet.UtilLogBtn.W - 4, 0},
-			{"util_update", i18n.T("flyout.settings.update"), FontSizeTimestamp, 600, laySet.UtilUpdateBtn.W - 4, 0},
-			{"util_quit", i18n.T("flyout.settings.quit"), FontSizeTimestamp, 600, laySet.UtilQuitBtn.W - 4, 0},
+			{"util_folder", i18n.T("flyout.settings.folder"), FontSizeBody, 600, laySet.UtilFolderBtn.W - 2*UtilMinPadX, UtilIconSize + UtilIconGap},
+			{"util_log", i18n.T("flyout.settings.log"), FontSizeBody, 600, laySet.UtilLogBtn.W - 2*UtilMinPadX, UtilIconSize + UtilIconGap},
+			{"util_update", i18n.T("flyout.settings.update"), FontSizeBody, 600, laySet.UtilUpdateBtn.W - 2*UtilMinPadX, UtilIconSize + UtilIconGap},
+			{"util_quit", i18n.T("flyout.settings.quit"), FontSizeBody, 600, laySet.UtilQuitBtn.W - 2*UtilMinPadX, UtilIconSize + UtilIconGap},
 		}
 		for _, tc := range checks {
 			t.Run(string(lang)+"/"+tc.name, func(t *testing.T) {

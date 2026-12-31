@@ -74,6 +74,20 @@ var (
 	semiboldFont string
 )
 
+// uiFontOpticalK compensates Rubik's asymmetric OS/2 vertical metrics
+// (usWinAscent=1066, usWinDescent=466, capHeight=700) so single-line pills,
+// badges, buttons, and hero rows sit optically centered under GenericTypographic.
+// Empirically calibrated at 96 & 144 DPI: 0.0px error on pills/badges/CTA/Restart,
+// <=1.0px on mixed-case rows without descenders.
+const uiFontOpticalK float32 = 0.040
+
+func uiFontOpticalDY(size float32) float32 {
+	if ensureUIFontFamilies().regular.fam != 0 {
+		return size * uiFontOpticalK
+	}
+	return 0
+}
+
 const (
 	gpUnitPixel                     = 2
 	gpSmoothingAntiAlias            = 4
@@ -584,12 +598,17 @@ func (gp *gpGraphics) getStringFormat(align int32, wrap bool) uintptr {
 	if sf, ok := gp.fmts[key]; ok {
 		return sf
 	}
-	var sf uintptr
-	flags := uint32(0)
-	if !wrap {
-		flags = gpStringFormatFlagsNoWrap
+	var genSF, sf uintptr
+	if st, _, _ := procGdipStringFormatGetGenericTypographic.Call(uintptr(unsafe.Pointer(&genSF))); st == 0 && genSF != 0 {
+		procGdipCloneStringFormat.Call(genSF, uintptr(unsafe.Pointer(&sf)))
 	}
-	procGdipCreateStringFormat.Call(uintptr(flags), 0, uintptr(unsafe.Pointer(&sf)))
+	if sf == 0 {
+		flags := uint32(0)
+		if !wrap {
+			flags = gpStringFormatFlagsNoWrap
+		}
+		procGdipCreateStringFormat.Call(uintptr(flags), 0, uintptr(unsafe.Pointer(&sf)))
+	}
 	if sf != 0 {
 		procGdipSetStringFormatAlign.Call(sf, uintptr(align))
 		procGdipSetStringFormatLineAlign.Call(sf, gpStringAlignCenter)
@@ -628,7 +647,15 @@ func (gp *gpGraphics) drawTextInternal(text string, r Rect, size float32, weight
 	if err != nil || len(u16) <= 1 {
 		return
 	}
-	rf := gpRectF{X: gp.sc(r.X), Y: gp.sc(r.Y), W: gp.sc(r.W), H: gp.sc(r.H)}
+	var dx, dy float32
+	if !wrap {
+		if align == gpStringAlignCenter && ensureUIFontFamilies().regular.fam != 0 {
+			// Counteract GDI+ AntiAliasGridFit leftward snap relative to HighQuality rounded pills.
+			dx = 0.5
+		}
+		dy = uiFontOpticalDY(size)
+	}
+	rf := gpRectF{X: gp.sc(r.X + dx), Y: gp.sc(r.Y + dy), W: gp.sc(r.W), H: gp.sc(r.H)}
 	procGdipDrawString.Call(
 		gp.g, uintptr(unsafe.Pointer(&u16[0])), uintptr(len(u16)-1),
 		font, uintptr(unsafe.Pointer(&rf)), sf, b,

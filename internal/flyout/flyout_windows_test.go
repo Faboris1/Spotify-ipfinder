@@ -1280,3 +1280,579 @@ func windowsUTF16ToString(s []uint16) string {
 	}
 	return string(out)
 }
+
+func TestSettingsUtilityBarRedesignStates(t *testing.T) {
+	prevLang := i18n.Current()
+	defer i18n.Set(prevLang)
+
+	// WCAG AA >= 4.5 contrast checks across rest and hover states.
+	contrastChecks := []struct {
+		name   string
+		fg, bg uint32
+	}{
+		{"dock_rest", ColorTextSecondary, ColorBgCard},
+		{"dock_hover", ColorTextPrimary, ColorBgElevated},
+		{"quit_rest", ColorUtilQuitFg, ColorBgErrorTint},
+		{"quit_hover", ColorErrorRed, ColorUtilQuitHoverBg},
+	}
+	for _, cc := range contrastChecks {
+		if cr := ContrastRatio(cc.fg, cc.bg); cr < 4.5 {
+			t.Errorf("WCAG contrast %s = %.2f < 4.5", cc.name, cr)
+		}
+	}
+
+	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
+	for _, lang := range []i18n.Lang{i18n.LangEN, i18n.LangRU} {
+		i18n.Set(lang)
+		for _, dpi := range []int{96, 144} {
+			scale := float64(dpi) / 96.0
+			snap := sampleRichSnapshot()
+			lay := ComputeLayout(snap, TabSettings, 0)
+			img, err := RenderSnapshotImage(snap, TabSettings, dpi, now)
+			if err != nil {
+				t.Fatalf("render settings %s@%d: %v", lang, dpi, err)
+			}
+			// Dock interior fill matches ColorBgCard; Quit pill interior matches ColorBgErrorTint.
+			dockX := int(math.Round(float64(lay.UtilDock.X+10) * scale))
+			dockY := int(math.Round(float64(lay.UtilDock.Y+6) * scale))
+			assertPixelClose(t, img, dockX, dockY, ColorBgCard, 3, "dock interior fill")
+
+			quitX := int(math.Round(float64(lay.UtilQuitBtn.X+12) * scale))
+			quitY := int(math.Round(float64(lay.UtilQuitBtn.Y+6) * scale))
+			assertPixelClose(t, img, quitX, quitY, ColorBgErrorTint, 3, "quit pill tint")
+
+			// Gap between dock and quit must remain canvas background.
+			gapX := int(math.Round(float64(lay.UtilDock.X+lay.UtilDock.W+4) * scale))
+			gapY := int(math.Round(float64(lay.UtilDock.Y+lay.UtilDock.H/2) * scale))
+			assertPixelClose(t, img, gapX, gapY, ColorBgCanvas, 2, "dock-to-quit canvas gap")
+
+			// Render hover states on Folder and Quit and verify visual diffs + fill colors.
+			wPx := int(math.Round(float64(LogicalWidth) * scale))
+			hPx := int(math.Round(float64(LogicalHeight) * scale))
+			buf, err := newDIBBuffer(wPx, hPx)
+			if err != nil {
+				t.Fatalf("newDIBBuffer: %v", err)
+			}
+			s := NewState(Callbacks{})
+			s.SyncSnapshot(snap)
+			s.SetTab(TabSettings)
+			s.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, 0, true)
+			s.Hovered = ControlUtilFolder
+			s.Anim.HoverTweens[ControlUtilFolder] = &Tween{Current: 1, Target: 1}
+			if err := paintStateToDC(buf.hdcMem, scale, s, now); err != nil {
+				buf.close()
+				t.Fatalf("paint folder hover: %v", err)
+			}
+			hoverFolderImg := buf.toRGBA()
+			scaledFolder := Rect{lay.UtilFolderBtn.X * float32(scale), lay.UtilFolderBtn.Y * float32(scale), lay.UtilFolderBtn.W * float32(scale), lay.UtilFolderBtn.H * float32(scale)}
+			if diffs := countRectPixelDiffs(img, hoverFolderImg, scaledFolder); diffs < 50 {
+				buf.close()
+				t.Fatalf("%s@%d: expected Folder hover visual diff >= 50px, got %d", lang, dpi, diffs)
+			}
+			assertPixelClose(t, hoverFolderImg, dockX, dockY, ColorBgElevated, 6, "folder hover inset pill")
+
+			// Hover on Quit pill.
+			s.Hovered = ControlUtilQuit
+			s.Anim.HoverTweens[ControlUtilFolder] = &Tween{Current: 0, Target: 0}
+			s.Anim.HoverTweens[ControlUtilQuit] = &Tween{Current: 1, Target: 1}
+			if err := paintStateToDC(buf.hdcMem, scale, s, now); err != nil {
+				buf.close()
+				t.Fatalf("paint quit hover: %v", err)
+			}
+			hoverQuitImg := buf.toRGBA()
+			scaledQuit := Rect{lay.UtilQuitBtn.X * float32(scale), lay.UtilQuitBtn.Y * float32(scale), lay.UtilQuitBtn.W * float32(scale), lay.UtilQuitBtn.H * float32(scale)}
+			if diffs := countRectPixelDiffs(img, hoverQuitImg, scaledQuit); diffs < 50 {
+				buf.close()
+				t.Fatalf("%s@%d: expected Quit hover visual diff >= 50px, got %d", lang, dpi, diffs)
+			}
+			assertPixelClose(t, hoverQuitImg, quitX, quitY, ColorUtilQuitHoverBg, 6, "quit hover tint")
+
+			// Update dot present on Updates/Обновить with halo matching actual hovered segment background (no dark/bright box artifact).
+			sUpd := NewState(Callbacks{})
+			updSnap := snap
+			updSnap.LatestReleaseTag = "v2.4.0"
+			sUpd.SyncSnapshot(updSnap)
+			sUpd.SetTab(TabSettings)
+			sUpd.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, 0, true)
+			sUpd.Hovered = ControlUtilUpdate
+			sUpd.Anim.HoverTweens[ControlUtilUpdate] = &Tween{Current: 1, Target: 1}
+			if err := paintStateToDC(buf.hdcMem, scale, sUpd, now); err != nil {
+				buf.close()
+				t.Fatalf("paint update hover: %v", err)
+			}
+			updHoverImg := buf.toRGBA()
+			// Rest (no hover) vs hover on Update button with amber dot present.
+			sUpd.Hovered = ControlNone
+			sUpd.Anim.HoverTweens[ControlUtilUpdate] = &Tween{Current: 0, Target: 0}
+			if err := paintStateToDC(buf.hdcMem, scale, sUpd, now); err != nil {
+				buf.close()
+				t.Fatalf("paint update rest: %v", err)
+			}
+			updRestImg := buf.toRGBA()
+			assertHasAmberDot := func(label string, pic *image.RGBA) {
+				t.Helper()
+				x0 := int(math.Floor(float64(lay.UtilUpdateBtn.X) * scale))
+				y0 := int(math.Floor(float64(lay.UtilUpdateBtn.Y) * scale))
+				x1 := int(math.Ceil(float64(lay.UtilUpdateBtn.X+lay.UtilUpdateBtn.W) * scale))
+				y1 := int(math.Ceil(float64(lay.UtilUpdateBtn.Y+lay.UtilUpdateBtn.H) * scale))
+				amber := 0
+				for y := y0; y < y1; y++ {
+					for x := x0; x < x1; x++ {
+						c := pic.RGBAAt(x, y)
+						if c.R > 210 && c.G > 130 && c.G < 190 && c.B < 60 {
+							amber++
+						}
+					}
+				}
+				if amber < 3 {
+					t.Errorf("%s (%s@%d): expected amber update dot >=3px, got %d", label, lang, dpi, amber)
+				}
+			}
+			assertHasAmberDot("rest", updRestImg)
+			assertHasAmberDot("hover", updHoverImg)
+			// Verify no #181818 (ColorBgCard) halo pixels bleed around the amber dot when hovered on #282828 (ColorBgElevated).
+			// Inset X by 19 (3px pill inset + 16px capsule radius) so rounded dock corners aren't sampled.
+			x0 := int(math.Floor(float64(lay.UtilUpdateBtn.X+19) * scale))
+			y0 := int(math.Floor(float64(lay.UtilUpdateBtn.Y+6) * scale))
+			x1 := int(math.Ceil(float64(lay.UtilUpdateBtn.X+lay.UtilUpdateBtn.W-19) * scale))
+			y1 := int(math.Ceil(float64(lay.UtilUpdateBtn.Y+lay.UtilUpdateBtn.H-6) * scale))
+			staleHalo := 0
+			for y := y0; y < y1; y++ {
+				for x := x0; x < x1; x++ {
+					c := updHoverImg.RGBAAt(x, y)
+					if c.R >= 22 && c.R <= 26 && c.G >= 22 && c.G <= 26 && c.B >= 22 && c.B <= 26 {
+						staleHalo++
+					}
+				}
+			}
+			if staleHalo > 0 {
+				t.Errorf("%s@%d: found %d stale #181818 halo pixels inside hovered Updates segment", lang, dpi, staleHalo)
+			}
+
+			// Keyboard focus ring rendering on ControlUtilLog and ControlUtilQuit.
+			sFoc := NewState(Callbacks{})
+			sFoc.SyncSnapshot(snap)
+			sFoc.SetTab(TabSettings)
+			sFoc.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, 0, true)
+			sFoc.FocusVisible = true
+			sFoc.Anim.SetFocusVisible(true, true)
+			for _, tc := range []struct {
+				name string
+				id   ControlID
+				rect Rect
+			}{
+				{"log", ControlUtilLog, lay.UtilLogBtn},
+				{"quit", ControlUtilQuit, lay.UtilQuitBtn},
+			} {
+				sFoc.Focused = tc.id
+				if err := paintStateToDC(buf.hdcMem, scale, sFoc, now); err != nil {
+					buf.close()
+					t.Fatalf("paint focus %s: %v", tc.name, err)
+				}
+				focImg := buf.toRGBA()
+				scaled := Rect{
+					(tc.rect.X - 3) * float32(scale),
+					(tc.rect.Y - 3) * float32(scale),
+					(tc.rect.W + 6) * float32(scale),
+					(tc.rect.H + 6) * float32(scale),
+				}
+				greenPx := 0
+				for y := max(0, int(scaled.Y)); y < min(hPx, int(scaled.Y+scaled.H)); y++ {
+					for x := max(0, int(scaled.X)); x < min(wPx, int(scaled.X+scaled.W)); x++ {
+						c := focImg.RGBAAt(x, y)
+						if c.G > 190 && int(c.G) > int(c.R)+100 {
+							greenPx++
+						}
+					}
+				}
+				if greenPx < 30 {
+					buf.close()
+					t.Fatalf("%s@%d: expected >=30 green focus ring pixels on %s, got %d", lang, dpi, tc.name, greenPx)
+				}
+				if tc.id == ControlUtilLog {
+					midY := int(math.Round(float64(tc.rect.Y+tc.rect.H/2) * scale))
+					topY := int(math.Round(float64(tc.rect.Y+tc.rect.H/2-UtilDividerHeight/2) * scale))
+					botY := int(math.Round(float64(tc.rect.Y+tc.rect.H/2+UtilDividerHeight/2) * scale))
+					for _, divX := range []float32{lay.UtilLogBtn.X, lay.UtilUpdateBtn.X} {
+						dx := int(math.Round(float64(divX) * scale))
+						assertPixelClose(t, focImg, dx, midY, ColorFocusRing, 18, "focus ring arc not notched by divider")
+						for y := topY; y <= botY; y++ {
+							c := focImg.RGBAAt(dx, y)
+							if c.R == c.G && c.G == c.B && c.R >= 27 {
+								t.Errorf("%s@%d: gray divider whisker at (%d,%d): got RGB(%d,%d,%d)", lang, dpi, dx, y, c.R, c.G, c.B)
+							}
+						}
+					}
+				}
+			}
+			buf.close()
+		}
+	}
+
+	// Verify click activation of all 4 footer callbacks (including CheckUpdate vs InstallUpdate).
+	var gotFolder, gotLog, gotCheckUpd, gotInstallUpd, gotQuit int
+	s := NewState(Callbacks{
+		OpenDataDir:   func() { gotFolder++ },
+		OpenLog:       func() { gotLog++ },
+		CheckUpdate:   func() { gotCheckUpd++ },
+		InstallUpdate: func() { gotInstallUpd++ },
+		Quit:          func() { gotQuit++ },
+	})
+	s.SetTab(TabSettings)
+	clickRect := func(r Rect) {
+		cx, cy := r.X+r.W/2, r.Y+r.H/2
+		s.HandleMouseDown(cx, cy, 1.0)
+		s.HandleMouseUp(cx, cy, 1.0)
+	}
+	lay := s.Layout()
+	clickRect(lay.UtilFolderBtn)
+	clickRect(lay.UtilLogBtn)
+	clickRect(lay.UtilUpdateBtn)
+	clickRect(lay.UtilQuitBtn)
+	s.Snap.LatestReleaseTag = "v2.4.0"
+	clickRect(lay.UtilUpdateBtn)
+	if gotFolder != 1 || gotLog != 1 || gotCheckUpd != 1 || gotInstallUpd != 1 || gotQuit != 1 {
+		t.Fatalf("callback counts = folder:%d log:%d checkUpd:%d installUpd:%d quit:%d, want all 1",
+			gotFolder, gotLog, gotCheckUpd, gotInstallUpd, gotQuit)
+	}
+}
+
+type inkSpan struct {
+	minX, maxX, minY, maxY int
+}
+
+func pixelDiffMax(c color.RGBA, bg uint32) int {
+	br, bgc, bb := int((bg>>16)&0xFF), int((bg>>8)&0xFF), int(bg&0xFF)
+	dr := int(c.R) - br
+	if dr < 0 {
+		dr = -dr
+	}
+	dg := int(c.G) - bgc
+	if dg < 0 {
+		dg = -dg
+	}
+	db := int(c.B) - bb
+	if db < 0 {
+		db = -db
+	}
+	m := dr
+	if dg > m {
+		m = dg
+	}
+	if db > m {
+		m = db
+	}
+	return m
+}
+
+func measureInkSpan(img *image.RGBA, x0, y0, x1, y1 int, bg uint32, thresh int) (inkSpan, bool) {
+	b := inkSpan{minX: x1, maxX: -1, minY: y1, maxY: -1}
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			if pixelDiffMax(img.RGBAAt(x, y), bg) > thresh {
+				if x < b.minX {
+					b.minX = x
+				}
+				if x > b.maxX {
+					b.maxX = x
+				}
+				if y < b.minY {
+					b.minY = y
+				}
+				if y > b.maxY {
+					b.maxY = y
+				}
+			}
+		}
+	}
+	return b, b.maxX >= b.minX
+}
+
+func xClusters(img *image.RGBA, x0, y0, x1, y1 int, bg uint32, thresh, minGap int) []inkSpan {
+	var out []inkSpan
+	inRun := false
+	gap := 0
+	var cur inkSpan
+	for x := x0; x < x1; x++ {
+		hit := false
+		hitMinY, hitMaxY := y1, -1
+		for y := y0; y < y1; y++ {
+			if pixelDiffMax(img.RGBAAt(x, y), bg) > thresh {
+				hit = true
+				if y < hitMinY {
+					hitMinY = y
+				}
+				if y > hitMaxY {
+					hitMaxY = y
+				}
+			}
+		}
+		if hit {
+			if !inRun {
+				cur = inkSpan{minX: x, maxX: x, minY: hitMinY, maxY: hitMaxY}
+				inRun = true
+			} else {
+				cur.maxX = x
+				if hitMinY < cur.minY {
+					cur.minY = hitMinY
+				}
+				if hitMaxY > cur.maxY {
+					cur.maxY = hitMaxY
+				}
+			}
+			gap = 0
+		} else if inRun {
+			gap++
+			if gap >= minGap {
+				out = append(out, cur)
+				inRun = false
+			}
+		}
+	}
+	if inRun {
+		out = append(out, cur)
+	}
+	return out
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func checkOpticalPillsAndBadge(t *testing.T, img *image.RGBA, lay Layout, dpi int, lang i18n.Lang, bg uint32, badgeCount int) {
+	t.Helper()
+	scale := float64(dpi) / 96.0
+	sc := func(v float32) int { return int(math.Round(float64(v) * scale)) }
+
+	checkCentered := func(name string, r Rect, pillBg uint32, pad int) {
+		t.Helper()
+		x0, y0, x1, y1 := sc(r.X), sc(r.Y), sc(r.X+r.W), sc(r.Y+r.H)
+		sp, ok := measureInkSpan(img, x0+pad, y0+pad, x1-pad, y1-pad, pillBg, 24)
+		if !ok {
+			t.Fatalf("%s@%d %s: no ink found", lang, dpi, name)
+		}
+		left, right := sp.minX-x0, x1-1-sp.maxX
+		top, bot := sp.minY-y0, y1-1-sp.maxY
+		t.Logf("%s@%d %-12s L=%d R=%d (|dX|=%d) T=%d B=%d (|dY|=%d)",
+			lang, dpi, name, left, right, absInt(left-right), top, bot, absInt(top-bot))
+		if absInt(left-right) > 2 {
+			t.Errorf("%s@%d %s: horizontal imbalance L=%d R=%d (>2px)", lang, dpi, name, left, right)
+		}
+		if absInt(top-bot) > 2 {
+			t.Errorf("%s@%d %s: vertical imbalance T=%d B=%d (>2px)", lang, dpi, name, top, bot)
+		}
+	}
+
+	checkCentered("VersionPill", lay.VersionPill, ColorBgElevated, 2)
+	checkCentered("LangPill", lay.LangPill, ColorBgElevated, 2)
+
+	// Measure Servers tab badge pill directly from rendered ColorBgElevated pixels inside TabRects[1].
+	tr := lay.TabRects[1]
+	tx0, ty0, tx1, ty1 := sc(tr.X), sc(tr.Y), sc(tr.X+tr.W), sc(tr.Y+tr.H)
+	clusters := xClusters(img, tx0, ty0+4, tx1, ty1-4, bg, 12, int(math.Ceil(3*scale)))
+	if len(clusters) < 2 {
+		t.Fatalf("%s@%d Servers tab (badge=%d): expected label + badge clusters, got %d", lang, dpi, badgeCount, len(clusters))
+	}
+	pill := clusters[len(clusters)-1]
+	sp, ok := measureInkSpan(img, pill.minX+1, pill.minY+1, pill.maxX, pill.maxY, ColorBgElevated, 24)
+	if !ok {
+		t.Fatalf("%s@%d badge digit (count=%d): no ink found inside %+v", lang, dpi, badgeCount, pill)
+	}
+	left, right := sp.minX-pill.minX, pill.maxX-sp.maxX
+	top, bot := sp.minY-pill.minY, pill.maxY-sp.maxY
+	t.Logf("%s@%d Badge[%2d]   pill=[%d..%d] ink=[%d..%d] L=%d R=%d (|dX|=%d) T=%d B=%d (|dY|=%d)",
+		lang, dpi, badgeCount, pill.minX, pill.maxX, sp.minX, sp.maxX, left, right, absInt(left-right), top, bot, absInt(top-bot))
+	if absInt(left-right) > 2 {
+		t.Errorf("%s@%d Badge[%d]: horizontal imbalance L=%d R=%d (>2px)", lang, dpi, badgeCount, left, right)
+	}
+	if absInt(top-bot) > 2 {
+		t.Errorf("%s@%d Badge[%d]: vertical imbalance T=%d B=%d (>2px)", lang, dpi, badgeCount, top, bot)
+	}
+}
+
+func checkOpticalActivityLogPill(t *testing.T, img *image.RGBA, lay Layout, dpi int, lang i18n.Lang) {
+	t.Helper()
+	scale := float64(dpi) / 96.0
+	sc := func(v float32) int { return int(math.Round(float64(v) * scale)) }
+	r := lay.ActivityOpenLog
+	x0, y0, x1, y1 := sc(r.X-5), sc(r.Y-5), sc(r.X+r.W+5), sc(r.Y+r.H+5)
+
+	// Locate outer green focus ring bounding box.
+	ring := inkSpan{minX: x1, maxX: -1, minY: y1, maxY: -1}
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			c := img.RGBAAt(x, y)
+			if c.G > 180 && int(c.G) > int(c.R)+100 {
+				if x < ring.minX {
+					ring.minX = x
+				}
+				if x > ring.maxX {
+					ring.maxX = x
+				}
+				if y < ring.minY {
+					ring.minY = y
+				}
+				if y > ring.maxY {
+					ring.maxY = y
+				}
+			}
+		}
+	}
+	if ring.maxX < ring.minX {
+		t.Fatalf("%s@%d ActivityOpenLog: green focus ring not found", lang, dpi)
+	}
+	// Measure text+arrow ink strictly brighter than ColorBgElevated (skips darker rounded pill corner AA).
+	inPad := int(math.Ceil(3.5 * scale))
+	sp := inkSpan{minX: x1, maxX: -1, minY: y1, maxY: -1}
+	for y := ring.minY + inPad; y <= ring.maxY-inPad; y++ {
+		for x := ring.minX + inPad; x <= ring.maxX-inPad; x++ {
+			c := img.RGBAAt(x, y)
+			if int(c.R) > 0x28+24 && int(c.G) > 0x28+24 && int(c.B) > 0x28+24 {
+				if x < sp.minX {
+					sp.minX = x
+				}
+				if x > sp.maxX {
+					sp.maxX = x
+				}
+				if y < sp.minY {
+					sp.minY = y
+				}
+				if y > sp.maxY {
+					sp.maxY = y
+				}
+			}
+		}
+	}
+	if sp.maxX < sp.minX {
+		t.Fatalf("%s@%d ActivityOpenLog: no text/arrow ink found", lang, dpi)
+	}
+	leftPad, rightPad := sp.minX-ring.minX, ring.maxX-sp.maxX
+	t.Logf("%s@%d ActivityLog  ring=[%d..%d] ink=[%d..%d] L=%d R=%d (|dX|=%d)",
+		lang, dpi, ring.minX, ring.maxX, sp.minX, sp.maxX, leftPad, rightPad, absInt(leftPad-rightPad))
+	if absInt(leftPad-rightPad) > 3 {
+		t.Errorf("%s@%d ActivityOpenLog: asymmetric padding L=%d R=%d (>3px)", lang, dpi, leftPad, rightPad)
+	}
+}
+
+func checkOpticalHeroAlignment(t *testing.T, img *image.RGBA, lay Layout, dpi int, lang i18n.Lang) {
+	t.Helper()
+	scale := float64(dpi) / 96.0
+	sc := func(v float32) int { return int(math.Round(float64(v) * scale)) }
+	card := lay.HeroCard
+	x0, x1 := sc(card.X+8), sc(card.X+card.W-8)
+
+	// Row 2: IP ink minX (left rail).
+	ipY0, ipY1 := sc(card.Y+32), sc(card.Y+58)
+	ipSpan, ok := measureInkSpan(img, x0, ipY0, sc(card.X+220), ipY1, ColorBgCard, 24)
+	if !ok {
+		t.Fatalf("%s@%d hero IP row: no ink found", lang, dpi)
+	}
+
+	// Row 3: meta row (domains, covers, shield+admin).
+	mY0, mY1 := sc(card.Y+62), sc(card.Y+78)
+	// Sub-clusters with small gap detect shield-to-text gap; big gap separates the 3 groups.
+	groups := xClusters(img, x0, mY0, x1, mY1, ColorBgCard, 20, int(math.Ceil(12*scale)))
+	if len(groups) != 3 {
+		t.Fatalf("%s@%d hero meta row: expected 3 groups (domains, covers, admin), got %d: %+v", lang, dpi, len(groups), groups)
+	}
+	domG, covG, admG := groups[0], groups[1], groups[2]
+	gapL := covG.minX - domG.maxX - 1
+	gapR := admG.minX - covG.maxX - 1
+	t.Logf("%s@%d HeroMeta     domMinX=%d ipMinX=%d (|dRail|=%d) gapL=%d gapR=%d (|dGap|=%d)",
+		lang, dpi, domG.minX, ipSpan.minX, absInt(domG.minX-ipSpan.minX), gapL, gapR, absInt(gapL-gapR))
+	if absInt(domG.minX-ipSpan.minX) > 2 {
+		t.Errorf("%s@%d hero left rail mismatch: ipMinX=%d domMinX=%d (>2px)", lang, dpi, ipSpan.minX, domG.minX)
+	}
+	if absInt(gapL-gapR) > 4 {
+		t.Errorf("%s@%d hero meta gap imbalance: gapL=%d gapR=%d (>4px)", lang, dpi, gapL, gapR)
+	}
+
+	// Split right group into shield + admin text using a 2px gap threshold.
+	admSub := xClusters(img, admG.minX-1, mY0, admG.maxX+2, mY1, ColorBgCard, 20, int(math.Ceil(2.5*scale)))
+	if len(admSub) < 2 {
+		t.Fatalf("%s@%d hero admin group: expected shield + text subclusters, got %+v", lang, dpi, admSub)
+	}
+	shieldToText := admSub[1].minX - admSub[0].maxX - 1
+	maxShieldGap := 11
+	if dpi == 96 {
+		maxShieldGap = 8
+	}
+	t.Logf("%s@%d ShieldGap    %dpx (max=%dpx)", lang, dpi, shieldToText, maxShieldGap)
+	if shieldToText > maxShieldGap {
+		t.Errorf("%s@%d shield-to-text gap = %dpx, want <= %dpx", lang, dpi, shieldToText, maxShieldGap)
+	}
+}
+
+func TestOpticalCenteringAndOverviewHarmony(t *testing.T) {
+	prevLang := i18n.Current()
+	defer i18n.Set(prevLang)
+
+	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
+	cases := []struct {
+		lang       i18n.Lang
+		snap       Snapshot
+		badgeCount int
+	}{
+		{
+			lang: i18n.LangRU,
+			snap: Snapshot{
+				State: "ok", ActiveIP: "5.83.158.212", DomainCount: 17,
+				HasCovers: true, LastPingMs: 62, PingHistory: []int{70, 62, 65},
+				NextCheckAt: now.Add(60 * time.Second), IsAdmin: false,
+				Version: "2.3.5", Lang: "RU",
+				Events:  []EventItem{{At: now, Level: "info", Message: "Применён 5.83.158.212"}},
+				Servers: makeServers(10),
+			},
+			badgeCount: 10,
+		},
+		{
+			lang: i18n.LangEN,
+			snap: Snapshot{
+				State: "ok", ActiveIP: "35.186.224.25", DomainCount: 18,
+				HasCovers: true, CoverFallbackIP: "104.199.65.12",
+				LastPingMs: 58, PingHistory: []int{64, 58, 60},
+				NextCheckAt: now.Add(26 * time.Second), IsAdmin: true,
+				Version: "2.3.5", Lang: "EN",
+				Events:  []EventItem{{At: now, Level: "info", Message: "Applied 35.186.224.25"}},
+				Servers: makeServers(6),
+			},
+			badgeCount: 6,
+		},
+	}
+
+	for _, tc := range cases {
+		i18n.Set(tc.lang)
+		for _, dpi := range []int{96, 144} {
+			scale := float64(dpi) / 96.0
+			wPx := int(math.Round(float64(LogicalWidth) * scale))
+			hPx := int(math.Round(float64(LogicalHeight) * scale))
+			buf, err := newDIBBuffer(wPx, hPx)
+			if err != nil {
+				t.Fatalf("newDIBBuffer: %v", err)
+			}
+			s := NewState(Callbacks{})
+			s.SyncSnapshot(tc.snap)
+			s.ActiveTab = TabOverview
+			lay := s.Layout()
+			s.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, 0, true)
+			s.Hovered = ControlOpenLog
+			s.Anim.HoverTweens[ControlOpenLog] = &Tween{Current: 1, Target: 1}
+			s.Focused = ControlOpenLog
+			s.FocusVisible = true
+			s.Anim.SetFocusVisible(true, true)
+			if err := paintStateToDC(buf.hdcMem, scale, s, now); err != nil {
+				buf.close()
+				t.Fatalf("paintStateToDC: %v", err)
+			}
+			img := buf.toRGBA()
+			buf.close()
+
+			checkOpticalPillsAndBadge(t, img, lay, dpi, tc.lang, ColorBgCanvas, tc.badgeCount)
+			checkOpticalActivityLogPill(t, img, lay, dpi, tc.lang)
+			checkOpticalHeroAlignment(t, img, lay, dpi, tc.lang)
+		}
+	}
+}

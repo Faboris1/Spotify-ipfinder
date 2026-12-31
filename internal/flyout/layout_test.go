@@ -78,13 +78,33 @@ func TestAllTabLayoutsAndInvariants(t *testing.T) {
 		t.Fatalf("overview both mismatch: update=%+v pending=%+v activity=%+v", ovb.UpdateCard, ovb.PendingCard, ovb.ActivityCard)
 	}
 
-	// Verify Settings 6-toggle exact 548px geometry.
+	// Verify Settings 6-toggle exact 548px geometry + Concept C segmented dock & Quit pill.
 	st := ComputeLayout(Snapshot{}, TabSettings, 0)
 	if SettingsToggleCount != 6 || st.TogglesCard.H != 236 || st.SystemCard.H != 122 {
 		t.Fatalf("settings mismatch: toggles=%+v system=%+v", st.TogglesCard, st.SystemCard)
 	}
-	if st.UtilQuitBtn.X+st.UtilQuitBtn.W != 384 || st.UtilQuitBtn.Y+st.UtilQuitBtn.H != 532 {
-		t.Fatalf("settings util bar mismatch: quit=%+v", st.UtilQuitBtn)
+	wantDock := Rect{16, 494, 276, 38}
+	wantFolder := Rect{16, 494, 82, 38}
+	wantLog := Rect{98, 494, 92, 38}
+	wantUpdate := Rect{190, 494, 102, 38}
+	wantQuit := Rect{300, 494, 84, 38}
+	if st.UtilDock != wantDock {
+		t.Fatalf("settings UtilDock = %+v, want %+v", st.UtilDock, wantDock)
+	}
+	if st.UtilFolderBtn != wantFolder || st.UtilLogBtn != wantLog || st.UtilUpdateBtn != wantUpdate || st.UtilQuitBtn != wantQuit {
+		t.Fatalf("settings util buttons mismatch: folder=%+v log=%+v update=%+v quit=%+v",
+			st.UtilFolderBtn, st.UtilLogBtn, st.UtilUpdateBtn, st.UtilQuitBtn)
+	}
+	if st.UtilFolderBtn.X+st.UtilFolderBtn.W != st.UtilLogBtn.X ||
+		st.UtilLogBtn.X+st.UtilLogBtn.W != st.UtilUpdateBtn.X ||
+		st.UtilUpdateBtn.X+st.UtilUpdateBtn.W != st.UtilDock.X+st.UtilDock.W {
+		t.Fatalf("settings dock segments must be seamlessly adjacent inside UtilDock")
+	}
+	if st.UtilQuitBtn.X-(st.UtilDock.X+st.UtilDock.W) != 8 {
+		t.Fatalf("settings dock-to-quit gap = %v, want 8", st.UtilQuitBtn.X-(st.UtilDock.X+st.UtilDock.W))
+	}
+	if st.UtilDock.Y+st.UtilDock.H != 532 || st.UtilQuitBtn.Y+st.UtilQuitBtn.H != 532 || st.UtilQuitBtn.X+st.UtilQuitBtn.W != 384 {
+		t.Fatalf("settings util bar edge mismatch: dock=%+v quit=%+v", st.UtilDock, st.UtilQuitBtn)
 	}
 
 	// Verify scrollbar visibility threshold (> 8 rows).

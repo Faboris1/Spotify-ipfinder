@@ -36,52 +36,54 @@ func paintHeroCard(gp *gpGraphics, s *State, lay Layout, dx float32, now time.Ti
 }
 
 func paintHeroStatusRow(gp *gpGraphics, s *State, card Rect, now time.Time) {
+	innerL := card.X + 16
+	innerR := card.X + card.W - 16
 	r1Y := card.Y + 12
 	accent := statusColor(s.Snap.State)
+	textX := innerL + 14
+	textW := float32(206)
 	if s.Snap.State == "scanning" {
-		drawIconEQ(gp, card.X+22, r1Y+8, 12, ColorBrandGreenHover, s.Anim.EQBars())
+		drawIconEQ(gp, innerL+6, r1Y+8, 12, ColorBrandGreenHover, s.Anim.EQBars())
+		textX = innerL + 18
+		textW = 202
 	} else {
-		gp.fillEllipse(card.X+20, r1Y+8, 4, 4, accent)
+		gp.fillEllipse(innerL+4, r1Y+8, 4, 4, accent)
 	}
 	// Always resolve live localized label so RU<->EN switches apply on the same frame.
-	gp.drawText(statusLabel(s.Snap.State), Rect{card.X + 32, r1Y, 205, 16}, FontSizeBody, 600, accent, gpStringAlignNear)
+	gp.drawText(statusLabel(s.Snap.State), Rect{textX, r1Y, textW, 16}, FontSizeBody, 600, accent, gpStringAlignNear)
 	rightText := s.FormatNextCheck(now)
 	rightCol := ColorTextMuted
 	if s.Snap.Failures > 0 && s.Snap.FailThreshold > 0 {
 		rightText = i18n.Tf("flyout.hero.failures", s.Snap.Failures, s.Snap.FailThreshold)
 		rightCol = ColorWarnAmber
 	}
-	gp.drawText(rightText, Rect{card.X + 240, r1Y, 112, 16}, FontSizeTimestamp, 400, rightCol, gpStringAlignFar)
+	gp.drawText(rightText, Rect{innerR - 116, r1Y, 116, 16}, FontSizeTimestamp, 400, rightCol, gpStringAlignFar)
 }
 
 func paintHeroIPRow(gp *gpGraphics, s *State, card Rect) {
+	innerL := card.X + 16
+	innerR := card.X + card.W - 16
 	r2Y := card.Y + 32
 	ipText := s.Snap.ActiveIP
 	if ipText == "" {
 		ipText = i18n.T("flyout.hero.no_ip")
 	}
-	gp.drawText(ipText, Rect{card.X + 16, r2Y, 252, 26}, FontSizeHeroIP, 700, ColorTextPrimary, gpStringAlignNear)
+	gp.drawText(ipText, Rect{innerL, r2Y, 248, 26}, FontSizeHeroIP, 700, ColorTextPrimary, gpStringAlignNear)
 	if s.Snap.LastPingMs > 0 {
 		pingText := i18n.Tf("flyout.hero.ping_ms", s.Snap.LastPingMs)
-		gp.drawText(pingText, Rect{card.X + 268, r2Y + 2, 84, 22}, FontSizeLatencyHero, 700, PingColor(s.Snap.LastPingMs), gpStringAlignFar)
+		gp.drawText(pingText, Rect{innerR - 88, r2Y, 88, 26}, FontSizeLatencyHero, 700, PingColor(s.Snap.LastPingMs), gpStringAlignFar)
 	}
 }
 
 func paintHeroMetaRow(gp *gpGraphics, s *State, card Rect) {
+	innerL := card.X + 16
+	innerR := card.X + card.W - 16
 	r3Y := card.Y + 62
-	gp.drawText(i18n.Tf("flyout.hero.domains", s.Snap.DomainCount), Rect{card.X + 16, r3Y, 104, 16}, FontSizeTimestamp, 400, ColorTextMuted, gpStringAlignNear)
-	covX := card.X + 116
-	switch {
-	case s.Snap.CoverFallbackIP != "":
-		drawIconCheckCircle(gp, covX+6, r3Y+8, 12, ColorBrandGreenHover)
-		gp.drawText(i18n.T("flyout.hero.cover_fallback"), Rect{covX + 16, r3Y, 118, 16}, FontSizeTimestamp, 400, ColorBrandGreenHover, gpStringAlignNear)
-	case s.Snap.HasCovers:
-		drawIconCheckCircle(gp, covX+6, r3Y+8, 12, ColorBrandGreen)
-		gp.drawText(i18n.T("flyout.hero.covers_on"), Rect{covX + 16, r3Y, 118, 16}, FontSizeTimestamp, 400, ColorTextSecondary, gpStringAlignNear)
-	default:
-		drawIconMinusCircle(gp, covX+6, r3Y+8, 12, ColorTextMuted)
-		gp.drawText(i18n.T("flyout.hero.covers_off"), Rect{covX + 16, r3Y, 118, 16}, FontSizeTimestamp, 400, ColorTextMuted, gpStringAlignNear)
-	}
+	domText := i18n.Tf("flyout.hero.domains", s.Snap.DomainCount)
+	domW := gp.measureTextWidth(domText, FontSizeTimestamp, 400)
+	gp.drawText(domText, Rect{innerL, r3Y, domW + 4, 16}, FontSizeTimestamp, 400, ColorTextMuted, gpStringAlignNear)
+	leftEnd := innerL + domW
+
 	admCol := ColorTextMuted
 	admText := i18n.T("flyout.hero.admin_off")
 	if s.Snap.IsAdmin {
@@ -89,9 +91,30 @@ func paintHeroMetaRow(gp *gpGraphics, s *State, card Rect) {
 		admText = i18n.T("flyout.hero.admin_on")
 	}
 	admW := gp.measureTextWidth(admText, FontSizeTimestamp, 400)
-	admRight := card.X + 352
-	gp.drawText(admText, Rect{admRight - admW - 4, r3Y, admW + 4, 16}, FontSizeTimestamp, 400, admCol, gpStringAlignFar)
-	drawIconShield(gp, admRight-admW-12, r3Y+8, 12, admCol, s.Snap.IsAdmin)
+	gp.drawText(admText, Rect{innerR - admW - 2, r3Y, admW + 2, 16}, FontSizeTimestamp, 400, admCol, gpStringAlignFar)
+	drawIconShield(gp, innerR-admW-4-5, r3Y+8, 12, admCol, s.Snap.IsAdmin)
+	rightStart := innerR - admW - 4 - 10
+
+	covText, covIconCol, covTextCol := i18n.T("flyout.hero.covers_off"), ColorTextMuted, ColorTextMuted
+	covOK := false
+	switch {
+	case s.Snap.CoverFallbackIP != "":
+		covText, covIconCol, covTextCol, covOK = i18n.T("flyout.hero.cover_fallback"), ColorBrandGreenHover, ColorBrandGreenHover, true
+	case s.Snap.HasCovers:
+		covText, covIconCol, covTextCol, covOK = i18n.T("flyout.hero.covers_on"), ColorBrandGreen, ColorTextSecondary, true
+	}
+	covW := gp.measureTextWidth(covText, FontSizeTimestamp, 400)
+	covTotal := 12 + 5 + covW
+	covX := leftEnd + (rightStart-leftEnd-covTotal)/2
+	if covX < leftEnd+8 {
+		covX = leftEnd + 8
+	}
+	if covOK {
+		drawIconCheckCircle(gp, covX+6, r3Y+8, 12, covIconCol)
+	} else {
+		drawIconMinusCircle(gp, covX+6, r3Y+8, 12, covIconCol)
+	}
+	gp.drawText(covText, Rect{covX + 17, r3Y, min32(covW+4, rightStart-(covX+17)-6), 16}, FontSizeTimestamp, 400, covTextCol, gpStringAlignNear)
 }
 
 func paintSparkline(gp *gpGraphics, snap Snapshot, box Rect) {
@@ -168,8 +191,8 @@ func paintUpdateCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	if s.Snap.LatestReleaseTag != "" {
 		title = i18n.Tf("flyout.update.title", s.Snap.LatestReleaseTag)
 	}
-	drawIconUpdateArrow(gp, card.X+20, card.Y+topPad+9, 14, ColorBrandGreenHover, true)
-	gp.drawText(title, Rect{card.X + 34, card.Y + topPad, 182, 18}, FontSizeBody, 700, ColorBrandGreenHover, gpStringAlignNear)
+	drawIconUpdateArrowOnBg(gp, card.X+23, card.Y+topPad+9, 14, ColorBrandGreenHover, true, ColorBgUpdateTint)
+	gp.drawText(title, Rect{card.X + 36, card.Y + topPad, 180, 18}, FontSizeBody, 700, ColorBrandGreenHover, gpStringAlignNear)
 	sub, subCol := updateSubtitle(s.Snap)
 	gp.drawText(sub, Rect{card.X + 16, card.Y + topPad + 19, 200, 16}, FontSizeTimestamp, 400, subCol, gpStringAlignNear)
 	paintUpdateActionBtn(gp, s, shiftRect(lay.UpdateApplyBtn, dx, 0))
@@ -221,8 +244,8 @@ func paintPendingCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	gp.fillRoundRect(card, RadiusCard, ColorBgPendingTint)
 	gp.strokeRoundRect(card, RadiusCard, ColorPendingBorder, 1.0)
 
-	drawIconAlertTriangle(gp, card.X+20, card.Y+19, 14, ColorWarnAmber)
-	gp.drawText(i18n.T("flyout.pending.title"), Rect{card.X + 34, card.Y + 10, 204, 18}, FontSizeBody, 700, ColorWarnAmber, gpStringAlignNear)
+	drawIconAlertTriangle(gp, card.X+23, card.Y+19, 14, ColorWarnAmber)
+	gp.drawText(i18n.T("flyout.pending.title"), Rect{card.X + 36, card.Y + 10, 202, 18}, FontSizeBody, 700, ColorWarnAmber, gpStringAlignNear)
 
 	var meta string
 	if s.Snap.PendingPingMs > 0 {
@@ -267,7 +290,8 @@ func paintPrimaryCTA(gp *gpGraphics, s *State, lay Layout, dx float32) {
 		text = i18n.T("flyout.cta.scan")
 	}
 	tw := gp.measureTextWidth(text, FontSizeCTA, 700)
-	startX := r.X + (r.W-(16+8+tw))/2
+	total := 16 + 7 + tw
+	startX := r.X + (r.W-total)/2
 	iconCX := startX + 8
 	iconCY := r.Y + r.H/2
 	switch s.Anim.CTAPhase {
@@ -280,7 +304,7 @@ func paintPrimaryCTA(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	default:
 		drawIconScanRadar(gp, iconCX, iconCY, 16, ColorTextOnAccent)
 	}
-	gp.drawText(text, Rect{startX + 24, r.Y, tw + 4, r.H}, FontSizeCTA, 700, ColorTextOnAccent, gpStringAlignNear)
+	gp.drawText(text, Rect{startX + 23, r.Y, tw + 4, r.H}, FontSizeCTA, 700, ColorTextOnAccent, gpStringAlignNear)
 	drawFocusIfFocused(gp, s, ControlPrimaryCTA, r, RadiusCTA, true)
 }
 
@@ -361,8 +385,7 @@ func paintSecondaryPill(gp *gpGraphics, s *State, id ControlID, base Rect, label
 	hover := s.Anim.HoverAlpha(id)
 	bg := LerpARGB(ColorBgElevated, ColorBgElevatedHover, hover)
 	gp.fillRoundRect(r, RadiusSecondaryPill, bg)
-	tw := gp.measureTextWidth(label, FontSizeBody, 600)
-	startX := r.X + (r.W-(14+6+tw))/2
+	startX, tw := centeredIconLabelX(gp, r, label, 600)
 	fg := LerpARGB(ColorTextSecondary, ColorTextPrimary, hover)
 	drawIconRefresh(gp, startX+7, r.Y+r.H/2, 14, fg)
 	gp.drawText(label, Rect{startX + 20, r.Y, tw + 4, r.H}, FontSizeBody, 600, fg, gpStringAlignNear)
@@ -374,17 +397,34 @@ func paintActivityCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	gp.fillRoundRect(card, RadiusCard, ColorBgCard)
 	gp.strokeRoundRect(card, RadiusCard, ColorBorderSubtle, 1.0)
 
-	gp.drawText(i18n.T("flyout.activity.header"), Rect{card.X + 12, card.Y + 8, 220, 18}, FontSizeSectionCap, 700, ColorTextMuted, gpStringAlignNear)
-
 	logBtn := shiftRect(lay.ActivityOpenLog, dx, 0)
+	gp.drawText(i18n.T("flyout.activity.header"), Rect{card.X + 12, logBtn.Y, 220, logBtn.H}, FontSizeSectionCap, 700, ColorTextMuted, gpStringAlignNear)
+
 	hover := s.Anim.HoverAlpha(ControlOpenLog)
 	logCol := LerpARGB(ColorTextSecondary, ColorTextPrimary, hover)
-	if hover > 0.01 {
-		gp.fillRoundRect(logBtn, RadiusInner, LerpARGB(ColorBgCard, ColorBgElevated, hover))
+	logLabel := i18n.T("flyout.activity.open_log")
+	tw := gp.measureTextWidth(logLabel, FontSizeTimestamp, 600)
+	const (
+		arrowSize float32 = 11
+		arrowVis  float32 = 7 // lucide arrow-up-right ink spans ~6.4px of 11px viewBox
+		arrowGap  float32 = 3
+	)
+	contentW := tw + arrowGap + arrowVis
+	visW := contentW + 16
+	if visW < 46 {
+		visW = 46
 	}
-	gp.drawText(i18n.T("flyout.activity.open_log"), Rect{logBtn.X, logBtn.Y, logBtn.W - 15, logBtn.H}, FontSizeTimestamp, 600, logCol, gpStringAlignFar)
-	drawIconExternalArrow(gp, logBtn.X+logBtn.W-7, logBtn.Y+logBtn.H/2, 11, logCol)
-	drawFocusIfFocused(gp, s, ControlOpenLog, logBtn, RadiusInner, false)
+	if visW > logBtn.W {
+		visW = logBtn.W
+	}
+	pill := Rect{logBtn.X + logBtn.W - visW, logBtn.Y, visW, logBtn.H}
+	if hover > 0.01 {
+		gp.fillRoundRect(pill, RadiusInner, LerpARGB(ColorBgCard, ColorBgElevated, hover))
+	}
+	startX := pill.X + (pill.W-contentW)/2
+	gp.drawText(logLabel, Rect{startX, pill.Y, tw + 4, pill.H}, FontSizeTimestamp, 600, logCol, gpStringAlignNear)
+	drawIconExternalArrow(gp, startX+tw+arrowGap+arrowVis/2, pill.Y+pill.H/2, arrowSize, logCol)
+	drawFocusIfFocused(gp, s, ControlOpenLog, pill, RadiusInner, false)
 
 	events := s.Snap.Events
 	if len(events) == 0 {
@@ -416,7 +456,7 @@ func paintActivityRow(gp *gpGraphics, ev EventItem, row Rect) {
 	default:
 		drawIconCheckCircle(gp, row.X+6, row.Y+row.H/2, 12, ColorBrandGreen)
 	}
-	gp.drawText(ev.Message, Rect{row.X + 20, row.Y, row.W - 64, row.H}, FontSizeBody, 400, msgCol, gpStringAlignNear)
+	gp.drawText(ev.Message, Rect{row.X + 18, row.Y, row.W - 60, row.H}, FontSizeBody, 400, msgCol, gpStringAlignNear)
 	ts := ""
 	if !ev.At.IsZero() {
 		ts = ev.At.Format("15:04")
@@ -559,167 +599,4 @@ func buildServerSubtitle(idx int, srv ServerItem) string {
 		parts = append(parts, i18n.T("flyout.hero.covers_off"))
 	}
 	return strings.Join(parts, " · ")
-}
-
-func paintSettingsTab(gp *gpGraphics, s *State, lay Layout, dx float32) {
-	paintTogglesCard(gp, s, lay, dx)
-	paintSystemCard(gp, s, lay, dx)
-	paintUtilityBar(gp, s, lay, dx)
-}
-
-func paintTogglesCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
-	card := shiftRect(lay.TogglesCard, dx, 0)
-	gp.fillRoundRect(card, RadiusCard, ColorBgCard)
-	gp.strokeRoundRect(card, RadiusCard, ColorBorderSubtle, 1.0)
-
-	ids := [SettingsToggleCount]ControlID{
-		ControlToggleWatchdog, ControlTogglePause, ControlToggleAutoRestart,
-		ControlToggleNotifications, ControlToggleAutostart, ControlToggleAutoUpdate,
-	}
-	labels := [SettingsToggleCount]string{
-		i18n.T("flyout.settings.watchdog"),
-		i18n.T("flyout.settings.pause"),
-		i18n.T("flyout.settings.auto_restart"),
-		i18n.T("flyout.settings.notifications"),
-		i18n.T("flyout.settings.autostart"),
-		i18n.T("flyout.settings.auto_update"),
-	}
-	for i := 0; i < SettingsToggleCount; i++ {
-		rr := shiftRect(lay.ToggleRows[i], dx, 0)
-		hover := s.Anim.HoverAlpha(ids[i])
-		if hover > 0.01 {
-			gp.fillRoundRect(rr, RadiusInner, LerpARGB(ColorBgCard, ColorBgRowHover, hover))
-		}
-		gp.drawText(labels[i], Rect{rr.X + 12, rr.Y, 280, rr.H}, FontSizeBody, 400, ColorTextPrimary, gpStringAlignNear)
-		paintSwitch(gp, s, i, shiftRect(lay.ToggleSwitches[i], dx, 0))
-		if i < SettingsToggleCount-1 {
-			gp.drawLine(card.X+12, rr.Y+rr.H, card.X+card.W-12, rr.Y+rr.H, ColorBorderInner, 1.0, false)
-		}
-		drawFocusIfFocused(gp, s, ids[i], rr.Inset(2, 2), RadiusInner, false)
-	}
-}
-
-func paintSwitch(gp *gpGraphics, s *State, idx int, r Rect) {
-	pos := Clamp01(s.Anim.SwitchPos[idx].Current)
-	trackCol := LerpARGB(ColorBgElevated, ColorBrandGreen, pos)
-	gp.fillRoundRect(r, RadiusToggle, trackCol)
-	if pos < 0.99 {
-		borderA := uint32(math.Round((1 - pos) * 255))
-		borderCol := (borderA << 24) | (ColorBorderControl & 0x00FFFFFF)
-		gp.strokeRoundRect(r, RadiusToggle, borderCol, 1.0)
-	}
-	tw := float32(s.Anim.SwitchSquashWidth(idx))
-	txOff := float32(Lerp(float64(SwitchThumbOffX), float64(SwitchThumbOnX), pos))
-	tx := r.X + txOff - (tw-SwitchThumbSize)/2
-	if tx < r.X+2 {
-		tx = r.X + 2
-	}
-	if tx+tw > r.X+r.W-2 {
-		tx = r.X + r.W - 2 - tw
-	}
-	thumbCol := LerpARGB(ColorTextSecondary, ColorTextOnAccent, pos)
-	gp.fillRoundRect(Rect{tx, r.Y + 3, tw, SwitchThumbSize}, SwitchThumbSize/2, thumbCol)
-}
-
-func centeredIconLabelX(gp *gpGraphics, r Rect, label string, weight int) (float32, float32) {
-	tw := gp.measureTextWidth(label, FontSizeBody, weight)
-	startX := r.X + (r.W-(14+6+tw))/2
-	if minX := r.X + 10; startX < minX {
-		startX = minX
-	}
-	return startX, tw
-}
-
-func paintSystemCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
-	card := shiftRect(lay.SystemCard, dx, 0)
-	gp.fillRoundRect(card, RadiusCard, ColorBgCard)
-	gp.strokeRoundRect(card, RadiusCard, ColorBorderSubtle, 1.0)
-	gp.drawText(i18n.T("flyout.settings.system_header"), Rect{card.X + 12, card.Y + 10, 260, 16}, FontSizeSectionCap, 700, ColorTextMuted, gpStringAlignNear)
-
-	rem := scaleRectCenter(shiftRect(lay.RemoveHostsBtn, dx, 0), s.Anim.PressScale(ControlRemoveHosts))
-	remH := s.Anim.HoverAlpha(ControlRemoveHosts)
-	gp.fillRoundRect(rem, RadiusInner, LerpARGB(ColorBgElevated, ColorBgElevatedHover, remH))
-	remFg := LerpARGB(ColorTextSecondary, ColorTextPrimary, remH)
-	remLbl := i18n.T("flyout.settings.remove_hosts")
-	remX, remW := centeredIconLabelX(gp, rem, remLbl, 600)
-	drawIconTrash(gp, remX+7, rem.Y+rem.H/2, 14, remFg)
-	gp.drawText(remLbl, Rect{remX + 20, rem.Y, min32(remW+4, rem.X+rem.W-(remX+20)-6), rem.H}, FontSizeBody, 600, remFg, gpStringAlignNear)
-	drawFocusIfFocused(gp, s, ControlRemoveHosts, rem, RadiusInner, false)
-
-	res := scaleRectCenter(shiftRect(lay.RestoreHostsBtn, dx, 0), s.Anim.PressScale(ControlRestoreHosts))
-	resH := s.Anim.HoverAlpha(ControlRestoreHosts)
-	gp.fillRoundRect(res, RadiusInner, LerpARGB(ColorBgElevated, ColorBgErrorTint, resH))
-	if resH > 0.01 {
-		bA := uint32(math.Round(resH * 255))
-		gp.strokeRoundRect(res, RadiusInner, (bA<<24)|(ColorErrorRed&0x00FFFFFF), 1.0)
-	}
-	resFg := LerpARGB(ColorTextSecondary, ColorErrorRed, resH)
-	resLbl := i18n.T("flyout.settings.restore_hosts")
-	resX, resW := centeredIconLabelX(gp, res, resLbl, 600)
-	drawIconUndoRestore(gp, resX+7, res.Y+res.H/2, 14, resFg)
-	gp.drawText(resLbl, Rect{resX + 20, res.Y, min32(resW+4, res.X+res.W-(resX+20)-6), res.H}, FontSizeBody, 600, resFg, gpStringAlignNear)
-	drawFocusIfFocused(gp, s, ControlRestoreHosts, res, RadiusInner, false)
-
-	elev := shiftRect(lay.ElevateBtn, dx, 0)
-	if !s.Snap.IsAdmin {
-		elev = scaleRectCenter(elev, s.Anim.PressScale(ControlElevate))
-		eH := s.Anim.HoverAlpha(ControlElevate)
-		gp.fillRoundRect(elev, RadiusInner, LerpARGB(ColorBgPendingTint, 0xFF332816, eH))
-		gp.strokeRoundRect(elev, RadiusInner, ColorPendingBorder, 1.0)
-		eLbl := i18n.T("flyout.settings.elevate")
-		eX, eW := centeredIconLabelX(gp, elev, eLbl, 600)
-		drawIconShield(gp, eX+7, elev.Y+elev.H/2, 14, ColorWarnAmber, false)
-		gp.drawText(eLbl, Rect{eX + 20, elev.Y, min32(eW+4, elev.X+elev.W-(eX+20)-6), elev.H}, FontSizeBody, 600, ColorWarnAmber, gpStringAlignNear)
-		drawFocusIfFocused(gp, s, ControlElevate, elev, RadiusInner, false)
-	} else {
-		gp.fillRoundRect(elev, RadiusInner, ColorAdminRowTint)
-		aLbl := i18n.T("flyout.settings.admin_active")
-		aX, aW := centeredIconLabelX(gp, elev, aLbl, 600)
-		drawIconShield(gp, aX+7, elev.Y+elev.H/2, 14, ColorBrandGreen, true)
-		gp.drawText(aLbl, Rect{aX + 20, elev.Y, min32(aW+4, elev.X+elev.W-(aX+20)-6), elev.H}, FontSizeBody, 600, ColorBrandGreenHover, gpStringAlignNear)
-	}
-}
-
-func paintUtilityBar(gp *gpGraphics, s *State, lay Layout, dx float32) {
-	items := []struct {
-		id     ControlID
-		rect   Rect
-		label  string
-		kind   int
-		danger bool
-	}{
-		{ControlUtilFolder, lay.UtilFolderBtn, i18n.T("flyout.settings.folder"), 0, false},
-		{ControlUtilLog, lay.UtilLogBtn, i18n.T("flyout.settings.log"), 1, false},
-		{ControlUtilUpdate, lay.UtilUpdateBtn, i18n.T("flyout.settings.update"), 2, false},
-		{ControlUtilQuit, lay.UtilQuitBtn, i18n.T("flyout.settings.quit"), 3, true},
-	}
-	hasUpd := s.Snap.LatestReleaseTag != ""
-	for _, it := range items {
-		r := scaleRectCenter(shiftRect(it.rect, dx, 0), s.Anim.PressScale(it.id))
-		hover := s.Anim.HoverAlpha(it.id)
-		bg := ColorBgCard
-		fg := ColorTextSecondary
-		if it.danger {
-			bg = LerpARGB(ColorBgCard, ColorBgErrorTint, hover)
-			fg = LerpARGB(ColorTextSecondary, ColorErrorRed, hover)
-		} else {
-			bg = LerpARGB(ColorBgCard, ColorBgElevated, hover)
-			fg = LerpARGB(ColorTextSecondary, ColorTextPrimary, hover)
-		}
-		gp.fillRoundRect(r, RadiusInner, bg)
-		gp.strokeRoundRect(r, RadiusInner, ColorBorderSubtle, 1.0)
-		cx, cy := r.X+r.W/2, r.Y+13
-		switch it.kind {
-		case 0:
-			drawIconFolder(gp, cx, cy, 14, fg)
-		case 1:
-			drawIconFileLog(gp, cx, cy, 14, fg)
-		case 2:
-			drawIconUpdateArrow(gp, cx, cy, 14, fg, hasUpd)
-		case 3:
-			drawIconPowerQuit(gp, cx, cy, 14, fg)
-		}
-		gp.drawText(it.label, Rect{r.X + 2, r.Y + 21, r.W - 4, 16}, FontSizeTimestamp, 600, fg, gpStringAlignCenter)
-		drawFocusIfFocused(gp, s, it.id, r, RadiusInner, false)
-	}
 }

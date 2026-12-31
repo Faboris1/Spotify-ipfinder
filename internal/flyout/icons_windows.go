@@ -228,10 +228,14 @@ func drawIconFileLog(gp *gpGraphics, cx, cy, size float32, argb uint32) {
 }
 
 func drawIconUpdateArrow(gp *gpGraphics, cx, cy, size float32, argb uint32, hasUpdate bool) {
+	drawIconUpdateArrowOnBg(gp, cx, cy, size, argb, hasUpdate, ColorBgCard)
+}
+
+func drawIconUpdateArrowOnBg(gp *gpGraphics, cx, cy, size float32, argb uint32, hasUpdate bool, haloBg uint32) {
 	drawLucideIcon(gp, lucideCloudDownload, cx, cy, size, argb)
 	if hasUpdate {
 		g := newIconGrid(gp, cx, cy, size)
-		g.fillCircle(20.5, 4.0, 4.2, ColorBgCard)
+		g.fillCircle(20.5, 4.0, 4.2, haloBg)
 		g.fillCircle(20.5, 4.0, 3.0, ColorWarnAmber)
 	}
 }

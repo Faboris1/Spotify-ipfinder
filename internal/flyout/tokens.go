@@ -36,6 +36,9 @@ const (
 	ColorWarnAmber       uint32 = 0xFFF59E0B
 	ColorWarnAmberHover  uint32 = 0xFFFBBF24
 	ColorErrorRed        uint32 = 0xFFF15E6C
+	ColorUtilQuitFg      uint32 = 0xFFD9727B // 5.38:1 on ColorBgErrorTint.
+	ColorUtilQuitHoverBg uint32 = 0xFF341A1D // ColorErrorRed is 5.00:1 here.
+	ColorUtilQuitBorder  uint32 = 0x66F15E6C
 
 	ColorFocusRing        uint32 = 0xFF1ED760
 	ColorFocusRingOnGreen uint32 = 0xFFFFFFFF
@@ -87,6 +90,19 @@ const (
 	SwitchThumbSize     float32 = 14
 	SwitchThumbOffX     float32 = 3
 	SwitchThumbOnX      float32 = 19
+
+	UtilBarY          float32 = 494
+	UtilBarHeight     float32 = 38
+	UtilBarRadius     float32 = 19
+	UtilDockGap       float32 = 8
+	UtilDividerHeight float32 = 18
+	UtilFolderW       float32 = 82
+	UtilLogW          float32 = 92
+	UtilUpdateW       float32 = 102
+	UtilQuitW         float32 = 84
+	UtilIconSize      float32 = 14
+	UtilIconGap       float32 = 5
+	UtilMinPadX       float32 = 8
 
 	MaxSparklineSamples = 18
 )

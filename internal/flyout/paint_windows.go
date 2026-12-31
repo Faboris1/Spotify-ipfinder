@@ -253,10 +253,10 @@ func paintTabWithBadge(gp *gpGraphics, tr Rect, label string, count int, fg uint
 	if bw < 18 {
 		bw = 18
 	}
-	gap := float32(5)
+	gap := float32(6)
 	total := lw + gap + bw
 	startX := tr.X + (tr.W-total)/2
-	gp.drawText(label, Rect{startX, tr.Y, lw + 2, tr.H}, FontSizeTab, weight, fg, gpStringAlignNear)
+	gp.drawText(label, Rect{startX, tr.Y, lw + 4, tr.H}, FontSizeTab, weight, fg, gpStringAlignNear)
 	badgeBg := ColorBgElevated
 	badgeFg := ColorTextSecondary
 	if active {

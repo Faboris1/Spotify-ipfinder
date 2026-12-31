@@ -106,6 +106,7 @@ type Layout struct {
 	RemoveHostsBtn  Rect
 	RestoreHostsBtn Rect
 	ElevateBtn      Rect
+	UtilDock        Rect
 	UtilFolderBtn   Rect
 	UtilLogBtn      Rect
 	UtilUpdateBtn   Rect
@@ -200,7 +201,7 @@ func layoutOverviewNormal(l *Layout) {
 	l.RestartSpotifyBtn = Rect{204, 322, 180, 36}
 	l.RestartSpotifyHit = Rect{204, 320, 180, 40}
 	l.ActivityCard = Rect{OuterMargin, 370, ContentWidth, 162}
-	l.ActivityOpenLog = Rect{304, 374, 68, 24}
+	l.ActivityOpenLog = Rect{296, 374, 76, 24}
 	l.ActivityRowCount = 3
 	l.ActivityRows[0] = Rect{28, 406, 344, 36}
 	l.ActivityRows[1] = Rect{28, 444, 344, 36}
@@ -225,7 +226,7 @@ func layoutOverviewSingleBanner(l *Layout, isUpdate bool) {
 	l.RestartSpotifyBtn = Rect{204, 354, 180, 36}
 	l.RestartSpotifyHit = Rect{204, 352, 180, 40}
 	l.ActivityCard = Rect{OuterMargin, 398, ContentWidth, 134}
-	l.ActivityOpenLog = Rect{304, 402, 68, 24}
+	l.ActivityOpenLog = Rect{296, 402, 76, 24}
 	l.ActivityRowCount = 2
 	l.ActivityRows[0] = Rect{28, 436, 344, 38}
 	l.ActivityRows[1] = Rect{28, 478, 344, 38}
@@ -244,7 +245,7 @@ func layoutOverviewBothBanners(l *Layout) {
 	l.RestartSpotifyBtn = Rect{204, 382, 180, 34}
 	l.RestartSpotifyHit = Rect{204, 381, 180, 36}
 	l.ActivityCard = Rect{OuterMargin, 422, ContentWidth, 110}
-	l.ActivityOpenLog = Rect{304, 426, 68, 24}
+	l.ActivityOpenLog = Rect{296, 426, 76, 24}
 	l.ActivityRowCount = 2
 	l.ActivityRows[0] = Rect{28, 456, 344, 30}
 	l.ActivityRows[1] = Rect{28, 490, 344, 30}
@@ -368,10 +369,11 @@ func layoutSettings(l *Layout, snap Snapshot) {
 		l.Hits = append(l.Hits, HitTarget{ID: ControlElevate, Rect: l.ElevateBtn, VisualRect: l.ElevateBtn, ServerIndex: -1})
 	}
 
-	l.UtilFolderBtn = Rect{16, 486, 88, 46}
-	l.UtilLogBtn = Rect{110, 486, 86, 46}
-	l.UtilUpdateBtn = Rect{202, 486, 102, 46}
-	l.UtilQuitBtn = Rect{310, 486, 74, 46}
+	l.UtilDock = Rect{OuterMargin, UtilBarY, UtilFolderW + UtilLogW + UtilUpdateW, UtilBarHeight}
+	l.UtilFolderBtn = Rect{OuterMargin, UtilBarY, UtilFolderW, UtilBarHeight}
+	l.UtilLogBtn = Rect{l.UtilFolderBtn.X + UtilFolderW, UtilBarY, UtilLogW, UtilBarHeight}
+	l.UtilUpdateBtn = Rect{l.UtilLogBtn.X + UtilLogW, UtilBarY, UtilUpdateW, UtilBarHeight}
+	l.UtilQuitBtn = Rect{l.UtilDock.X + l.UtilDock.W + UtilDockGap, UtilBarY, UtilQuitW, UtilBarHeight}
 	l.Hits = append(l.Hits,
 		HitTarget{ID: ControlUtilFolder, Rect: l.UtilFolderBtn, VisualRect: l.UtilFolderBtn, ServerIndex: -1},
 		HitTarget{ID: ControlUtilLog, Rect: l.UtilLogBtn, VisualRect: l.UtilLogBtn, ServerIndex: -1},
