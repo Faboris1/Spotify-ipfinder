@@ -6,5 +6,6 @@
 *.md text eol=lf
 *.mod text eol=lf
 *.png binary
+*.ttf binary
 *.exe binary
 *.zip binary

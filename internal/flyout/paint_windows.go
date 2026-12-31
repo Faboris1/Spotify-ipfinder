@@ -147,7 +147,7 @@ func paintHeader(gp *gpGraphics, s *State, lay Layout) {
 		drawIconStatusEmblem(gp, lay.StatusEmblem, brandStatusForState(s.Snap.State))
 	}
 
-	gp.drawText("Spotify-ipfinder", lay.BrandTitle, FontSizeBrandTitle, 700, ColorTextPrimary, gpStringAlignNear)
+	gp.drawBrandWordmark(lay.BrandTitle)
 	paintVersionPill(gp, s, lay)
 	paintLangPill(gp, s, lay)
 	paintCloseButton(gp, s, lay)

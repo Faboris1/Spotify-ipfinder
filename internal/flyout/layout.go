@@ -133,7 +133,7 @@ func layoutChrome(l *Layout, tab Tab) {
 	l.Window = Rect{0, 0, LogicalWidth, LogicalHeight}
 	l.Header = Rect{0, 0, LogicalWidth, HeaderHeight}
 	l.StatusEmblem = Rect{16, 14, 28, 28}
-	l.BrandTitle = Rect{52, 19, 186, 18}
+	l.BrandTitle = Rect{52, 14, 190, 28}
 
 	l.VersionPill = Rect{248, 16, 52, 24}
 	l.VersionHit = Rect{246, 10, 56, 36}

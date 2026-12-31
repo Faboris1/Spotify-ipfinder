@@ -111,7 +111,7 @@ const (
 // Typography sizes in logical pixels (GDI+ UnitPixel).
 const (
 	FontSizeHeroIP      float32 = 20
-	FontSizeBrandTitle  float32 = 14
+	FontSizeBrandTitle  float32 = 16.5
 	FontSizeLatencyHero float32 = 14
 	FontSizeCTA         float32 = 13
 	FontSizeTab         float32 = 13
