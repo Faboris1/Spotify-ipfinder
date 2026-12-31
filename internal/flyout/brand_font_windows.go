@@ -28,7 +28,6 @@ var (
 )
 
 const (
-	gpTextRenderingAntiAliasGridFit          = 3
 	gpStringFormatFlagsMeasureTrailingSpaces = 0x00000800
 
 	brandWordmarkPart1             = "Spotify "
@@ -178,7 +177,6 @@ func (gp *gpGraphics) drawBrandWordmark(r Rect) {
 	defer procGdipDeleteStringFormat.Call(sf)
 
 	procGdipSetTextRenderingHint.Call(gp.g, gpTextRenderingAntiAliasGridFit)
-	defer procGdipSetTextRenderingHint.Call(gp.g, gpTextRenderingClearTypeGridFit)
 
 	nr := Rect{X: r.X, Y: r.Y + brandWordmarkOpticalDY, W: r.W, H: r.H}
 	spotifyW := gp.measureTypoLogicalWidth(brandWordmarkPart1, font, sf, nr.W, nr.H)

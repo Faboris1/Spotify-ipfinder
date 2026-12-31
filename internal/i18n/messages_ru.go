@@ -232,7 +232,7 @@ var messagesRU = map[string]string{
 	"flyout.settings.auto_update":   "Автопроверка обновлений",
 	"flyout.update.title":           "Доступна %s",
 	"flyout.update.subtitle":        "Новая версия на GitHub",
-	"flyout.update.btn":             "Обновить программу",
+	"flyout.update.btn":             "Обновить",
 	"flyout.update.checking":        "Проверка релиза…",
 	"flyout.update.downloading":     "Скачивание %d%%…",
 	"flyout.update.verifying":       "Проверка SHA-256…",

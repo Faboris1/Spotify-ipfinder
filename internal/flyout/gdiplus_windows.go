@@ -79,7 +79,7 @@ const (
 	gpSmoothingAntiAlias            = 4
 	gpPixelOffsetModeHighQuality    = 4
 	gpCompositingQualityHighQuality = 2
-	gpTextRenderingClearTypeGridFit = 5
+	gpTextRenderingAntiAliasGridFit = 3
 	gpFillModeAlternate             = 0
 	gpWrapModeTileFlipXY            = 3
 	gpLineCapRound                  = 2
@@ -224,7 +224,7 @@ func newGPGraphics(hdc uintptr, scale float64) (*gpGraphics, error) {
 	procGdipSetSmoothingMode.Call(g, gpSmoothingAntiAlias)
 	procGdipSetPixelOffsetMode.Call(g, gpPixelOffsetModeHighQuality)
 	procGdipSetCompositingQuality.Call(g, gpCompositingQualityHighQuality)
-	procGdipSetTextRenderingHint.Call(g, gpTextRenderingClearTypeGridFit)
+	procGdipSetTextRenderingHint.Call(g, gpTextRenderingAntiAliasGridFit)
 	return &gpGraphics{
 		hdc:      hdc,
 		g:        g,
@@ -533,6 +533,13 @@ func (gp *gpGraphics) getFont(size float32, weight int) uintptr {
 }
 
 func (gp *gpGraphics) createFont(px float32, weight int) uintptr {
+	if f := createEmbeddedUIFont(px, weight); f != 0 {
+		return f
+	}
+	return gp.createFallbackFont(px, weight)
+}
+
+func (gp *gpGraphics) createFallbackFont(px float32, weight int) uintptr {
 	primary, semi := resolveFontFaces()
 	face := primary
 	if weight >= 600 && weight < 700 && semi != "" {
