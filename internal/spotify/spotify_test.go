@@ -73,11 +73,17 @@ func TestFindExecutableIn(t *testing.T) {
 
 func TestTaskkillPathFromDir(t *testing.T) {
 	t.Parallel()
-	if got := taskkillPathFromDir(`C:\Windows\System32`); got != filepath.Join(`C:\Windows`, "System32", "taskkill.exe") {
+	if got := taskkillPathFromDir(`C:\Windows\System32`); got != `C:\Windows\System32\taskkill.exe` {
 		t.Errorf("taskkillPathFromDir = %q", got)
 	}
-	if got := taskkillPathFromDir(`D:\Win\System32`); got != filepath.Join(`D:\Win`, "System32", "taskkill.exe") {
+	if got := taskkillPathFromDir(`C:\Windows\System32\`); got != `C:\Windows\System32\taskkill.exe` {
+		t.Errorf("taskkillPathFromDir trailing slash = %q", got)
+	}
+	if got := taskkillPathFromDir(`D:\Win\System32`); got != `D:\Win\System32\taskkill.exe` {
 		t.Errorf("taskkillPathFromDir custom = %q", got)
+	}
+	if got := taskkillPathFromDir(""); got != "taskkill.exe" {
+		t.Errorf("taskkillPathFromDir empty = %q", got)
 	}
 }
 

@@ -232,6 +232,7 @@ type trayAdapter struct {
 	updateWakeCh          chan struct{}
 	updatePollCfg         updatePollConfig
 	updatePollMu          sync.Mutex
+	updatePollInFlight    bool
 	lastUpdateCheckFailed bool
 	lastUpdateCheckAt     time.Time
 	rateLimitedUntil      time.Time

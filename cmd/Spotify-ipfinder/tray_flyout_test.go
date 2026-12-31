@@ -793,7 +793,23 @@ func TestTrayAutoUpdatePollerAndWakeTriggers(t *testing.T) {
 		}
 		a.spawn(a.runAutoUpdateLoop)
 
+		waitPollRecorded := func(want time.Time) {
+			t.Helper()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				a.updatePollMu.Lock()
+				done := !a.updatePollInFlight && a.lastUpdateCheckAt.Equal(want)
+				a.updatePollMu.Unlock()
+				if done {
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for auto-update poll timestamp %v", want)
+		}
+
 		// Toggle ON wakes immediately.
+		t0 := now
 		a.ToggleAutoUpdate()
 		select {
 		case n := <-checked:
@@ -803,12 +819,21 @@ func TestTrayAutoUpdatePollerAndWakeTriggers(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("ToggleAutoUpdate ON did not wake update poller")
 		}
+		waitPollRecorded(t0)
+
+		// In-flight poll suppresses redundant stale wakes.
+		a.setUpdatePollInFlight(true)
+		if a.shouldWakeForStaleUpdate(a.svc.Snapshot(), t0.Add(6*time.Minute), 5*time.Minute) {
+			t.Fatal("shouldWakeForStaleUpdate must return false while a poll is in flight")
+		}
+		a.setUpdatePollInFlight(false)
 
 		// Fresh (<5m) OnShown must NOT wake.
 		a.onFlyoutShown()
 		// Advance clock past 5m -> OnShown MUST wake!
 		nowMu.Lock()
 		now = now.Add(6 * time.Minute)
+		t1 := now
 		nowMu.Unlock()
 		a.onFlyoutShown()
 		select {
@@ -819,10 +844,12 @@ func TestTrayAutoUpdatePollerAndWakeTriggers(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("stale OnShown did not wake update poller")
 		}
+		waitPollRecorded(t1)
 
 		// Advance clock past 5m -> coalesced OnPowerResume wakes once after settle delay.
 		nowMu.Lock()
 		now = now.Add(6 * time.Minute)
+		t2 := now
 		nowMu.Unlock()
 		a.onPowerResume()
 		a.onPowerResume()
@@ -834,6 +861,7 @@ func TestTrayAutoUpdatePollerAndWakeTriggers(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("stale OnPowerResume did not wake update poller")
 		}
+		waitPollRecorded(t2)
 
 		cancel()
 		wd.Stop()

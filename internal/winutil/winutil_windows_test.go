@@ -127,17 +127,58 @@ func TestEnsureAdminOwnedDir_BehaviorAndSeams(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !isTrustedOwnerSID(adminSID, adminSID, systemSID) {
+	builtinAdminSID := localBuiltinAdminSID()
+	if builtinAdminSID == nil || !strings.HasSuffix(builtinAdminSID.String(), "-500") {
+		t.Fatalf("localBuiltinAdminSID = %v; want local machine RID -500 SID", builtinAdminSID)
+	}
+	domainSID, err := localAccountDomainSID()
+	if err != nil || domainSID == nil {
+		t.Fatalf("localAccountDomainSID = (%v, %v); want valid domain SID", domainSID, err)
+	}
+	localUserSID, err := windows.StringToSid(domainSID.String() + "-1001")
+	if err != nil {
+		t.Fatalf("StringToSid(local -1001): %v", err)
+	}
+	foreignAdminSID, err := windows.StringToSid("S-1-5-21-1111111111-2222222222-3333333333-500")
+	if err != nil {
+		t.Fatalf("StringToSid(foreign -500): %v", err)
+	}
+
+	if !isTrustedOwnerSID(adminSID, adminSID, systemSID, builtinAdminSID) {
 		t.Error("adminSID should be trusted")
 	}
-	if !isTrustedOwnerSID(systemSID, adminSID, systemSID) {
+	if !isTrustedOwnerSID(systemSID, adminSID, systemSID, builtinAdminSID) {
 		t.Error("systemSID should be trusted")
 	}
-	if isTrustedOwnerSID(usersSID, adminSID, systemSID) {
+	if !isTrustedOwnerSID(builtinAdminSID, adminSID, systemSID, builtinAdminSID) {
+		t.Error("local built-in Administrator SID (-500) should be trusted")
+	}
+	if isTrustedOwnerSID(builtinAdminSID, adminSID, systemSID, nil) {
+		t.Error("built-in Administrator SID must NOT be trusted when local SID resolution fails (fail closed)")
+	}
+	if isTrustedOwnerSID(localUserSID, adminSID, systemSID, builtinAdminSID) {
+		t.Error("local non-admin user SID (-1001) must NOT be trusted")
+	}
+	if isTrustedOwnerSID(foreignAdminSID, adminSID, systemSID, builtinAdminSID) {
+		t.Error("foreign domain -500 SID must NOT be trusted")
+	}
+	if isTrustedOwnerSID(usersSID, adminSID, systemSID, builtinAdminSID) {
 		t.Error("usersSID must NOT be trusted")
 	}
-	if isTrustedOwnerSID(nil, adminSID, systemSID) {
+	if isTrustedOwnerSID(nil, adminSID, systemSID, builtinAdminSID) {
 		t.Error("nil SID must NOT be trusted")
+	}
+
+	// Verify localBuiltinAdminSIDWith error propagation.
+	boom := errors.New("lsa error")
+	if _, err := localBuiltinAdminSIDWith(func() (*windows.SID, error) { return nil, boom }, windows.CreateWellKnownDomainSid); !errors.Is(err, boom) {
+		t.Errorf("localBuiltinAdminSIDWith(domain err) = %v; want boom", err)
+	}
+	if _, err := localBuiltinAdminSIDWith(
+		func() (*windows.SID, error) { return domainSID, nil },
+		func(windows.WELL_KNOWN_SID_TYPE, *windows.SID) (*windows.SID, error) { return nil, boom },
+	); !errors.Is(err, boom) {
+		t.Errorf("localBuiltinAdminSIDWith(create err) = %v; want boom", err)
 	}
 
 	// Test injected seam for elevated success, pre-existing untrusted owner, and mkdir error.

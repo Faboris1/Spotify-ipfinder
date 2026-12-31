@@ -1148,11 +1148,19 @@ func TestWindowOnShownPrevFgConfirmDepthAndUpdateStates(t *testing.T) {
 		t.Fatalf("Show while visible overwrote prevFg: got %#x", w.prevFg)
 	}
 
-	// stepTimer keeps timer alive while update is busy ("checking").
+	// stepTimer keeps timer alive while update is busy ("checking") when animations are enabled,
+	// and stops the timer when ReducedMotion is active (e.g. headless Windows Server runners).
+	w.state.SetReducedMotion(false)
 	w.stepTimer(0.016)
 	if !w.timerRunning {
-		t.Fatal("expected animation timer running during UpdateState=checking")
+		t.Fatal("expected animation timer running during UpdateState=checking with ReducedMotion=false")
 	}
+	w.state.SetReducedMotion(true)
+	w.stepTimer(0.016)
+	if w.timerRunning {
+		t.Fatal("expected animation timer stopped during UpdateState=checking with ReducedMotion=true")
+	}
+	w.state.SetReducedMotion(false)
 
 	// confirmDepth ignores mouse/keyboard clicks and WA_INACTIVE hide.
 	w.confirmDepth = 1

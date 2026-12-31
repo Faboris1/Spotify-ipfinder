@@ -14,16 +14,43 @@ import (
 )
 
 var (
-	kernel32                = windows.NewLazySystemDLL("kernel32.dll")
-	procGetOEMCP            = kernel32.NewProc("GetOEMCP")
-	procMultiByteToWideChar = kernel32.NewProc("MultiByteToWideChar")
+	kernel32                      = windows.NewLazySystemDLL("kernel32.dll")
+	procGetOEMCP                  = kernel32.NewProc("GetOEMCP")
+	procMultiByteToWideChar       = kernel32.NewProc("MultiByteToWideChar")
+	advapi32                      = windows.NewLazySystemDLL("advapi32.dll")
+	procLsaOpenPolicy             = advapi32.NewProc("LsaOpenPolicy")
+	procLsaQueryInformationPolicy = advapi32.NewProc("LsaQueryInformationPolicy")
+	procLsaFreeMemory             = advapi32.NewProc("LsaFreeMemory")
+	procLsaClose                  = advapi32.NewProc("LsaClose")
 )
 
 const (
-	adminOnlyDirSDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-	adminUserROSDDL  = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)"
-	shareAll         = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	adminOnlyDirSDDL               = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+	adminUserROSDDL                = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)"
+	shareAll                       = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	policyViewLocalInfo            = 0x00000001
+	policyAccountDomainInformation = 5
 )
+
+type lsaObjectAttributes struct {
+	length                   uint32
+	rootDirectory            uintptr
+	objectName               uintptr
+	attributes               uint32
+	securityDescriptor       uintptr
+	securityQualityOfService uintptr
+}
+
+type lsaUnicodeString struct {
+	length        uint16
+	maximumLength uint16
+	buffer        uintptr
+}
+
+type policyAccountDomainInfo struct {
+	domainName lsaUnicodeString
+	domainSID  *windows.SID
+}
 
 // EnableSafeDLLSearch restricts default DLL loading to System32.
 func EnableSafeDLLSearch() error {
@@ -256,6 +283,44 @@ func setAdminOwnerAndProtectedDACL(h windows.Handle, path, sddl string, setSecIn
 	return nil
 }
 
+func localAccountDomainSID() (*windows.SID, error) {
+	var policy uintptr
+	oa := lsaObjectAttributes{length: uint32(unsafe.Sizeof(lsaObjectAttributes{}))}
+	if status, _, _ := procLsaOpenPolicy.Call(0, uintptr(unsafe.Pointer(&oa)), policyViewLocalInfo, uintptr(unsafe.Pointer(&policy))); uint32(status) != 0 || policy == 0 {
+		return nil, fmt.Errorf("LsaOpenPolicy: status %#x", uint32(status))
+	}
+	defer func() { _, _, _ = procLsaClose.Call(policy) }()
+
+	var info *policyAccountDomainInfo
+	if status, _, _ := procLsaQueryInformationPolicy.Call(policy, policyAccountDomainInformation, uintptr(unsafe.Pointer(&info))); uint32(status) != 0 || info == nil {
+		return nil, fmt.Errorf("LsaQueryInformationPolicy: status %#x", uint32(status))
+	}
+	defer func() { _, _, _ = procLsaFreeMemory.Call(uintptr(unsafe.Pointer(info))) }()
+	if info.domainSID == nil {
+		return nil, errors.New("local account domain SID is nil")
+	}
+	return info.domainSID.Copy()
+}
+
+func localBuiltinAdminSID() *windows.SID {
+	sid, err := localBuiltinAdminSIDWith(localAccountDomainSID, windows.CreateWellKnownDomainSid)
+	if err != nil {
+		return nil
+	}
+	return sid
+}
+
+func localBuiltinAdminSIDWith(
+	getDomainSID func() (*windows.SID, error),
+	createDomainSID func(windows.WELL_KNOWN_SID_TYPE, *windows.SID) (*windows.SID, error),
+) (*windows.SID, error) {
+	domainSID, err := getDomainSID()
+	if err != nil || domainSID == nil {
+		return nil, fmt.Errorf("resolve local account domain SID: %w", err)
+	}
+	return createDomainSID(windows.WinAccountAdministratorSid, domainSID)
+}
+
 func verifyHandleOwner(h windows.Handle, path string) error {
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
@@ -273,21 +338,26 @@ func verifyHandleOwner(h windows.Handle, path string) error {
 	if err != nil {
 		return fmt.Errorf("create SYSTEM SID: %w", err)
 	}
-	if !isTrustedOwnerSID(owner, adminSID, systemSID) {
+	builtinAdminSID := localBuiltinAdminSID()
+	if !isTrustedOwnerSID(owner, adminSID, systemSID, builtinAdminSID) {
 		return fmt.Errorf("%q owner %v: %w", path, owner, ErrUntrustedOwner)
 	}
 	return nil
 }
 
-func isTrustedOwnerSID(owner, adminSID, systemSID *windows.SID) bool {
+func isTrustedOwnerSID(owner, adminSID, systemSID, builtinAdminSID *windows.SID) bool {
 	if owner == nil {
 		return false
 	}
-	return owner.Equals(adminSID) || owner.Equals(systemSID)
+	if owner.Equals(adminSID) || owner.Equals(systemSID) {
+		return true
+	}
+	return builtinAdminSID != nil && owner.Equals(builtinAdminSID)
 }
 
 // VerifyAdminOwnedFile verifies path is a regular non-reparse file with clean
-// ancestors and an owner SID of BUILTIN\Administrators or NT AUTHORITY\SYSTEM.
+// ancestors and an owner SID of BUILTIN\Administrators, NT AUTHORITY\SYSTEM, or
+// the local machine's built-in Administrator account (RID -500).
 func VerifyAdminOwnedFile(path string) error {
 	clean, err := cleanNonEmptyPath(path)
 	if err != nil {

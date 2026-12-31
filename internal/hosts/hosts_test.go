@@ -904,11 +904,17 @@ func TestRemoveManaged_EmptyAllManagedAndCRLF(t *testing.T) {
 func TestWindowsPathsAndFlushDNSWith(t *testing.T) {
 	t.Parallel()
 
-	if got := windowsHostsPathFromDir(`C:\Windows\System32`); got != filepath.Join(`C:\Windows`, "System32", "drivers", "etc", "hosts") {
+	if got := windowsHostsPathFromDir(`C:\Windows\System32`); got != `C:\Windows\System32\drivers\etc\hosts` {
 		t.Errorf("windowsHostsPathFromDir = %q", got)
 	}
-	if got := ipconfigPathFromDir(`D:\Win\System32`); got != filepath.Join(`D:\Win`, "System32", "ipconfig.exe") {
+	if got := windowsHostsPathFromDir(`C:\Windows\System32\`); got != `C:\Windows\System32\drivers\etc\hosts` {
+		t.Errorf("windowsHostsPathFromDir trailing slash = %q", got)
+	}
+	if got := ipconfigPathFromDir(`D:\Win\System32`); got != `D:\Win\System32\ipconfig.exe` {
 		t.Errorf("ipconfigPathFromDir = %q", got)
+	}
+	if got := ipconfigPathFromDir(""); got != "ipconfig.exe" {
+		t.Errorf("ipconfigPathFromDir empty = %q", got)
 	}
 
 	t.Run("flushDNSWith success", func(t *testing.T) {
