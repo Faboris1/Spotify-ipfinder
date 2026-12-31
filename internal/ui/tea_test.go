@@ -76,6 +76,18 @@ func TestStepModelLifecycle(t *testing.T) {
 	if cmd != nil || next.(stepModel).frame != 1 {
 		t.Errorf("tick after finish should be ignored")
 	}
+
+	// Atomic monotonic progress state read on stepTickMsg.
+	var ps stepProgressState
+	ma := newStepModel(Theme{Color: false}, "Атомик")
+	ma.progress = &ps
+	ps.update(3, 10, "step1")
+	ps.update(1, 5, "") // must not regress
+	next, cmd = ma.Update(stepTickMsg(time.Now()))
+	ma = next.(stepModel)
+	if cmd == nil || ma.done != 3 || ma.total != 10 || ma.detail != "step1" {
+		t.Errorf("atomic tick got done=%d total=%d detail=%q cmd=%v", ma.done, ma.total, ma.detail, cmd)
+	}
 }
 
 func TestStepModelFailureAndPlain(t *testing.T) {
@@ -138,7 +150,6 @@ func TestRunStepNonAnimatedAndAnimated(t *testing.T) {
 		buf := &syncBuffer{}
 		err := RunStep(context.Background(), buf, Theme{Color: true, Animate: true}, "Доступность", func(_ context.Context, rep StepReporter) (StepOutcome, error) {
 			rep.Update(5, 10, "3 живых")
-			time.Sleep(30 * time.Millisecond)
 			rep.Update(10, 10, "5 живых")
 			return StepOutcome{Summary: "5 живых", Elapsed: "0.1s"}, nil
 		})
@@ -295,6 +306,26 @@ func TestSelectModelNavigationAndHotkeys(t *testing.T) {
 	// RunSelectIP with empty rows returns ErrCancelled immediately.
 	if _, err := RunSelectIP(context.Background(), strings.NewReader(""), &bytes.Buffer{}, Theme{}, nil, 15); !errors.Is(err, ErrCancelled) {
 		t.Errorf("RunSelectIP empty err = %v; want ErrCancelled", err)
+	}
+
+	// WindowSizeMsg viewport windowing clamps visible rows and scrolls with cursor.
+	mv := newSelectModel(Theme{Color: false}, rows, 15)
+	next, _ = mv.Update(tea.WindowSizeMsg{Width: 80, Height: 10}) // maxVisible = 3
+	mv = next.(selectModel)
+	if mv.maxVisibleRows() != 3 || mv.offset != 0 {
+		t.Fatalf("viewport init maxVisible=%d offset=%d", mv.maxVisibleRows(), mv.offset)
+	}
+	for range 4 {
+		next, _ = mv.Update(keyType(tea.KeyDown))
+		mv = next.(selectModel)
+	}
+	if mv.cursor != 4 || mv.offset != 2 {
+		t.Fatalf("after 4 downs: cursor=%d offset=%d, want 4/2", mv.cursor, mv.offset)
+	}
+	viewSlice := mv.View()
+	assertWidth64(t, "select_viewport", viewSlice)
+	if strings.Contains(viewSlice, "104.199.65.1") || !strings.Contains(viewSlice, "10.0.0.5") {
+		t.Errorf("expected viewport to scroll past row 0 and show row 4:\n%s", viewSlice)
 	}
 }
 

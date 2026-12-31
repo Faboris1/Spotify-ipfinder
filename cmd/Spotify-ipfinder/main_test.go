@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	appcfg "github.com/Faboris1/Spotify-ipfinder/internal/config"
 	"github.com/Faboris1/Spotify-ipfinder/internal/doctor"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
@@ -22,6 +25,55 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 	"github.com/Faboris1/Spotify-ipfinder/internal/ui"
 )
+
+func defaultDeps(cfg config) deps {
+	return defaultDepsWithConfig(cfg, appcfg.Default().Normalize(), resolveBaseDir(), nil)
+}
+
+func parseFlags(args []string, stderr io.Writer) (config, error) {
+	cfg, _, err := parseFlagsWithExplicit(args, stderr)
+	return cfg, err
+}
+
+func parseFlagsWithExplicit(args []string, stderr io.Writer) (config, map[string]bool, error) {
+	cfg, explicit, err := parseFlagsRaw(args, stderr)
+	if err != nil {
+		return config{}, nil, err
+	}
+	if err := validateMinPass(cfg); err != nil {
+		return config{}, nil, err
+	}
+	return cfg, explicit, nil
+}
+
+func runWithConfig(ctx context.Context, cfg config, d deps) (int, bool) {
+	return runWithAppConfig(ctx, cfg, nil, appcfg.Default().Normalize(), d)
+}
+
+func run(ctx context.Context, args []string, d deps) int {
+	cfg, explicit, err := parseFlagsWithExplicit(args, d.stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprint(d.stderr, i18n.Tf("cli.err.params", err))
+		return 2
+	}
+	code, _ := runWithAppConfig(ctx, cfg, explicit, appcfg.Default().Normalize(), d)
+	return code
+}
+
+type cancelOnRead struct {
+	started chan struct{}
+	once    sync.Once
+	block   <-chan struct{}
+}
+
+func (r *cancelOnRead) Read([]byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	<-r.block
+	return 0, io.EOF
+}
 
 type errReader struct{ err error }
 
@@ -37,15 +89,16 @@ func newTestDeps(t *testing.T) (deps, *bytes.Buffer, *bytes.Buffer) {
 	var nowMu sync.Mutex
 
 	d := deps{
-		baseDir:          baseDir,
-		hostsPath:        filepath.Join(baseDir, "hosts"),
-		theme:            ui.Theme{Color: false, Animate: false},
-		explicitLang:     true,
-		isStandalone:     func() bool { return false },
-		isInputTTY:       func() bool { return false },
-		isAdmin:          func() bool { return true },
-		relaunchAdmin:    func() error { return nil },
-		relaunchWithArgs: func([]string) error { return nil },
+		baseDir:              baseDir,
+		hostsPath:            filepath.Join(baseDir, "hosts"),
+		theme:                ui.Theme{Color: false, Animate: false},
+		explicitLang:         true,
+		isStandalone:         func() bool { return false },
+		isInputTTY:           func() bool { return false },
+		isAdmin:              func() bool { return true },
+		allowCustomHostsPath: true,
+		relaunchAdmin:        func() error { return nil },
+		relaunchWithArgs:     func([]string) error { return nil },
 		readStatus: func(hostsPath, _ string) (hosts.Status, error) {
 			return hosts.Status{HostsPath: hostsPath}, nil
 		},
@@ -55,6 +108,9 @@ func newTestDeps(t *testing.T) (deps, *bytes.Buffer, *bytes.Buffer) {
 		fetchOnlineIPs: func(context.Context, []string, *http.Client, int) ([]string, []string) {
 			return []string{"8.8.8.8", "1.1.1.1"}, nil
 		},
+		fetchSmartCandidates: func(context.Context, *http.Client) ([]string, []string) { return nil, nil },
+		fetchRegionalDomains: func(context.Context, *http.Client) []domains.DomainCheck { return nil },
+		prober:               fakeScanProber{},
 		checkStage1: func(_ context.Context, ips []string, onProgress func(done, total, alive int)) ([]string, error) {
 			if onProgress != nil {
 				onProgress(len(ips), len(ips), len(ips))
@@ -563,10 +619,14 @@ func TestSelectIP(t *testing.T) {
 			t.Fatalf("expected broken pipe error, got: %v", err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		pr, pw := io.Pipe()
-		t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
-		go func() { time.Sleep(25 * time.Millisecond); cancel() }()
-		if _, err := selectIP(ctx, pr, &out, ui.Theme{}, working); !errors.Is(err, context.Canceled) {
+		started := make(chan struct{})
+		block := make(chan struct{})
+		t.Cleanup(func() { close(block) })
+		go func() {
+			<-started
+			cancel()
+		}()
+		if _, err := selectIP(ctx, &cancelOnRead{started: started, block: block}, &out, ui.Theme{}, working); !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got: %v", err)
 		}
 	})
@@ -581,10 +641,10 @@ func TestRunVersionHelpAndElevation(t *testing.T) {
 		t.Fatalf("version exit code = %d, want 0", code)
 	}
 	assertNoANSI(t, "version", stdout.String())
-	if appVersion != "2.3.1" {
-		t.Fatalf("appVersion = %q, want 2.3.1", appVersion)
+	if appVersion != "2.3.2" {
+		t.Fatalf("appVersion = %q, want 2.3.2", appVersion)
 	}
-	if !strings.Contains(stdout.String(), appName) || !strings.Contains(stdout.String(), "v2.3.1") {
+	if !strings.Contains(stdout.String(), appName) || !strings.Contains(stdout.String(), "v2.3.2") {
 		t.Fatalf("unexpected version output: %q", stdout.String())
 	}
 

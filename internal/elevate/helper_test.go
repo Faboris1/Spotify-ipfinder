@@ -39,10 +39,11 @@ func TestWriteAndReadJSON(t *testing.T) {
 
 	updPath := filepath.Join(dir, "upd.json")
 	updIn := ElevatedUpdateRequest{
-		TargetExe:          `C:\app\spotify-ipfinder.exe`,
-		SecondaryTargetExe: `C:\app\helper.exe`,
-		StagedExe:          `C:\tmp\new.exe`,
-		ExpectedSHA256:     "abc123",
+		TargetExe:    `C:\app\spotify-ipfinder.exe`,
+		SecondaryExe: `C:\Program Files\Spotify-ipfinder\Spotify-ipfinder.exe`,
+		ExpectedTag:  "v2.4.0",
+		CurrentVer:   "v2.3.1",
+		Lang:         "en",
 	}
 	if err := WriteJSONAtomic(updPath, updIn); err != nil {
 		t.Fatalf("WriteJSONAtomic update: %v", err)
@@ -53,6 +54,18 @@ func TestWriteAndReadJSON(t *testing.T) {
 	}
 	if updOut != updIn {
 		t.Fatalf("ElevatedUpdateRequest mismatch: %+v vs %+v", updOut, updIn)
+	}
+	autoPath := filepath.Join(dir, "auto.json")
+	autoIn := ElevatedAutostartRequest{Lang: "en", ResultPath: `C:\tmp\res.json`, IPCResultName: "res-autostart-0123456789abcdef0123456789abcdef.json"}
+	if err := WriteJSONAtomic(autoPath, autoIn); err != nil {
+		t.Fatalf("WriteJSONAtomic autostart: %v", err)
+	}
+	var autoOut ElevatedAutostartRequest
+	if err := ReadJSONBounded(autoPath, 0, &autoOut); err != nil {
+		t.Fatalf("ReadJSONBounded autostart: %v", err)
+	}
+	if autoOut != autoIn {
+		t.Fatalf("ElevatedAutostartRequest mismatch: %+v vs %+v", autoOut, autoIn)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -301,5 +314,107 @@ func TestValidateHelperResultPath(t *testing.T) {
 	missingDir := filepath.Join(dir, "nope")
 	if err := ValidateHelperResultPath(filepath.Join(missingDir, "apply-request.json"), filepath.Join(missingDir, "apply-result.json"), "apply"); err == nil {
 		t.Error("expected missing dir rejection")
+	}
+}
+
+func TestIPCResultNameAndStaleCleanup(t *testing.T) {
+	t.Parallel()
+	name, err := GenerateIPCResultName("apply")
+	if err != nil {
+		t.Fatalf("GenerateIPCResultName: %v", err)
+	}
+	if err := ValidateIPCResultName(name, "apply"); err != nil {
+		t.Fatalf("ValidateIPCResultName(%q): %v", name, err)
+	}
+	for _, bad := range []string{
+		"",
+		"../res-apply-0123456789abcdef0123456789abcdef.json",
+		"res-other-0123456789abcdef0123456789abcdef.json",
+		"res-apply-short.json",
+		"res-apply-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ.json",
+		"apply-result.json",
+	} {
+		if err := ValidateIPCResultName(bad, "apply"); err == nil {
+			t.Errorf("expected ValidateIPCResultName(%q) error", bad)
+		}
+	}
+
+	ipcDir := t.TempDir()
+	stale := filepath.Join(ipcDir, "res-apply-0123456789abcdef0123456789abcdef.json")
+	fresh := filepath.Join(ipcDir, "res-apply-fedcba9876543210fedcba9876543210.json")
+	other := filepath.Join(ipcDir, "keep.txt")
+	for _, p := range []string{stale, fresh, other} {
+		if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := time.Now().Add(-10 * time.Minute)
+	if err := os.Chtimes(stale, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	CleanupStaleIPCResults(ipcDir, 5*time.Minute)
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale IPC result deleted, stat err=%v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("fresh IPC result should survive: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("non-IPC file should survive: %v", err)
+	}
+
+	// Edge cases for CleanupStaleIPCResults, normalizeIPCPrefix, writeJSONTemp, checkNotSymlinkOrReparse.
+	CleanupStaleIPCResults("", time.Minute)
+	CleanupStaleIPCResults(ipcDir, 0)
+	CleanupStaleIPCResults(filepath.Join(ipcDir, "missing"), time.Minute)
+	if err := os.Mkdir(filepath.Join(ipcDir, "res-sub-dir.json"), 0o700); err == nil {
+		CleanupStaleIPCResults(ipcDir, time.Nanosecond)
+	}
+	if got := normalizeIPCPrefix(" "); got != "helper" {
+		t.Errorf("normalizeIPCPrefix(blank) = %q", got)
+	}
+	f, err := os.CreateTemp(ipcDir, "closed-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if err := writeJSONTemp(f, []byte("{}")); err == nil {
+		t.Error("expected writeJSONTemp error on closed file")
+	}
+	if err := checkNotSymlinkOrReparse(other, true); err == nil {
+		t.Error("expected checkNotSymlinkOrReparse error for regular file when mustExistDir=true")
+	}
+}
+
+func TestRunHelperWithResult_PrefersProtectedIPCDir(t *testing.T) {
+	t.Parallel()
+	runtimeDir := t.TempDir()
+	ipcDir := t.TempDir()
+
+	res, err := runHelperWithResultIn(runtimeDir, ipcDir, "apply",
+		func(args []string, _ time.Duration) (int, error) {
+			var req ElevatedApplyRequest
+			if err := ReadJSONBounded(args[0], DefaultMaxJSONBytes, &req); err != nil {
+				return -1, err
+			}
+			if err := ValidateIPCResultName(req.IPCResultName, "apply"); err != nil {
+				return -1, err
+			}
+			// Simulate attacker writing spoofed result into temp dir while elevated helper writes to ipcDir.
+			_ = WriteJSONAtomic(args[1], ElevatedResult{OK: false, Message: "spoofed"})
+			if err := WriteJSONAtomic(filepath.Join(ipcDir, req.IPCResultName), ElevatedResult{OK: true, Message: "from-ipc", Changed: true}); err != nil {
+				return -1, err
+			}
+			return 0, nil
+		},
+		func(reqPath, resPath string) []string { return []string{reqPath, resPath} },
+		ElevatedApplyRequest{IP: "1.1.1.1", Lang: "en"},
+		5*time.Second,
+	)
+	if err != nil {
+		t.Fatalf("runHelperWithResultIn: %v", err)
+	}
+	if !res.OK || res.Message != "from-ipc" || !res.Changed {
+		t.Fatalf("res = %+v; want from-ipc", res)
 	}
 }

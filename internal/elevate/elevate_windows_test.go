@@ -225,4 +225,10 @@ func TestEncodeShellExecuteArgs(t *testing.T) {
 			}
 		})
 	}
+	if _, err := defaultShellExecute("run\x00as", "a", "b", "c"); err == nil {
+		t.Error("expected defaultShellExecute NUL encode error")
+	}
+	if err := RelaunchElevatedWithArgs([]string{"bad\x00arg"}); err == nil {
+		t.Error("expected RelaunchElevatedWithArgs NUL error")
+	}
 }

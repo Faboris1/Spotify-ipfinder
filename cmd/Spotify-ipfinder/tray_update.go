@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"math/rand/v2"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -13,14 +13,286 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/updater"
+	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
-const elevatedUpdateTimeout = 60 * time.Second
+const (
+	elevatedUpdateTimeout    = 3 * time.Minute
+	oldBinaryCleanupAttempts = 5
+	oldBinaryCleanupInterval = 200 * time.Millisecond
+	trayUpdatePollInterval   = 15 * time.Minute
+	trayUpdateStaleAfter     = 5 * time.Minute
+	trayUpdateResumeDelay    = 10 * time.Second
+	trayUpdateRateLimitMin   = 15 * time.Minute
+	trayUpdateRateLimitMax   = 60 * time.Minute
+)
+
+type updatePollConfig struct {
+	initialDelay     time.Duration
+	pollInterval     time.Duration
+	staleAfter       time.Duration
+	powerResumeDelay time.Duration
+	backoff          []time.Duration
+	rateLimitMin     time.Duration
+	rateLimitMax     time.Duration
+	disableJitter    bool
+}
+
+func defaultUpdatePollConfig() updatePollConfig {
+	return updatePollConfig{
+		initialDelay:     trayUpdateCheckDelay,
+		pollInterval:     trayUpdatePollInterval,
+		staleAfter:       trayUpdateStaleAfter,
+		powerResumeDelay: trayUpdateResumeDelay,
+		backoff:          []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute, 15 * time.Minute},
+		rateLimitMin:     trayUpdateRateLimitMin,
+		rateLimitMax:     trayUpdateRateLimitMax,
+	}
+}
+
+func (a *trayAdapter) effectivePollConfig() updatePollConfig {
+	def := defaultUpdatePollConfig()
+	c := a.updatePollCfg
+	if c.initialDelay <= 0 {
+		c.initialDelay = def.initialDelay
+	}
+	if c.pollInterval <= 0 {
+		c.pollInterval = def.pollInterval
+	}
+	if c.staleAfter <= 0 {
+		c.staleAfter = def.staleAfter
+	}
+	if c.powerResumeDelay <= 0 {
+		c.powerResumeDelay = def.powerResumeDelay
+	}
+	if len(c.backoff) == 0 {
+		c.backoff = def.backoff
+	}
+	if c.rateLimitMin <= 0 {
+		c.rateLimitMin = def.rateLimitMin
+	}
+	if c.rateLimitMax <= 0 {
+		c.rateLimitMax = def.rateLimitMax
+	}
+	return c
+}
+
+func makeReleaseCheckUpdateFunc(checker *updater.ReleaseChecker) func(context.Context) (watchdog.UpdateInfo, error) {
+	return func(ctx context.Context) (watchdog.UpdateInfo, error) {
+		asset, avail, err := checker.CheckLatest(ctx, "v"+appVersion)
+		if err != nil {
+			return watchdog.UpdateInfo{}, err
+		}
+		return watchdog.UpdateInfo{
+			LatestTag:  asset.Tag,
+			ReleaseURL: asset.ReleaseURL,
+			Available:  avail,
+		}, nil
+	}
+}
+
+func formatUpdateCheckError(err error) string {
+	var rlErr *updater.RateLimitError
+	if errors.As(err, &rlErr) {
+		return i18n.T("cli.tray.notify_update_rate_limit")
+	}
+	if errors.Is(err, updater.ErrReleaseAssetPending) {
+		return i18n.T("cli.tray.notify_update_pending")
+	}
+	return i18n.Tf("cli.tray.notify_update_err", err)
+}
+
+func nextErrorPollDelay(cfg updatePollConfig, err error, streak int, now time.Time) (time.Duration, int) {
+	var rlErr *updater.RateLimitError
+	if errors.As(err, &rlErr) {
+		wait := rlErr.RetryAfter
+		if wait <= 0 && !rlErr.ResetAt.IsZero() {
+			wait = rlErr.ResetAt.Sub(now)
+		}
+		if wait < cfg.rateLimitMin {
+			wait = cfg.rateLimitMin
+		}
+		if wait > cfg.rateLimitMax {
+			wait = cfg.rateLimitMax
+		}
+		return wait, streak
+	}
+	idx := streak
+	if idx >= len(cfg.backoff) {
+		idx = len(cfg.backoff) - 1
+	}
+	base := cfg.backoff[idx]
+	nextStreak := min(streak+1, len(cfg.backoff)-1)
+	if !cfg.disableJitter && base >= 10*time.Millisecond {
+		jitterMax := int64(base / 10)
+		if jitterMax > 0 {
+			base += time.Duration(rand.Int64N(jitterMax))
+		}
+	}
+	return base, nextStreak
+}
+
+func (a *trayAdapter) wakeUpdateLoop() {
+	if a.updateWakeCh == nil {
+		return
+	}
+	select {
+	case a.updateWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (a *trayAdapter) recordPollResult(at time.Time, err error, delay time.Duration) {
+	a.updatePollMu.Lock()
+	a.lastUpdateCheckAt = at
+	a.lastUpdateCheckFailed = err != nil
+	var rlErr *updater.RateLimitError
+	if err == nil {
+		a.rateLimitedUntil = time.Time{}
+	} else if errors.As(err, &rlErr) && delay > 0 {
+		a.rateLimitedUntil = at.Add(delay)
+	}
+	a.updatePollMu.Unlock()
+}
+
+func (a *trayAdapter) shouldWakeForStaleUpdate(snap watchdog.Snapshot, now time.Time, staleAfter time.Duration) bool {
+	if !snap.AutoUpdateCheck {
+		return false
+	}
+	a.updatePollMu.Lock()
+	failed := a.lastUpdateCheckFailed
+	lastAt := a.lastUpdateCheckAt
+	rlUntil := a.rateLimitedUntil
+	a.updatePollMu.Unlock()
+	if !rlUntil.IsZero() && now.Before(rlUntil) {
+		return false
+	}
+	if failed {
+		return true
+	}
+	if snap.UpdateCheckedAt.After(lastAt) {
+		lastAt = snap.UpdateCheckedAt
+	}
+	return lastAt.IsZero() || now.Sub(lastAt) > staleAfter
+}
+
+func (a *trayAdapter) onFlyoutShown() {
+	cfg := a.effectivePollConfig()
+	if a.shouldWakeForStaleUpdate(a.svc.Snapshot(), a.now(), cfg.staleAfter) {
+		a.wakeUpdateLoop()
+	}
+}
+
+func (a *trayAdapter) onPowerResume() {
+	if !a.svc.Snapshot().AutoUpdateCheck {
+		return
+	}
+	if !a.resumeWakePending.CompareAndSwap(false, true) {
+		return
+	}
+	started := a.spawn(func() {
+		defer a.resumeWakePending.Store(false)
+		cfg := a.effectivePollConfig()
+		timer := time.NewTimer(cfg.powerResumeDelay)
+		defer timer.Stop()
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-timer.C:
+		}
+		if a.shouldWakeForStaleUpdate(a.svc.Snapshot(), a.now(), cfg.staleAfter) {
+			a.wakeUpdateLoop()
+		}
+	})
+	if !started {
+		a.resumeWakePending.Store(false)
+	}
+}
+
+func (a *trayAdapter) waitUpdateWake(delay time.Duration) bool {
+	if delay <= 0 {
+		select {
+		case <-a.ctx.Done():
+			return false
+		case <-a.updateWakeCh:
+			return true
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-a.ctx.Done():
+		return false
+	case <-a.updateWakeCh:
+		return true
+	case <-timer.C:
+		return true
+	}
+}
+
+func (a *trayAdapter) runAutoUpdateLoop() {
+	cfg := a.effectivePollConfig()
+	delay := cfg.initialDelay
+	if !a.svc.Snapshot().AutoUpdateCheck {
+		delay = 0
+	}
+	errStreak := 0
+	for {
+		if !a.waitUpdateWake(delay) {
+			return
+		}
+		if !a.svc.Snapshot().AutoUpdateCheck {
+			errStreak = 0
+			delay = 0
+			continue
+		}
+		_, err := a.svc.CheckForUpdate(a.ctx, true)
+		now := a.now()
+		if a.ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			a.log.Printf("auto update check error: %v", err)
+			delay, errStreak = nextErrorPollDelay(cfg, err, errStreak, now)
+			a.recordPollResult(now, err, delay)
+			continue
+		}
+		a.recordPollResult(now, nil, 0)
+		errStreak = 0
+		delay = cfg.pollInterval
+	}
+}
+
+func cleanupOldBinaryWithRetry(ctx context.Context, exePath string, attempts int, interval time.Duration) {
+	if strings.TrimSpace(exePath) == "" {
+		return
+	}
+	oldPath := exePath + ".old"
+	total := max(1, attempts)
+	for i := range total {
+		updater.CleanupOldBinary(exePath)
+		if _, err := os.Lstat(oldPath); errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if i+1 >= total {
+			return
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
 
 type trayUpdateHooks struct {
 	fetchAsset        func(ctx context.Context, currentVersion string) (updater.ReleaseAsset, bool, error)
 	downloadVerify    func(ctx context.Context, asset updater.ReleaseAsset, destDir string, onProgress func(downloaded, total int64)) (string, error)
 	applyBinary       func(targetExe, stagedExe, expectedSHA256 string) error
+	cleanupOldBinary  func(exePath string)
 	needsElevation    func(targetExe string) bool
 	relaunch          func(exePath string, args []string) error
 	resolveExe        func() (string, error)
@@ -34,11 +306,7 @@ func defaultRunElevatedUpdate(d deps) func(context.Context, elevate.ElevatedUpda
 		runner := func(args []string, timeout time.Duration) (int, error) {
 			return baseRunner(ctx, args, timeout)
 		}
-		runtimeDir := ""
-		if dir := filepath.Dir(req.StagedExe); strings.HasPrefix(filepath.Base(dir), "spotify-ipfinder-update-") {
-			runtimeDir = dir
-		}
-		return elevate.RunHelperWithResult(runtimeDir, "update", runner, func(reqP, resP string) []string {
+		return elevate.RunHelperWithResult("", "update", runner, func(reqP, resP string) []string {
 			return []string{"--elevated-update", reqP, "--elevated-result", resP}
 		}, req, elevatedUpdateTimeout)
 	}
@@ -47,8 +315,12 @@ func defaultRunElevatedUpdate(d deps) func(context.Context, elevate.ElevatedUpda
 func (a *trayAdapter) effectiveUpdateHooks() trayUpdateHooks {
 	h := a.updateHooks
 	if h.fetchAsset == nil {
-		h.fetchAsset = func(ctx context.Context, currentVersion string) (updater.ReleaseAsset, bool, error) {
-			return updater.FetchLatestAsset(ctx, nil, updater.LatestReleaseAPIURL, currentVersion)
+		if a.releaseChecker != nil {
+			h.fetchAsset = a.releaseChecker.CheckLatest
+		} else {
+			h.fetchAsset = func(ctx context.Context, currentVersion string) (updater.ReleaseAsset, bool, error) {
+				return updater.FetchLatestAsset(ctx, nil, updater.LatestReleaseAPIURL, currentVersion)
+			}
 		}
 	}
 	if h.downloadVerify == nil {
@@ -58,6 +330,9 @@ func (a *trayAdapter) effectiveUpdateHooks() trayUpdateHooks {
 	}
 	if h.applyBinary == nil {
 		h.applyBinary = updater.ApplyBinary
+	}
+	if h.cleanupOldBinary == nil {
+		h.cleanupOldBinary = updater.CleanupOldBinary
 	}
 	if h.needsElevation == nil {
 		h.needsElevation = updater.NeedsElevation
@@ -94,7 +369,9 @@ func (a *trayAdapter) updateStatus() (string, int, string) {
 func (a *trayAdapter) failUpdate(err error) {
 	a.setUpdateStatus("error", 0, err.Error())
 	a.log.Printf("update install error: %v", err)
-	a.notify(i18n.T("cli.tray.notify_updates"), i18n.Tf("cli.tray.notify_update_install_e", err))
+	msg := i18n.Tf("cli.tray.notify_update_install_e", err)
+	a.svc.RecordUpdateError(msg)
+	a.notify(i18n.T("cli.tray.notify_updates"), msg)
 	a.refresh()
 }
 
@@ -114,6 +391,9 @@ func (a *trayAdapter) resolveSecondaryUpdateTarget(hooks trayUpdateHooks, target
 	if cand == "" || pathsEqual(cand, targetExe) {
 		return ""
 	}
+	if rp, err := winutil.IsReparsePoint(cand); err != nil || rp {
+		return ""
+	}
 	info, err := os.Lstat(cand)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return ""
@@ -121,23 +401,65 @@ func (a *trayAdapter) resolveSecondaryUpdateTarget(hooks trayUpdateHooks, target
 	return cand
 }
 
-func (a *trayAdapter) applyUpdateBinary(hooks trayUpdateHooks, targetExe, secondaryExe, stagedExe, sha256Hex string) error {
-	if a.d.isAdmin() || (!hooks.needsElevation(targetExe) && secondaryExe == "") {
-		if err := hooks.applyBinary(targetExe, stagedExe, sha256Hex); err != nil {
+func (a *trayAdapter) applyUpdateDirect(hooks trayUpdateHooks, targetExe, secondaryExe, stagedExe, sha256Hex string) error {
+	if secondaryExe != "" && !pathsEqual(secondaryExe, targetExe) {
+		if err := hooks.applyBinary(secondaryExe, stagedExe, sha256Hex); err != nil {
 			return err
 		}
-		if secondaryExe != "" && !pathsEqual(secondaryExe, targetExe) {
-			return hooks.applyBinary(secondaryExe, stagedExe, sha256Hex)
-		}
-		return nil
+		hooks.cleanupOldBinary(secondaryExe)
 	}
+	return hooks.applyBinary(targetExe, stagedExe, sha256Hex)
+}
+
+func (a *trayAdapter) runElevatedSelfUpdate(hooks trayUpdateHooks, targetExe, secondaryExe, expectedTag string) (string, bool, error) {
+	a.setUpdateStatus("installing", 100, "")
+	a.refresh()
 	_, err := hooks.runElevatedUpdate(a.ctx, elevate.ElevatedUpdateRequest{
-		TargetExe:          targetExe,
-		SecondaryTargetExe: secondaryExe,
-		StagedExe:          stagedExe,
-		ExpectedSHA256:     sha256Hex,
+		TargetExe:    targetExe,
+		SecondaryExe: secondaryExe,
+		ExpectedTag:  expectedTag,
+		CurrentVer:   "v" + appVersion,
+		Lang:         string(i18n.Current()),
 	})
-	return err
+	if errors.Is(err, elevate.ErrUACCancelled) {
+		return "", true, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return targetExe, false, nil
+}
+
+func (a *trayAdapter) downloadAndApplyDirect(hooks trayUpdateHooks, targetExe, secondaryExe string, asset updater.ReleaseAsset) (string, bool, error) {
+	tmpDir, err := a.makeUpdateTempDir()
+	if err != nil {
+		return "", false, err
+	}
+	preserveTmpDir := false
+	defer func() {
+		if !preserveTmpDir {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+
+	a.setUpdateStatus("downloading", 0, "")
+	a.refresh()
+	stagedExe, err := hooks.downloadVerify(a.ctx, asset, tmpDir, a.makeDownloadProgressFn())
+	if err != nil {
+		if errors.Is(err, elevate.ErrWaitTimeout) || errors.Is(err, context.DeadlineExceeded) {
+			preserveTmpDir = true
+		}
+		return "", false, err
+	}
+	a.setUpdateStatus("installing", 100, "")
+	a.refresh()
+	if err := a.applyUpdateDirect(hooks, targetExe, secondaryExe, stagedExe, asset.SHA256); err != nil {
+		if errors.Is(err, elevate.ErrWaitTimeout) || errors.Is(err, context.DeadlineExceeded) {
+			preserveTmpDir = true
+		}
+		return "", false, err
+	}
+	return targetExe, false, nil
 }
 
 func (a *trayAdapter) updateForwardArgs() []string {
@@ -177,37 +499,22 @@ func (a *trayAdapter) makeDownloadProgressFn() func(downloaded, total int64) {
 }
 
 func (a *trayAdapter) stageAndApplyUpdate(hooks trayUpdateHooks, asset updater.ReleaseAsset) (string, bool, error) {
-	tmpDir, err := a.makeUpdateTempDir()
-	if err != nil {
-		return "", false, err
-	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	stagedExe, err := hooks.downloadVerify(a.ctx, asset, tmpDir, a.makeDownloadProgressFn())
-	if err != nil {
-		return "", false, err
-	}
-	a.setUpdateStatus("installing", 100, "")
-	a.refresh()
-
 	targetExe, err := hooks.resolveExe()
 	if err != nil {
 		return "", false, err
 	}
 	secondaryExe := a.resolveSecondaryUpdateTarget(hooks, targetExe)
-	if err := a.applyUpdateBinary(hooks, targetExe, secondaryExe, stagedExe, asset.SHA256); err != nil {
-		if errors.Is(err, elevate.ErrUACCancelled) {
-			return "", true, nil
-		}
-		return "", false, err
+	needsAdmin := !a.d.isAdmin() && (hooks.needsElevation(targetExe) || (secondaryExe != "" && hooks.needsElevation(secondaryExe)))
+	if needsAdmin {
+		return a.runElevatedSelfUpdate(hooks, targetExe, secondaryExe, asset.Tag)
 	}
-	return targetExe, false, nil
+	return a.downloadAndApplyDirect(hooks, targetExe, secondaryExe, asset)
 }
 
 func (a *trayAdapter) runInstallUpdate() {
 	defer a.updateBusy.Store(false)
 	hooks := a.effectiveUpdateHooks()
-	a.setUpdateStatus("downloading", 0, "")
+	a.setUpdateStatus("checking", 0, "")
 	a.refresh()
 
 	asset, avail, err := hooks.fetchAsset(a.ctx, "v"+appVersion)
@@ -216,6 +523,7 @@ func (a *trayAdapter) runInstallUpdate() {
 		return
 	}
 	if !avail {
+		a.svc.ClearLatestRelease()
 		a.setUpdateStatus("", 0, "")
 		a.notify(i18n.T("cli.tray.notify_updates"), i18n.Tf("cli.tray.notify_update_latest", appVersion))
 		a.refresh()
@@ -241,6 +549,43 @@ func (a *trayAdapter) runInstallUpdate() {
 		return
 	}
 	a.Quit()
+}
+
+func (a *trayAdapter) CheckUpdate() {
+	if a.updateBusy.Load() || !a.checkUpdateBusy.CompareAndSwap(false, true) {
+		return
+	}
+	a.setUpdateStatus("checking", 0, "")
+	a.refresh()
+	started := a.spawn(func() {
+		defer a.checkUpdateBusy.Store(false)
+		info, err := a.svc.CheckForUpdate(a.ctx, false)
+		if !a.updateBusy.Load() {
+			a.setUpdateStatus("", 0, "")
+		}
+		if a.ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			a.log.Printf("update check error: %v", err)
+			now := a.now()
+			delay, _ := nextErrorPollDelay(a.effectivePollConfig(), err, 0, now)
+			a.recordPollResult(now, err, delay)
+			msg := formatUpdateCheckError(err)
+			a.svc.RecordUpdateError(msg)
+			a.notify(i18n.T("cli.tray.notify_updates"), msg)
+			return
+		}
+		a.recordPollResult(a.now(), nil, 0)
+		if info.Available {
+			a.notify(i18n.T("cli.tray.notify_update_avail"), info.LatestTag)
+		} else {
+			a.notify(i18n.T("cli.tray.notify_updates"), i18n.Tf("cli.tray.notify_update_latest", appVersion))
+		}
+	})
+	if !started {
+		a.checkUpdateBusy.Store(false)
+	}
 }
 
 func (a *trayAdapter) InstallUpdate() {

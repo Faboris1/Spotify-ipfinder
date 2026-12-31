@@ -304,7 +304,7 @@ func TestBuildFlyoutCallbacksAndFactory(t *testing.T) {
 	a := &trayAdapter{ctx: ctx, cancel: cancel, cfg: cfg, svc: svc, d: d}
 
 	cb := buildFlyoutCallbacks(a)
-	if cb.Snapshot == nil || cb.ScanNow == nil || cb.LightCheck == nil || cb.ApplyPending == nil ||
+	if cb.Snapshot == nil || cb.OnShown == nil || cb.ScanNow == nil || cb.LightCheck == nil || cb.ApplyPending == nil ||
 		cb.PickIP == nil || cb.ToggleWatchdog == nil || cb.TogglePause == nil ||
 		cb.ToggleAutoRestart == nil || cb.ToggleNotifications == nil || cb.ToggleAutoUpdate == nil ||
 		cb.RestartSpotify == nil || cb.RemoveHosts == nil || cb.RestoreHosts == nil ||
@@ -324,12 +324,6 @@ func TestBuildFlyoutCallbacksAndFactory(t *testing.T) {
 	cb.ToggleNotifications()
 	cb.ToggleAutoUpdate()
 	cb.ToggleLanguage()
-	after := a.Snapshot()
-	if after.WatchdogEnabled == before.WatchdogEnabled || after.ManualPaused == before.ManualPaused ||
-		after.AutoRestartSpotify == before.AutoRestartSpotify || after.NotificationsEnabled == before.NotificationsEnabled ||
-		after.AutoUpdateCheck == before.AutoUpdateCheck {
-		t.Fatalf("expected toggles to flip state: before=%+v after=%+v", before, after)
-	}
 	cb.ScanNow()
 	cb.LightCheck()
 	cb.ApplyPending()
@@ -341,6 +335,12 @@ func TestBuildFlyoutCallbacksAndFactory(t *testing.T) {
 	cb.CheckUpdate()
 	cb.Elevate()
 	a.closeAndWait()
+	after := a.Snapshot()
+	if after.WatchdogEnabled == before.WatchdogEnabled || after.ManualPaused == before.ManualPaused ||
+		after.AutoRestartSpotify == before.AutoRestartSpotify || after.NotificationsEnabled == before.NotificationsEnabled ||
+		after.AutoUpdateCheck == before.AutoUpdateCheck {
+		t.Fatalf("expected toggles to flip state: before=%+v after=%+v", before, after)
+	}
 	if !elevated {
 		t.Fatal("expected Elevate callback to invoke relaunchWithArgs")
 	}
@@ -446,6 +446,7 @@ func TestTrayAdapterInstallUpdateFlows(t *testing.T) {
 	makeAdapter := func(t *testing.T, isAdmin bool, hooks trayUpdateHooks) (*trayAdapter, *bool) {
 		t.Helper()
 		d, _, _ := newTestDeps(t)
+		i18n.Set(i18n.LangEN)
 		d.isAdmin = func() bool { return isAdmin }
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
@@ -465,38 +466,59 @@ func TestTrayAdapterInstallUpdateFlows(t *testing.T) {
 
 	asset := updater.ReleaseAsset{Tag: "v2.4.0", DownloadURL: "https://github.com/Faboris1/Spotify-ipfinder/releases/download/v2.4.0/Spotify-ipfinder.exe", SHA256: strings.Repeat("aa", 32), Size: 100}
 
-	t.Run("direct portable update", func(t *testing.T) {
-		var applied, relaunched bool
-		var stateAtRelaunch string
+	t.Run("direct portable update with secondary applies secondary first and cleans old", func(t *testing.T) {
+		secDir := t.TempDir()
+		secExe := filepath.Join(secDir, "Spotify-ipfinder.exe")
+		if err := os.WriteFile(secExe, []byte("MZ"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(secExe+".old", []byte("OLD"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var applyOrder []string
+		var stateAtFetch, stateAtDownload, stateAtRelaunch string
 		var gotArgs []string
 		var a *trayAdapter
 		hooks := trayUpdateHooks{
-			fetchAsset: func(context.Context, string) (updater.ReleaseAsset, bool, error) { return asset, true, nil },
+			fetchAsset: func(context.Context, string) (updater.ReleaseAsset, bool, error) {
+				stateAtFetch, _, _ = a.updateStatus()
+				return asset, true, nil
+			},
 			downloadVerify: func(_ context.Context, _ updater.ReleaseAsset, dir string, onP func(int64, int64)) (string, error) {
+				stateAtDownload, _, _ = a.updateStatus()
 				onP(50, 100)
 				onP(100, 100)
 				p := filepath.Join(dir, ".spotify-ipfinder-update-test.exe.tmp")
 				return p, os.WriteFile(p, []byte("MZ"), 0o600)
 			},
-			applyBinary: func(tgt, stg, sha string) error {
-				applied = tgt == `C:\portable\Spotify-ipfinder.exe` && sha == asset.SHA256
+			applyBinary: func(tgt, _ string, sha string) error {
+				if sha != asset.SHA256 {
+					t.Errorf("unexpected sha %q", sha)
+				}
+				applyOrder = append(applyOrder, tgt)
 				return nil
 			},
 			needsElevation:   func(string) bool { return false },
 			resolveExe:       func() (string, error) { return `C:\portable\Spotify-ipfinder.exe`, nil },
-			secondaryExePath: func() string { return filepath.Join(t.TempDir(), "missing.exe") },
+			secondaryExePath: func() string { return secExe },
 			relaunch: func(_ string, args []string) error {
-				relaunched = true
 				stateAtRelaunch, _, _ = a.updateStatus()
 				gotArgs = slices.Clone(args)
 				return nil
 			},
 		}
-		a, _ = makeAdapter(t, false, hooks)
+		a, _ = makeAdapter(t, true, hooks)
 		a.InstallUpdate()
 		a.closeAndWait()
-		if !applied || !relaunched || stateAtRelaunch != "restarting" {
-			t.Fatalf("applied=%v relaunched=%v stateAtRelaunch=%q", applied, relaunched, stateAtRelaunch)
+		if stateAtFetch != "checking" || stateAtDownload != "downloading" || stateAtRelaunch != "restarting" {
+			t.Fatalf("states: fetch=%q download=%q relaunch=%q", stateAtFetch, stateAtDownload, stateAtRelaunch)
+		}
+		wantOrder := []string{secExe, `C:\portable\Spotify-ipfinder.exe`}
+		if !slices.Equal(applyOrder, wantOrder) {
+			t.Fatalf("applyOrder = %v, want secondary-first %v", applyOrder, wantOrder)
+		}
+		if _, err := os.Lstat(secExe + ".old"); !os.IsNotExist(err) {
+			t.Fatalf("expected secondary .old cleaned immediately, err=%v", err)
 		}
 		if slices.Contains(gotArgs, "--silent") || !slices.Contains(gotArgs, "--tray") || !slices.Contains(gotArgs, "--from-elevation-restart") {
 			t.Fatalf("unexpected relaunch args: %v", gotArgs)
@@ -506,7 +528,7 @@ func TestTrayAdapterInstallUpdateFlows(t *testing.T) {
 		}
 	})
 
-	t.Run("elevated update with secondary", func(t *testing.T) {
+	t.Run("elevated update with secondary skips local download and sends Contract H request", func(t *testing.T) {
 		secDir := t.TempDir()
 		secExe := filepath.Join(secDir, "Spotify-ipfinder.exe")
 		if err := os.WriteFile(secExe, []byte("MZ"), 0o600); err != nil {
@@ -516,12 +538,14 @@ func TestTrayAdapterInstallUpdateFlows(t *testing.T) {
 		var relaunched bool
 		hooks := trayUpdateHooks{
 			fetchAsset: func(context.Context, string) (updater.ReleaseAsset, bool, error) { return asset, true, nil },
-			downloadVerify: func(_ context.Context, _ updater.ReleaseAsset, dir string, _ func(int64, int64)) (string, error) {
-				p := filepath.Join(dir, "u.exe.tmp")
-				return p, os.WriteFile(p, []byte("MZ"), 0o600)
+			downloadVerify: func(context.Context, updater.ReleaseAsset, string, func(int64, int64)) (string, error) {
+				t.Fatal("elevated update must skip local download")
+				return "", nil
 			},
-			applyBinary:      func(string, string, string) error { t.Fatal("must elevate"); return nil },
-			needsElevation:   func(string) bool { return false },
+			applyBinary: func(string, string, string) error { t.Fatal("must elevate"); return nil },
+			needsElevation: func(p string) bool {
+				return pathsEqual(p, secExe)
+			},
 			resolveExe:       func() (string, error) { return `C:\portable\Spotify-ipfinder.exe`, nil },
 			secondaryExePath: func() string { return secExe },
 			runElevatedUpdate: func(_ context.Context, req elevate.ElevatedUpdateRequest) (elevate.ElevatedResult, error) {
@@ -533,17 +557,19 @@ func TestTrayAdapterInstallUpdateFlows(t *testing.T) {
 		a, _ := makeAdapter(t, false, hooks)
 		a.InstallUpdate()
 		a.closeAndWait()
-		if !relaunched || gotReq.SecondaryTargetExe != secExe || gotReq.ExpectedSHA256 != asset.SHA256 {
+		if !relaunched || gotReq.TargetExe != `C:\portable\Spotify-ipfinder.exe` ||
+			gotReq.SecondaryExe != secExe || gotReq.ExpectedTag != asset.Tag ||
+			gotReq.CurrentVer != "v"+appVersion || gotReq.Lang != "en" {
 			t.Fatalf("relaunched=%v gotReq=%+v", relaunched, gotReq)
 		}
 	})
 
-	t.Run("UAC cancel clears state without error", func(t *testing.T) {
+	t.Run("UAC cancel clears state without error or local download", func(t *testing.T) {
 		hooks := trayUpdateHooks{
 			fetchAsset: func(context.Context, string) (updater.ReleaseAsset, bool, error) { return asset, true, nil },
-			downloadVerify: func(_ context.Context, _ updater.ReleaseAsset, dir string, _ func(int64, int64)) (string, error) {
-				p := filepath.Join(dir, "u.exe.tmp")
-				return p, os.WriteFile(p, []byte("MZ"), 0o600)
+			downloadVerify: func(context.Context, updater.ReleaseAsset, string, func(int64, int64)) (string, error) {
+				t.Fatal("elevated update must skip local download")
+				return "", nil
 			},
 			needsElevation:   func(string) bool { return true },
 			resolveExe:       func() (string, error) { return `C:\Program Files\Spotify-ipfinder\Spotify-ipfinder.exe`, nil },
@@ -562,22 +588,60 @@ func TestTrayAdapterInstallUpdateFlows(t *testing.T) {
 		}
 	})
 
-	t.Run("already latest clears state", func(t *testing.T) {
+	t.Run("timeout preserves staging temp dir", func(t *testing.T) {
+		var stagedDir string
+		hooks := trayUpdateHooks{
+			fetchAsset: func(context.Context, string) (updater.ReleaseAsset, bool, error) { return asset, true, nil },
+			downloadVerify: func(_ context.Context, _ updater.ReleaseAsset, dir string, _ func(int64, int64)) (string, error) {
+				stagedDir = dir
+				p := filepath.Join(dir, "u.exe.tmp")
+				return p, os.WriteFile(p, []byte("MZ"), 0o600)
+			},
+			applyBinary: func(string, string, string) error {
+				return elevate.ErrWaitTimeout
+			},
+			needsElevation:   func(string) bool { return false },
+			resolveExe:       func() (string, error) { return `C:\portable\Spotify-ipfinder.exe`, nil },
+			secondaryExePath: func() string { return "" },
+		}
+		a, _ := makeAdapter(t, false, hooks)
+		a.InstallUpdate()
+		a.closeAndWait()
+		if stagedDir == "" {
+			t.Fatal("expected stagedDir captured")
+		}
+		if _, err := os.Stat(stagedDir); err != nil {
+			t.Fatalf("expected tmpDir preserved on ErrWaitTimeout, stat err=%v", err)
+		}
+	})
+
+	t.Run("already latest clears state and stale release tag", func(t *testing.T) {
 		hooks := trayUpdateHooks{
 			fetchAsset: func(context.Context, string) (updater.ReleaseAsset, bool, error) {
 				return updater.ReleaseAsset{}, false, nil
 			},
 		}
 		a, _ := makeAdapter(t, false, hooks)
+		a.d.checkUpdate = func(context.Context) (watchdog.UpdateInfo, error) {
+			return watchdog.UpdateInfo{LatestTag: "v9.9.9", ReleaseURL: "https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v9.9.9", Available: true}, nil
+		}
+		a.svc = newWatchdogService(a.cfg, appcfg.Default().Normalize(), a.d, nil, nil, nil)
+		_, _ = a.svc.CheckForUpdate(a.ctx, false)
+		if a.svc.Snapshot().LatestReleaseTag != "v9.9.9" {
+			t.Fatal("precondition: expected stale LatestReleaseTag set")
+		}
 		a.InstallUpdate()
 		a.closeAndWait()
 		st, _, errMsg := a.updateStatus()
 		if st != "" || errMsg != "" {
 			t.Fatalf("expected clean state when already latest, got state=%q err=%q", st, errMsg)
 		}
+		if snap := a.svc.Snapshot(); snap.LatestReleaseTag != "" || snap.LatestReleaseURL != "" {
+			t.Fatalf("expected stale release tag/url cleared on !avail, got %q %q", snap.LatestReleaseTag, snap.LatestReleaseURL)
+		}
 	})
 
-	t.Run("fetch error sets error state", func(t *testing.T) {
+	t.Run("fetch error sets error state and records activity event", func(t *testing.T) {
 		hooks := trayUpdateHooks{
 			fetchAsset: func(context.Context, string) (updater.ReleaseAsset, bool, error) {
 				return updater.ReleaseAsset{}, false, errors.New("network down")
@@ -589,6 +653,9 @@ func TestTrayAdapterInstallUpdateFlows(t *testing.T) {
 		st, _, errMsg := a.updateStatus()
 		if st != "error" || !strings.Contains(errMsg, "network down") {
 			t.Fatalf("expected error state, got state=%q err=%q", st, errMsg)
+		}
+		if len(a.svc.Snapshot().Events) == 0 {
+			t.Fatal("expected failUpdate to record an Activity error event")
 		}
 	})
 
@@ -605,6 +672,243 @@ func TestTrayAdapterInstallUpdateFlows(t *testing.T) {
 		a.closeAndWait()
 		if st, _, _ := a.updateStatus(); st != "" {
 			t.Fatalf("expected empty update state in dry-run, got %q", st)
+		}
+	})
+}
+
+func TestTrayAutoUpdatePollerAndWakeTriggers(t *testing.T) {
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
+	i18n.Set(i18n.LangEN)
+
+	t.Run("nextErrorPollDelay backoff and rate-limit clamping", func(t *testing.T) {
+		now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+		cfg := defaultUpdatePollConfig()
+		cfg.disableJitter = true
+
+		want := []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute, 15 * time.Minute, 15 * time.Minute}
+		streak := 0
+		for i, w := range want {
+			var delay time.Duration
+			delay, streak = nextErrorPollDelay(cfg, updater.ErrReleaseAssetPending, streak, now)
+			if delay != w {
+				t.Fatalf("step %d: got %v, want %v", i, delay, w)
+			}
+		}
+
+		// RateLimitError clamped below 15m -> 15m, above 60m -> 60m, in-range preserved.
+		dLow, _ := nextErrorPollDelay(cfg, &updater.RateLimitError{StatusCode: 429, RetryAfter: 2 * time.Minute}, 0, now)
+		dMid, _ := nextErrorPollDelay(cfg, &updater.RateLimitError{StatusCode: 403, ResetAt: now.Add(25 * time.Minute)}, 0, now)
+		dHigh, _ := nextErrorPollDelay(cfg, &updater.RateLimitError{StatusCode: 429, RetryAfter: 3 * time.Hour}, 0, now)
+		if dLow != 15*time.Minute || dMid != 25*time.Minute || dHigh != 60*time.Minute {
+			t.Fatalf("rate-limit clamping mismatch: low=%v mid=%v high=%v", dLow, dMid, dHigh)
+		}
+	})
+
+	t.Run("periodic polling retries pending release and detects new version", func(t *testing.T) {
+		d, _, _ := newTestDeps(t)
+		var callNum int
+		var mu sync.Mutex
+		foundCh := make(chan struct{}, 1)
+		d.checkUpdate = func(context.Context) (watchdog.UpdateInfo, error) {
+			mu.Lock()
+			callNum++
+			n := callNum
+			mu.Unlock()
+			switch n {
+			case 1:
+				return watchdog.UpdateInfo{}, updater.ErrReleaseAssetPending
+			case 2:
+				return watchdog.UpdateInfo{Available: false}, nil
+			default:
+				select {
+				case foundCh <- struct{}{}:
+				default:
+				}
+				return watchdog.UpdateInfo{LatestTag: "v2.4.0", ReleaseURL: "https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.4.0", Available: true}, nil
+			}
+		}
+		appCfg := appcfg.Default().Normalize()
+		appCfg.AutoUpdateCheck = true
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		a, wd := initTrayAdapter(ctx, cancel, config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, nil, appCfg, "", nil, d)
+		a.updatePollCfg = updatePollConfig{
+			initialDelay:     5 * time.Millisecond,
+			pollInterval:     10 * time.Millisecond,
+			staleAfter:       20 * time.Millisecond,
+			powerResumeDelay: 5 * time.Millisecond,
+			backoff:          []time.Duration{5 * time.Millisecond, 10 * time.Millisecond},
+			rateLimitMin:     15 * time.Minute,
+			rateLimitMax:     60 * time.Minute,
+			disableJitter:    true,
+		}
+		a.spawn(a.runAutoUpdateLoop)
+
+		select {
+		case <-foundCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("poller did not retry and detect v2.4.0")
+		}
+		cancel()
+		wd.Stop()
+		a.closeAndWait()
+		if got := a.svc.Snapshot().LatestReleaseTag; got != "v2.4.0" {
+			t.Fatalf("LatestReleaseTag = %q, want v2.4.0", got)
+		}
+	})
+
+	t.Run("ToggleAutoUpdate ON, OnShown, and OnPowerResume wake poller", func(t *testing.T) {
+		d, _, _ := newTestDeps(t)
+		now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+		var nowMu sync.Mutex
+		d.now = func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		}
+		checked := make(chan int, 10)
+		var count int
+		d.checkUpdate = func(context.Context) (watchdog.UpdateInfo, error) {
+			nowMu.Lock()
+			count++
+			n := count
+			nowMu.Unlock()
+			checked <- n
+			return watchdog.UpdateInfo{Available: false}, nil
+		}
+		appCfg := appcfg.Default().Normalize()
+		appCfg.AutoUpdateCheck = false
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		a, wd := initTrayAdapter(ctx, cancel, config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, nil, appCfg, "", nil, d)
+		a.updatePollCfg = updatePollConfig{
+			initialDelay:     time.Hour,
+			pollInterval:     time.Hour,
+			staleAfter:       5 * time.Minute,
+			powerResumeDelay: 10 * time.Millisecond,
+			backoff:          []time.Duration{time.Hour},
+			rateLimitMin:     15 * time.Minute,
+			rateLimitMax:     60 * time.Minute,
+			disableJitter:    true,
+		}
+		a.spawn(a.runAutoUpdateLoop)
+
+		// Toggle ON wakes immediately.
+		a.ToggleAutoUpdate()
+		select {
+		case n := <-checked:
+			if n != 1 {
+				t.Fatalf("expected check #1 on toggle ON, got %d", n)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ToggleAutoUpdate ON did not wake update poller")
+		}
+
+		// Fresh (<5m) OnShown must NOT wake.
+		a.onFlyoutShown()
+		// Advance clock past 5m -> OnShown MUST wake!
+		nowMu.Lock()
+		now = now.Add(6 * time.Minute)
+		nowMu.Unlock()
+		a.onFlyoutShown()
+		select {
+		case n := <-checked:
+			if n != 2 {
+				t.Fatalf("expected check #2 on stale OnShown, got %d", n)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("stale OnShown did not wake update poller")
+		}
+
+		// Advance clock past 5m -> coalesced OnPowerResume wakes once after settle delay.
+		nowMu.Lock()
+		now = now.Add(6 * time.Minute)
+		nowMu.Unlock()
+		a.onPowerResume()
+		a.onPowerResume()
+		select {
+		case n := <-checked:
+			if n != 3 {
+				t.Fatalf("expected check #3 on stale OnPowerResume, got %d", n)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("stale OnPowerResume did not wake update poller")
+		}
+
+		cancel()
+		wd.Stop()
+		a.closeAndWait()
+	})
+
+	t.Run("rate-limit suppresses stale OnShown wake until window expires", func(t *testing.T) {
+		d, _, _ := newTestDeps(t)
+		now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+		var nowMu sync.Mutex
+		d.now = func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		}
+		var checkErr error = &updater.RateLimitError{StatusCode: 429, RetryAfter: 20 * time.Minute}
+		d.checkUpdate = func(context.Context) (watchdog.UpdateInfo, error) {
+			nowMu.Lock()
+			e := checkErr
+			nowMu.Unlock()
+			if e != nil {
+				return watchdog.UpdateInfo{}, e
+			}
+			return watchdog.UpdateInfo{Available: false}, nil
+		}
+		appCfg := appcfg.Default().Normalize()
+		appCfg.AutoUpdateCheck = true
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		a, wd := initTrayAdapter(ctx, cancel, config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, nil, appCfg, "", nil, d)
+		defer func() {
+			cancel()
+			wd.Stop()
+			a.closeAndWait()
+		}()
+
+		a.CheckUpdate()
+		a.wg.Wait()
+		snap := a.svc.Snapshot()
+		if a.shouldWakeForStaleUpdate(snap, now.Add(1*time.Minute), 5*time.Minute) {
+			t.Fatal("shouldWakeForStaleUpdate must return false during rate-limit window (+1m)")
+		}
+		if a.shouldWakeForStaleUpdate(snap, now.Add(19*time.Minute), 5*time.Minute) {
+			t.Fatal("shouldWakeForStaleUpdate must return false during rate-limit window (+19m)")
+		}
+		if !a.shouldWakeForStaleUpdate(snap, now.Add(20*time.Minute), 5*time.Minute) {
+			t.Fatal("shouldWakeForStaleUpdate must return true once rate-limit window expires (+20m)")
+		}
+
+		// Successful check clears rateLimitedUntil.
+		nowMu.Lock()
+		checkErr = nil
+		now = now.Add(2 * time.Minute)
+		nowMu.Unlock()
+		a.CheckUpdate()
+		a.wg.Wait()
+		snap = a.svc.Snapshot()
+		if a.shouldWakeForStaleUpdate(snap, now.Add(1*time.Minute), 5*time.Minute) {
+			t.Fatal("fresh check after recovery must not wake")
+		}
+		if !a.shouldWakeForStaleUpdate(snap, now.Add(6*time.Minute), 5*time.Minute) {
+			t.Fatal("stale check after recovery must wake")
+		}
+	})
+
+	t.Run("cleanupOldBinaryWithRetry removes .old file", func(t *testing.T) {
+		dir := t.TempDir()
+		exe := filepath.Join(dir, "Spotify-ipfinder.exe")
+		old := exe + ".old"
+		if err := os.WriteFile(old, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cleanupOldBinaryWithRetry(context.Background(), exe, 5, time.Millisecond)
+		if _, err := os.Lstat(old); !os.IsNotExist(err) {
+			t.Fatalf("expected .old removed, err=%v", err)
 		}
 	})
 }

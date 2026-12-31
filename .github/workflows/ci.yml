@@ -107,8 +107,9 @@ jobs:
             exit 1
           fi
           go mod verify
+          go mod tidy -diff
 
-      - name: Validate preview PNG and LICENSE
+      - name: Validate preview PNGs and LICENSE
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -116,13 +117,14 @@ jobs:
           from pathlib import Path
           import sys
 
-          png_path = Path("assets/preview.png")
-          if not png_path.is_file():
-              sys.exit("Missing assets/preview.png")
-          magic = png_path.read_bytes()[:8]
           expected = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-          if magic != expected:
-              sys.exit(f"assets/preview.png must be a valid PNG (got magic bytes: {magic.hex(' ')})")
+          for rel in ("assets/preview.png", "assets/preview-tray.png"):
+              png_path = Path(rel)
+              if not png_path.is_file():
+                  sys.exit(f"Missing {rel}")
+              magic = png_path.read_bytes()[:8]
+              if magic != expected:
+                  sys.exit(f"{rel} must be a valid PNG (got magic bytes: {magic.hex(' ')})")
 
           license_text = Path("LICENSE").read_text(encoding="utf-8")
           for required in (
@@ -144,7 +146,7 @@ jobs:
               if marker.lower() in license_text.lower():
                   sys.exit(f"LICENSE must not contain template text matching {marker!r}")
 
-          print("Validated assets/preview.png PNG signature and LICENSE text.")
+          print("Validated assets/preview.png, assets/preview-tray.png PNG signatures and LICENSE text.")
           EOF
 
   pr-commits:

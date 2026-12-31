@@ -70,6 +70,12 @@ func (w *Watchdog) Start(ctx context.Context) {
 			w.running = false
 			w.mu.Unlock()
 		}()
+		defer func() {
+			if r := recover(); r != nil {
+				w.svc.recordEvent(eventErr, i18n.Tf("watchdog.event_panic", r))
+				w.svc.emitUpdate()
+			}
+		}()
 		w.loop(runCtx)
 	}()
 }
@@ -170,7 +176,7 @@ func (w *Watchdog) Tick(ctx context.Context) {
 }
 
 func (w *Watchdog) activeLocked(ctx context.Context) bool {
-	return w.svc.cfg.Watchdog.Enabled && !w.svc.snap.ManualPaused && ctx.Err() == nil
+	return w.svc.cfg.Watchdog.Enabled && !w.svc.snap.ManualPaused && !w.svc.scanning && ctx.Err() == nil
 }
 
 func (w *Watchdog) shouldRun(now time.Time) bool {

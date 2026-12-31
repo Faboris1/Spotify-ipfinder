@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -48,14 +47,17 @@ type ReleaseAsset struct {
 }
 
 type releaseResponse struct {
-	TagName string         `json:"tag_name"`
-	HTMLURL string         `json:"html_url"`
-	Body    string         `json:"body"`
-	Assets  []releaseAsset `json:"assets"`
+	TagName    string         `json:"tag_name"`
+	HTMLURL    string         `json:"html_url"`
+	Body       string         `json:"body"`
+	Draft      bool           `json:"draft"`
+	Prerelease bool           `json:"prerelease"`
+	Assets     []releaseAsset `json:"assets"`
 }
 
 type releaseAsset struct {
 	Name               string `json:"name"`
+	State              string `json:"state"`
 	BrowserDownloadURL string `json:"browser_download_url"`
 	Size               int64  `json:"size"`
 	Digest             string `json:"digest"`
@@ -64,6 +66,17 @@ type releaseAsset struct {
 type semver struct {
 	major, minor, patch int
 	pre                 string
+}
+
+func validateAPIURL(apiURL string) error {
+	if hasControlChars(apiURL) {
+		return fmt.Errorf("invalid or untrusted release API URL: %q", apiURL)
+	}
+	u, err := url.Parse(strings.TrimSpace(apiURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Host, "api.github.com") || u.User != nil || u.Opaque != "" {
+		return fmt.Errorf("invalid or untrusted release API URL: %q", apiURL)
+	}
+	return nil
 }
 
 // FetchLatestAsset queries apiURL (defaulting to LatestReleaseAPIURL) and returns
@@ -76,40 +89,58 @@ func FetchLatestAsset(ctx context.Context, client *http.Client, apiURL, currentV
 		apiURL = LatestReleaseAPIURL
 	}
 	if client == nil {
-		u, err := url.Parse(apiURL)
-		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil || u.Opaque != "" {
-			return ReleaseAsset{}, false, fmt.Errorf("invalid or untrusted release API URL: %q", apiURL)
-		}
-		if addr, err := netip.ParseAddr(u.Hostname()); err == nil && !isPublicIP(addr) {
-			return ReleaseAsset{}, false, fmt.Errorf("refusing non-public release API IP %s", addr)
+		if err := validateAPIURL(apiURL); err != nil {
+			return ReleaseAsset{}, false, err
 		}
 		var tr *http.Transport
 		client, tr = newSafeClient(apiTimeout, checkSafeAPIRedirect)
 		defer tr.CloseIdleConnections()
 	}
-	rel, err := fetchReleaseJSON(ctx, client, apiURL)
+	rel, _, _, err := fetchReleaseConditional(ctx, client, apiURL, "")
 	if err != nil {
 		return ReleaseAsset{}, false, err
 	}
 	return buildReleaseAsset(rel, currentVersion)
 }
 
-func fetchReleaseJSON(ctx context.Context, client *http.Client, apiURL string) (releaseResponse, error) {
+func fetchReleaseConditional(ctx context.Context, client *http.Client, apiURL, ifNoneMatch string) (releaseResponse, string, bool, error) {
+	if client.Timeout == 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, apiTimeout)
+		defer cancel()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
-		return releaseResponse{}, fmt.Errorf("build release request: %w", err)
+		return releaseResponse{}, "", false, fmt.Errorf("build release request: %w", err)
 	}
 	req.Header.Set("Accept", githubAcceptHeader)
 	req.Header.Set("User-Agent", userAgent)
+	if ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", ifNoneMatch)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return releaseResponse{}, fmt.Errorf("fetch latest release: %w", err)
+		return releaseResponse{}, "", false, fmt.Errorf("fetch latest release: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return releaseResponse{}, fmt.Errorf("unexpected release API status: %d", resp.StatusCode)
+	etag := strings.TrimSpace(resp.Header.Get("ETag"))
+	if resp.StatusCode == http.StatusNotModified {
+		drainBody(resp.Body)
+		return releaseResponse{}, etag, true, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseBodyBytes+1))
+	if resp.StatusCode != http.StatusOK {
+		drainBody(resp.Body)
+		if rlErr := parseRateLimitError(resp, time.Now()); rlErr != nil {
+			return releaseResponse{}, "", false, rlErr
+		}
+		return releaseResponse{}, "", false, fmt.Errorf("unexpected release API status: %d", resp.StatusCode)
+	}
+	rel, err := decodeReleaseBody(resp.Body)
+	return rel, etag, false, err
+}
+
+func decodeReleaseBody(r io.Reader) (releaseResponse, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxReleaseBodyBytes+1))
 	if err != nil {
 		return releaseResponse{}, fmt.Errorf("read release response: %w", err)
 	}
@@ -124,6 +155,9 @@ func fetchReleaseJSON(ctx context.Context, client *http.Client, apiURL string) (
 }
 
 func buildReleaseAsset(rel releaseResponse, currentVersion string) (ReleaseAsset, bool, error) {
+	if rel.Draft || rel.Prerelease {
+		return ReleaseAsset{}, false, nil
+	}
 	tag := strings.TrimSpace(rel.TagName)
 	if hasControlChars(rel.TagName) || tag == "" {
 		return ReleaseAsset{}, false, errors.New("release response missing or invalid tag_name")
@@ -135,14 +169,17 @@ func buildReleaseAsset(rel releaseResponse, currentVersion string) (ReleaseAsset
 		return ReleaseAsset{}, false, err
 	}
 	htmlURL := strings.TrimSpace(rel.HTMLURL)
-	if compareSemver(currentVersion, tag) >= 0 {
+	if CompareSemver(currentVersion, tag) >= 0 {
 		return ReleaseAsset{Tag: tag, ReleaseURL: htmlURL}, false, nil
 	}
 	idx := slices.IndexFunc(rel.Assets, func(a releaseAsset) bool { return a.Name == ExpectedAssetName })
 	if idx < 0 {
-		return ReleaseAsset{}, false, fmt.Errorf("release %s missing asset %s", tag, ExpectedAssetName)
+		return ReleaseAsset{}, false, fmt.Errorf("release %s missing asset %s: %w", tag, ExpectedAssetName, ErrReleaseAssetPending)
 	}
 	asset := rel.Assets[idx]
+	if state := strings.TrimSpace(asset.State); state != "" && !strings.EqualFold(state, "uploaded") {
+		return ReleaseAsset{}, false, fmt.Errorf("release %s asset %s state %q: %w", tag, ExpectedAssetName, state, ErrReleaseAssetPending)
+	}
 	if asset.Size < 0 || asset.Size > MaxDownloadBytes {
 		return ReleaseAsset{}, false, fmt.Errorf("invalid release asset size: %d", asset.Size)
 	}
@@ -177,7 +214,7 @@ func resolveSHA256(apiDigest, body string) (string, error) {
 	if out := cmp.Or(apiHash, bodyHash); out != "" {
 		return out, nil
 	}
-	return "", errors.New("release missing SHA-256 digest")
+	return "", fmt.Errorf("release missing SHA-256 digest: %w", ErrReleaseAssetPending)
 }
 
 func extractBodySHA256(body, assetName string) (string, error) {
@@ -260,7 +297,7 @@ func DownloadAndVerify(ctx context.Context, client *http.Client, asset ReleaseAs
 	if err != nil {
 		return "", fmt.Errorf("stat destination directory: %w", err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if rp, rpErr := isReparsePoint(destDir); rpErr != nil || rp || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return "", errors.New("destination must be a real non-symlink directory")
 	}
 	if client == nil {
@@ -279,6 +316,11 @@ func DownloadAndVerify(ctx context.Context, client *http.Client, asset ReleaseAs
 }
 
 func downloadToVerifiedTemp(ctx context.Context, client *http.Client, asset ReleaseAsset, expected, destDir string, onProgress func(downloaded, total int64)) (string, error) {
+	if client.Timeout == 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, downloadTimeout)
+		defer cancel()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.DownloadURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("build download request: %w", err)
@@ -290,6 +332,7 @@ func downloadToVerifiedTemp(ctx context.Context, client *http.Client, asset Rele
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		drainBody(resp.Body)
 		return "", fmt.Errorf("unexpected download status: %d", resp.StatusCode)
 	}
 	if resp.ContentLength > MaxDownloadBytes {
@@ -400,6 +443,16 @@ func validateRepoURL(rawURL, prefix, label string) error {
 	return nil
 }
 
+// ParseSemver parses a semantic version string (optional leading "v"/"V",
+// optional "-prerelease" restricted to [0-9A-Za-z.-]+, and optional "+build").
+func ParseSemver(v string) (major, minor, patch int, prerelease string, ok bool) {
+	sv, parsed := parseSemver(v)
+	if !parsed {
+		return 0, 0, 0, "", false
+	}
+	return sv.major, sv.minor, sv.patch, sv.pre, true
+}
+
 func parseSemver(raw string) (semver, bool) {
 	s := strings.TrimSpace(raw)
 	if len(s) > 0 && (s[0] == 'v' || s[0] == 'V') {
@@ -433,7 +486,10 @@ func parseNonNegInt(s string) (int, bool) {
 	return n, err == nil
 }
 
-func compareSemver(current, latest string) int {
+// CompareSemver compares two semantic version strings (optional leading "v",
+// optional "-prerelease" and "+build" suffixes). It returns -1 if current < latest,
+// 1 if current > latest, and 0 if equal or if either string is unparseable.
+func CompareSemver(current, latest string) int {
 	cur, okCur := parseSemver(current)
 	lat, okLat := parseSemver(latest)
 	if !okCur || !okLat {

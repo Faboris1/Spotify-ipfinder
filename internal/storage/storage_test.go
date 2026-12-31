@@ -103,15 +103,19 @@ func TestLoadIPs(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects very long line exceeding cap", func(t *testing.T) {
+	t.Run("handles very long line within file cap", func(t *testing.T) {
 		t.Parallel()
 		path := filepath.Join(t.TempDir(), "longline.txt")
-		longLine := strings.Repeat("1", maxLineBytes+10) + "\n"
+		longLine := strings.Repeat("1", 70000) + "\n1.1.1.1\n"
 		if err := os.WriteFile(path, []byte(longLine), 0644); err != nil {
 			t.Fatalf("write longline.txt: %v", err)
 		}
-		if _, err := LoadIPs(path); err == nil {
-			t.Fatal("expected error for oversized line")
+		got, err := LoadIPs(path)
+		if err != nil {
+			t.Fatalf("unexpected error for long line within cap: %v", err)
+		}
+		if !reflect.DeepEqual(got, []string{"1.1.1.1"}) {
+			t.Fatalf("got %v; want [1.1.1.1]", got)
 		}
 	})
 
@@ -292,6 +296,32 @@ func TestWriteResults(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("report missing %q\nreport:\n%s", want, got)
 		}
+	}
+	// Verify UTF-8 rune column alignment on header and data lines in Russian.
+	lines := strings.Split(got, "\n")
+	var headerPipe, sepPipe, rowPipe []int
+	pipeCols := func(line string) []int {
+		var cols []int
+		col := 0
+		for _, r := range line {
+			if r == '|' {
+				cols = append(cols, col)
+			}
+			col++
+		}
+		return cols
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "IP ") {
+			headerPipe = pipeCols(line)
+		} else if strings.HasPrefix(line, "---") {
+			sepPipe = pipeCols(line)
+		} else if len(rowPipe) == 0 && strings.HasPrefix(line, "185.233.200.10") {
+			rowPipe = pipeCols(line)
+		}
+	}
+	if !reflect.DeepEqual(headerPipe, sepPipe) || !reflect.DeepEqual(rowPipe, sepPipe) {
+		t.Errorf("RU results.txt column misalignment: header=%v sep=%v row=%v\n%s", headerPipe, sepPipe, rowPipe, got)
 	}
 
 	t.Run("no working IPs writes summary cleanly", func(t *testing.T) {

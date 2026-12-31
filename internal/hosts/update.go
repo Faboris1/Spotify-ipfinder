@@ -25,14 +25,6 @@ var coverFallbackHosts = map[string]struct{}{
 	"i.scdn.co":    {},
 }
 
-// AlreadyMatches reports whether hostsPath exists, is readable, and every
-// domain in passedDomains resolves (by Windows first-occurrence semantics) to ip,
-// or is shadowed only by an untouchable sinkhole outside the managed block while
-// the managed block already maps it to ip with no non-sinkhole conflict outside.
-func AlreadyMatches(hostsPath, ip string, passedDomains []string) bool {
-	return AlreadyMatchesManaged(hostsPath, ip, passedDomains, nil)
-}
-
 // AlreadyMatchesManaged reports whether hostsPath exists, is readable, and
 // matches ip for passedDomains with the same read-only conflict semantics as
 // UpdateWithOptions(..., force=false), including checking managedHosts for
@@ -64,8 +56,10 @@ func AlreadyMatchesDomainIPs(hostsPath, defaultIP string, passedDomains []string
 }
 
 func linesMatchDomainMap(lines []string, defaultAddr netip.Addr, expected map[string]netip.Addr, order, managedHosts []string) bool {
-	first := firstOccurrenceMap(lines)
 	blockMap, mixed := managedBlockEffectiveMap(lines)
+	if len(blockMap) == 0 || len(blockMap) != len(expected) {
+		return false
+	}
 	if mixed && !hasDistinctExpectedIPs(expected) {
 		return false
 	}
@@ -79,19 +73,19 @@ func linesMatchDomainMap(lines []string, defaultAddr netip.Addr, expected map[st
 	if hasNonSinkholeConflictOutsideMap(lines, drop, checkSet, expected, defaultAddr) {
 		return false
 	}
+	first := firstOccurrenceMap(lines)
 	for _, key := range order {
 		want := expected[key]
+		bIP, inBlock := blockMap[key]
+		if !inBlock || bIP != want {
+			return false
+		}
 		got, ok := first[key]
 		if !ok {
 			return false
 		}
-		if got == want {
+		if got == want || isSinkholeAddr(got) {
 			continue
-		}
-		if isSinkholeAddr(got) {
-			if bIP, inBlock := blockMap[key]; inBlock && bIP == want {
-				continue
-			}
 		}
 		return false
 	}
@@ -317,14 +311,10 @@ func validateAndMergeOverrides(cleanDomains []string, overrides map[string]strin
 	return cleanOverrides, merged, nil
 }
 
-func buildUpdatedHosts(raw []byte, cleanIP string, cleanDomains, managedHosts []string) ([]byte, error) {
-	return buildUpdatedHostsMap(raw, cleanIP, cleanDomains, nil, managedHosts)
-}
-
 func buildUpdatedHostsMap(raw []byte, cleanIP string, cleanDomains []string, overrides map[string]string, managedHosts []string) ([]byte, error) {
 	body, hasBOM := stripBOM(string(raw))
 	eol := detectEOL(body)
-	kept, expected := stripManagedContent(body, managedHosts)
+	kept, expected, _ := stripManagedContent(body, managedHosts)
 	kept = trimTrailingBlankLines(kept)
 
 	outLines := make([]string, 0, len(kept)+len(cleanDomains)+4)

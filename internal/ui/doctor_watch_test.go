@@ -376,15 +376,19 @@ func TestWatchModelLifecycleAndViews(t *testing.T) {
 		t.Fatal("tick must reschedule")
 	}
 
-	// Action hotkeys r, l, p, s.
+	// Action hotkeys r/R, l/L, p/P, s/S.
 	for _, tc := range []struct {
 		key  rune
 		want string
 	}{
 		{'r', "scan"},
+		{'R', "scan"},
 		{'l', "light"},
+		{'L', "light"},
 		{'p', "pause"},
+		{'P', "pause"},
 		{'s', "spotify"},
+		{'S', "spotify"},
 	} {
 		next, cmd = m.Update(keyRunes(tc.key))
 		m = next.(watchModel)
@@ -402,12 +406,12 @@ func TestWatchModelLifecycleAndViews(t *testing.T) {
 	mu.Lock()
 	gotActions := strings.Join(actions, ",")
 	mu.Unlock()
-	if gotActions != "scan,light,pause,spotify" {
-		t.Errorf("actions=%q, want scan,light,pause,spotify", gotActions)
+	if gotActions != "scan,scan,light,light,pause,pause,spotify,spotify" {
+		t.Errorf("actions=%q, want scan,scan,light,light,pause,pause,spotify,spotify", gotActions)
 	}
 
-	// Quit keys.
-	for _, km := range []tea.KeyMsg{keyRunes('q'), keyType(tea.KeyEsc), keyType(tea.KeyCtrlC)} {
+	// Quit keys including uppercase Q.
+	for _, km := range []tea.KeyMsg{keyRunes('q'), keyRunes('Q'), keyType(tea.KeyEsc), keyType(tea.KeyCtrlC)} {
 		qm := newWatchModel(Theme{}, nil, nil)
 		res, qcmd := qm.Update(km)
 		if qcmd == nil || !res.(watchModel).quitting {
@@ -499,7 +503,7 @@ func TestSanitizeTextAndMenuFooter(t *testing.T) {
 		{"c1 csi and osc", "a\u009b31mb\u009d0;t\u009cc", "abc"},
 		{"c0 del c1 controls", "x\x00\x01\r\n\t\x1f\x7f\u0080\u0085\u009fy", "xy"},
 		{"unterminated esc", "abc\x1b", "abc"},
-		{"lone esc", "a\x1bXb", "aXb"},
+		{"2-byte esc", "a\x1bXb", "ab"},
 	}
 	for _, tc := range cases {
 		if got := SanitizeText(tc.in); got != tc.want {
@@ -622,6 +626,26 @@ func TestRenderDoctorErrorIconsRUEN(t *testing.T) {
 			if w := VisibleWidth(line); w > layoutWidth {
 				t.Errorf("%s line %d width %d > %d: %q", tc.lang, i, w, layoutWidth, line)
 			}
+		}
+	}
+}
+
+func TestAbbreviateUserProfile(t *testing.T) {
+	t.Setenv("USERPROFILE", `C:\Users\Alice`)
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`C:\Users\Alice`, `~`},
+		{`C:\Users\Alice\AppData\Local\Spotify-ipfinder`, `~\AppData\Local\Spotify-ipfinder`},
+		{`c:\users\alice/foo`, `~/foo`},
+		{`C:\Users\Alice2\foo`, `C:\Users\Alice2\foo`},
+		{`D:\Data`, `D:\Data`},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := abbreviateUserProfile(tc.in); got != tc.want {
+			t.Errorf("abbreviateUserProfile(%q) = %q; want %q", tc.in, got, tc.want)
 		}
 	}
 }

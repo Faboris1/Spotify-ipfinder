@@ -24,6 +24,12 @@ const internetProbeTimeout = 3 * time.Second
 // input order) with a positive RTT when open.spotify.com has none.
 // An empty checks list or a cancelled context yields (false, 0).
 func (p *Prober) LightCheck(ctx context.Context, ip string, checks []domains.DomainCheck) (bool, time.Duration) {
+	return p.LightCheckWithOverrides(ctx, ip, checks, nil)
+}
+
+// LightCheckWithOverrides behaves like LightCheck, except any host present with
+// a non-empty IP in overrides is probed against that IP instead of the primary ip.
+func (p *Prober) LightCheckWithOverrides(ctx context.Context, ip string, checks []domains.DomainCheck, overrides map[string]string) (bool, time.Duration) {
 	if len(checks) == 0 || ctx.Err() != nil {
 		return false, 0
 	}
@@ -39,10 +45,11 @@ func (p *Prober) LightCheck(ctx context.Context, ip string, checks []domains.Dom
 	rtts := make([]time.Duration, len(checks))
 	var wg sync.WaitGroup
 	for i := range checks {
+		targetIP := lookupOverrideIP(overrides, checks[i].Host, ip)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			oks[i], rtts[i] = p.probeDomain(ctx, ip, checks[i])
+			oks[i], rtts[i] = p.probeDomain(ctx, targetIP, checks[i])
 		}()
 	}
 	wg.Wait()
@@ -50,6 +57,27 @@ func (p *Prober) LightCheck(ctx context.Context, ip string, checks []domains.Dom
 	if ctx.Err() != nil {
 		return false, 0
 	}
+	return summarizeLightResults(checks, oks, rtts)
+}
+
+func lookupOverrideIP(overrides map[string]string, host, fallback string) string {
+	if len(overrides) == 0 {
+		return fallback
+	}
+	if ov := strings.TrimSpace(overrides[host]); ov != "" {
+		return ov
+	}
+	for k, v := range overrides {
+		if strings.EqualFold(k, host) {
+			if ov := strings.TrimSpace(v); ov != "" {
+				return ov
+			}
+		}
+	}
+	return fallback
+}
+
+func summarizeLightResults(checks []domains.DomainCheck, oks []bool, rtts []time.Duration) (bool, time.Duration) {
 	all := true
 	var first, open time.Duration
 	for i, ok := range oks {
@@ -85,7 +113,7 @@ func (p *Prober) CheckSingleIP(ctx context.Context, ip string, checks []domains.
 
 	sem := make(chan struct{}, p.opts.Concurrency)
 	var done atomic.Int64
-	res := p.checkOneIP(ctx, sem, canonical, checks, &done, len(checks))
+	res := p.checkOneIP(ctx, sem, canonical, checks, &done, len(checks)+p.opts.LatencyProbes)
 	if err := ctx.Err(); err != nil {
 		return IPResult{}, err
 	}

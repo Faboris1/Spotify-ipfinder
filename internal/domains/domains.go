@@ -14,7 +14,6 @@ type DomainCheck struct {
 	Method        string
 	ExpectedCodes []int
 	CheckGeoBlock bool
-	Optional      bool
 }
 
 var defaultDomainList = []DomainCheck{
@@ -32,7 +31,7 @@ var defaultDomainList = []DomainCheck{
 	{Host: "accounts.scdn.co", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200, 403}},
 	{Host: "gew1-dealer.spotify.com", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{401}},
 	{Host: "www-growth.scdn.co", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200, 403}},
-	{Host: "scdn.co", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200, 403}, Optional: true},
+	{Host: "scdn.co", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200, 403}},
 	{Host: "www.scdn.co", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200, 403}},
 	{Host: "i.scdn.co", Path: "/image/ab67616d00001e02ff9ca10b55ce82ae553c8228", Method: http.MethodHead, ExpectedCodes: []int{200}},
 	{Host: "misc.scdn.co", Path: "/liked-songs/liked-songs-300.png", Method: http.MethodHead, ExpectedCodes: []int{200}},

@@ -132,19 +132,11 @@ func renderScanFramePixels(pixels []uint32, size int, frame int) {
 	brand.RenderStraightBGRA(pixels, size, brand.StatusScan, float64(f)/float64(scanFrameCount))
 }
 
-func createStatusIcon(kind IconKind) (uintptr, error) {
-	return createStatusIconAtSize(kind, nativeTrayIconSize(0))
-}
-
 func createStatusIconAtSize(kind IconKind, size int) (uintptr, error) {
 	size = clampIconSize(size)
 	return createBadgeIcon(size, func(pixels []uint32, s int) {
 		renderBadgePixels(pixels, s, kind)
 	})
-}
-
-func createScanFrameIcon(frame int) (uintptr, error) {
-	return createScanFrameIconAtSize(frame, nativeTrayIconSize(0))
 }
 
 func createScanFrameIconAtSize(frame, size int) (uintptr, error) {
@@ -217,7 +209,7 @@ func (c *Controller) rebuildIconsForSize(newSize int) bool {
 }
 
 func (c *Controller) rebuildIconsIfDPIChanged() bool {
-	return c.rebuildIconsForSize(nativeTrayIconSize(c.hwnd))
+	return c.rebuildIconsForSize(nativeTrayIconSize(c.hwnd.Load()))
 }
 
 func createBadgeIcon(size int, render func(pixels []uint32, size int)) (uintptr, error) {

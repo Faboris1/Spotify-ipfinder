@@ -198,22 +198,22 @@ func formatStepOKLine(t Theme, label, detail, elapsed string) string {
 
 // RenderStepWarn prints an amber warning line.
 func RenderStepWarn(w io.Writer, t Theme, msg string) {
-	_, _ = fmt.Fprintf(w, "%s%s %s\n", textIndent, t.Amber("▲"), t.Amber(msg))
+	_, _ = fmt.Fprintf(w, "%s%s %s\n", textIndent, t.Amber("▲"), t.Amber(SanitizeText(msg)))
 }
 
 // RenderStepErr prints a coral-red error line.
 func RenderStepErr(w io.Writer, t Theme, msg string) {
-	_, _ = fmt.Fprintf(w, "%s❌ %s\n", textIndent, t.Red(msg))
+	_, _ = fmt.Fprintf(w, "%s❌ %s\n", textIndent, t.Red(SanitizeText(msg)))
 }
 
 func formatStepFailLine(t Theme, label, summary string) string {
 	var b strings.Builder
 	b.WriteString(textIndent)
 	b.WriteString("❌ ")
-	b.WriteString(t.BoldWhite(label))
+	b.WriteString(t.BoldWhite(SanitizeText(label)))
 	if summary != "" {
 		b.WriteString("   ")
-		b.WriteString(t.Red(summary))
+		b.WriteString(t.Red(SanitizeText(summary)))
 	}
 	b.WriteByte('\n')
 	return b.String()
@@ -221,9 +221,9 @@ func formatStepFailLine(t Theme, label, summary string) string {
 
 // RenderStepInfo prints an info step line with green chevron.
 func RenderStepInfo(w io.Writer, t Theme, label, detail string) {
-	line := textIndent + t.Green("›") + " " + t.Secondary(label)
+	line := textIndent + t.Green("›") + " " + t.Secondary(SanitizeText(label))
 	if detail != "" {
-		line += "  " + t.Muted(detail)
+		line += "  " + t.Muted(SanitizeText(detail))
 	}
 	_, _ = io.WriteString(w, line+"\n")
 }
@@ -384,18 +384,6 @@ func latencyColor(d time.Duration, failed bool) lipgloss.Color {
 	return colorAmber
 }
 
-func formatLatency(t Theme, d time.Duration, failed bool) string {
-	s := fitVisible(formatLatencyPlain(d, failed), tableColWidths[3])
-	return t.renderFG(latencyColor(d, failed), false, s)
-}
-
-func formatMisc(t Theme, ok bool) string {
-	if ok {
-		return "✅"
-	}
-	return t.Muted("—")
-}
-
 func formatStatusPlain(rowPos int, working bool) string {
 	if working && rowPos == 0 {
 		return i18n.T("ui.table.status_best")
@@ -414,11 +402,6 @@ func statusColor(rowPos int, working bool) lipgloss.Color {
 		return colorSecondary
 	}
 	return colorMuted
-}
-
-func formatStatus(t Theme, rowPos int, working bool) string {
-	s := fitVisible(formatStatusPlain(rowPos, working), tableColWidths[5])
-	return t.renderFG(statusColor(rowPos, working), false, s)
 }
 
 func writeTableRow(w io.Writer, t Theme, cells [6]string) {
@@ -512,16 +495,15 @@ func RenderSummary(w io.Writer, t Theme, title, elapsed string, lines []string, 
 		barColor = colorRed
 		icon = "❌"
 	}
-	header := icon + " " + t.BoldWhite(title)
+	header := icon + " " + t.BoldWhite(SanitizeText(title))
 	if elapsed != "" {
-		header += "  " + t.Muted(elapsed)
+		header += "  " + t.Muted(SanitizeText(elapsed))
 	}
-	writeAccentBlock(w, t, barColor, header, lines)
-}
-
-// RenderFooter delegates to RenderSummary for success summaries.
-func RenderFooter(w io.Writer, t Theme, title, elapsed string, details []string) {
-	RenderSummary(w, t, title, elapsed, details, false)
+	cleanLines := make([]string, len(lines))
+	for i, line := range lines {
+		cleanLines[i] = SanitizeText(line)
+	}
+	writeAccentBlock(w, t, barColor, header, cleanLines)
 }
 
 // RenderEmptyState prints an amber-accent empty state with actionable recovery hints.

@@ -112,6 +112,31 @@ func TestNormalizeClamps(t *testing.T) {
 	if !reflect.DeepEqual(onlyBad.Normalize().ListURLs, sources.DefaultURLs()) {
 		t.Errorf("all-invalid ListURLs did not fall back to defaults")
 	}
+
+	highMin := Config{MinPassedDomains: 99, ExtraCDN: false}.Normalize()
+	if highMin.MinPassedDomains != 18 {
+		t.Errorf("MinPassedDomains(extra=false) = %d; want 18", highMin.MinPassedDomains)
+	}
+	highMinExtra := Config{MinPassedDomains: 99, ExtraCDN: true}.Normalize()
+	if highMinExtra.MinPassedDomains != 22 {
+		t.Errorf("MinPassedDomains(extra=true) = %d; want 22", highMinExtra.MinPassedDomains)
+	}
+}
+
+func TestLoadStripsUTF8BOM(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "bom-config.json")
+	raw := "\xef\xbb\xbf" + `{"concurrency": 16, "language": "en"}`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path, false)
+	if err != nil {
+		t.Fatalf("Load with BOM failed: %v", err)
+	}
+	if got.Concurrency != 16 || got.Language != "en" {
+		t.Fatalf("unexpected BOM config: %+v", got)
+	}
 }
 
 func TestResolveDataDirExplicit(t *testing.T) {

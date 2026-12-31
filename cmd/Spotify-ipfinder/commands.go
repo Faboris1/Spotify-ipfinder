@@ -5,9 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/autostart"
 	appcfg "github.com/Faboris1/Spotify-ipfinder/internal/config"
@@ -121,6 +125,7 @@ func runElevatedApplyHelper(
 		HostsPath: d.hostsPath, BackupDir: d.baseDir, IP: ip,
 		Domains: passed, DomainOverrides: maps.Clone(overrides),
 		ManagedHosts: managed, KeepBackups: keep, FlushDNS: appCfg.FlushDNSOnChange,
+		Lang: string(i18n.Current()),
 	}
 	res, err := elevate.RunHelperWithResult("", "apply", runner, func(reqP, resP string) []string {
 		return []string{"--elevated-apply", reqP, "--elevated-result", resP}
@@ -144,6 +149,7 @@ func attachElevatedHelpers(wd *watchdog.Deps, d deps, appCfg appcfg.Config, onWa
 		runner := func(args []string, timeout time.Duration) (int, error) { return baseRunner(ctx, args, timeout) }
 		req := elevate.ElevatedActionRequest{
 			HostsPath: d.hostsPath, BackupDir: d.baseDir, ManagedHosts: managed, FlushDNS: appCfg.FlushDNSOnChange,
+			Lang: string(i18n.Current()),
 		}
 		res, err := elevate.RunHelperWithResult("", "remove", runner, func(reqP, resP string) []string {
 			return []string{"--elevated-remove", reqP, "--elevated-result", resP}
@@ -157,6 +163,7 @@ func attachElevatedHelpers(wd *watchdog.Deps, d deps, appCfg appcfg.Config, onWa
 		runner := func(args []string, timeout time.Duration) (int, error) { return baseRunner(ctx, args, timeout) }
 		req := elevate.ElevatedActionRequest{
 			HostsPath: d.hostsPath, BackupDir: d.baseDir, ManagedHosts: domains.AllManagedHosts(true), FlushDNS: appCfg.FlushDNSOnChange,
+			Lang: string(i18n.Current()),
 		}
 		res, err := elevate.RunHelperWithResult("", "restore", runner, func(reqP, resP string) []string {
 			return []string{"--elevated-restore", reqP, "--elevated-result", resP}
@@ -182,7 +189,9 @@ func overlayWatchdogConfig(cfg config, appCfg appcfg.Config) appcfg.Config {
 		out.MinPassedDomains = cfg.MinPass
 	}
 	out.ExtraCDN = cfg.ExtraCDN
-	out.PruneDead = cfg.Prune
+	if cfg.Prune {
+		out.PruneDead = true
+	}
 	if cfg.Concurrency > 0 {
 		out.Concurrency = cfg.Concurrency
 	}
@@ -206,9 +215,16 @@ func buildWatchdogDeps(cfg config, appCfg appcfg.Config, d deps, onUpdate func(w
 	if removeResult == nil && d.removeManaged == nil {
 		removeResult = hosts.RemoveManagedWithResult
 	}
+	prober := d.prober
+	if prober == nil {
+		prober = makeProber(cfg, nil, nil)
+	}
 	wd := watchdog.Deps{
 		Config: svcCfg, DataDir: d.baseDir, HostsPath: d.hostsPath,
-		Prober: makeProber(cfg, nil, nil), Now: d.now, FetchOnlineIPs: d.fetchOnlineIPs,
+		ProtectedBackupDir:        hosts.ProtectedBackupDir(),
+		RequireProtectedBackupDir: runtime.GOOS == "windows",
+		Prober:                    prober, Now: d.now, FetchOnlineIPs: d.fetchOnlineIPs,
+		FetchSmartCandidates: d.fetchSmartCandidates, FetchRegionalDomains: d.fetchRegionalDomains,
 		LoadIPs: d.loadIPs, SaveIPs: d.saveIPs, WriteResults: d.writeResults,
 		SaveResultsJSON: d.saveResultsJSON, LoadResultsJSON: d.loadResultsJSON,
 		ReadStatus: d.readStatus, UpdateHosts: d.updateHostsOpts, UpdateHostsDomainIPs: d.updateHostsDomainIPs,
@@ -256,6 +272,34 @@ func disableWatchdogWrites(wd *watchdog.Deps) {
 	wd.ElevatedRestore = nil
 }
 
+func newWatchActionHandler(watchCtx context.Context, svc *watchdog.Service, spawn func(func())) func(string) {
+	var lightBusy, spotifyBusy atomic.Bool
+	return func(action string) {
+		switch action {
+		case "pause":
+			svc.SetManualPaused(!svc.Snapshot().ManualPaused)
+		case "scan":
+			spawn(func() { svc.FullScanAndApply(watchCtx, "manual", true, false) })
+		case "light":
+			if !lightBusy.CompareAndSwap(false, true) {
+				return
+			}
+			spawn(func() {
+				defer lightBusy.Store(false)
+				svc.RunManualLightCheck(watchCtx)
+			})
+		case "spotify":
+			if !spotifyBusy.CompareAndSwap(false, true) {
+				return
+			}
+			spawn(func() {
+				defer spotifyBusy.Store(false)
+				_ = svc.RestartSpotify(watchCtx)
+			})
+		}
+	}
+}
+
 func runWatch(ctx context.Context, cfg config, appCfg appcfg.Config, d deps) int {
 	if d.configLoadErr != nil {
 		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.err.config_readonly", d.configLoadErr))
@@ -279,27 +323,14 @@ func runWatch(ctx context.Context, cfg config, appCfg appcfg.Config, d deps) int
 	svc.SetWakeFunc(wd.Wake)
 	wd.Start(watchCtx)
 
-	onAction := func(action string) {
-		switch action {
-		case "pause":
-			svc.SetManualPaused(!svc.Snapshot().ManualPaused)
-		case "scan":
-			spawn(func() { svc.FullScanAndApply(watchCtx, "manual", true, false) })
-		case "light":
-			spawn(func() { svc.RunLightCheck(watchCtx) })
-		case "spotify":
-			spawn(func() { _ = svc.RestartSpotify(watchCtx) })
-		}
-	}
-
-	err := d.runWatchUI(watchCtx, d.stdin, d.stdout, d.theme, svc.Snapshot, onAction)
+	err := d.runWatchUI(watchCtx, d.stdin, d.stdout, d.theme, svc.Snapshot, newWatchActionHandler(watchCtx, svc, spawn))
 	cancel()
 	wd.Stop()
 	spawnMu.Lock()
 	closing = true
 	spawnMu.Unlock()
 	wg.Wait()
-	if err != nil {
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, tea.ErrProgramKilled) {
 		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.watch_panel", err))
 		return 1
 	}
@@ -340,7 +371,12 @@ func applyPickedIP(ctx context.Context, cfg config, explicit map[string]bool, ap
 		return code
 	}
 	keep := normalizeKeepBackups(appCfg.KeepBackups)
-	changed, err := d.updateHostsOpts(d.hostsPath, d.baseDir, res.IP, res.PassedDomains, domains.AllManagedHosts(cfg.ExtraCDN), keep, false)
+	backupDir, err := resolveCLIBackupDir(d)
+	if err != nil {
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.hosts_update", err))
+		return 1
+	}
+	changed, err := d.updateHostsOpts(d.hostsPath, backupDir, res.IP, res.PassedDomains, domains.AllManagedHosts(cfg.ExtraCDN), keep, false)
 	if err != nil {
 		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.hosts_update", err))
 		return 1
@@ -403,8 +439,8 @@ func applyAutostartMode(ctx context.Context, mode string, d deps) error {
 	baseRunner := resolveElevatedRunner(d)
 	runner := func(args []string, timeout time.Duration) (int, error) { return baseRunner(ctx, args, timeout) }
 	_, err := elevate.RunHelperWithResult("", elevatedHelperAutoname, runner, func(_, resPath string) []string {
-		return []string{"--elevated-autostart", mode, "--elevated-result", resPath}
-	}, struct{}{}, elevatedHelperTimeout)
+		return []string{"--elevated-autostart", mode, "--elevated-result", resPath, "--lang", string(i18n.Current())}
+	}, elevate.ElevatedAutostartRequest{Lang: string(i18n.Current())}, elevatedHelperTimeout)
 	return err
 }
 

@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,8 +15,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/sources"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const (
@@ -24,6 +27,7 @@ const (
 	maxListURLs    = 32
 	appDirName     = "Spotify-ipfinder"
 	currentVersion = 1
+	utf8BOM        = "\xef\xbb\xbf"
 )
 
 // WatchdogConfig controls the background connectivity watchdog.
@@ -97,7 +101,7 @@ func (c Config) Normalize() Config {
 	} else {
 		c.Language = ""
 	}
-	c.MinPassedDomains = max(c.MinPassedDomains, 1)
+	c.MinPassedDomains = clamp(c.MinPassedDomains, 1, len(domains.DefaultDomains(c.ExtraCDN)))
 	c.Concurrency = clamp(c.Concurrency, 1, 128)
 	c.TimeoutSec = clamp(c.TimeoutSec, 1, 30)
 	c.KeepBackups = clamp(c.KeepBackups, 1, 100)
@@ -298,6 +302,7 @@ func readConfig(path string, f *os.File) (Config, error) {
 		return Default().Normalize(), fmt.Errorf("config %s exceeds maximum allowed size (%d bytes)", path, maxConfigBytes)
 	}
 
+	data = bytes.TrimPrefix(data, []byte(utf8BOM))
 	cfg := Default()
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Default().Normalize(), fmt.Errorf("parse config %s: %w", path, err)
@@ -306,6 +311,9 @@ func readConfig(path string, f *os.File) (Config, error) {
 }
 
 func checkReplaceTarget(dst string) error {
+	if reparse, err := winutil.IsReparsePoint(dst); err == nil && reparse {
+		return fmt.Errorf("refusing to replace reparse point config %s", dst)
+	}
 	info, err := os.Lstat(dst)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

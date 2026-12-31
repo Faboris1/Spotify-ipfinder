@@ -7,11 +7,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
+	"github.com/Faboris1/Spotify-ipfinder/internal/netutil"
 )
 
 const (
@@ -182,7 +185,7 @@ func (p *Prober) FullCheck(ctx context.Context, aliveIPs []string, checks []doma
 	sem := make(chan struct{}, p.opts.Concurrency)
 	jobs := makeIndexJobs(len(aliveIPs))
 	var stage2Done atomic.Int64
-	totalProbes := len(aliveIPs) * len(checks)
+	totalProbes := len(aliveIPs) * (len(checks) + p.opts.LatencyProbes)
 	var wg sync.WaitGroup
 	for range min(p.opts.Concurrency, len(aliveIPs)) {
 		wg.Add(1)
@@ -207,7 +210,7 @@ func (p *Prober) FullCheck(ctx context.Context, aliveIPs []string, checks []doma
 func (p *Prober) fullCheckOne(ctx context.Context, sem chan struct{}, targetIP string, checks []domains.DomainCheck, doneCount *atomic.Int64, totalProbes int) IPResult {
 	canonical, ok := p.isAllowedIP(targetIP)
 	if !ok {
-		for range checks {
+		for range len(checks) + p.opts.LatencyProbes {
 			p.reportStage2(doneCount, totalProbes)
 		}
 		return failedIPResult(targetIP, checks)
@@ -328,7 +331,7 @@ func (p *Prober) checkOneIP(ctx context.Context, sem chan struct{}, ip string, c
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		latency, latencyOK = p.measureLatency(ctx, sem, ip)
+		latency, latencyOK = p.measureLatency(ctx, sem, ip, doneCount, totalProbes)
 	}()
 
 	wg.Wait()
@@ -351,7 +354,7 @@ func (p *Prober) checkOneIP(ctx context.Context, sem chan struct{}, ip string, c
 	return res
 }
 
-func (p *Prober) measureLatency(ctx context.Context, sem chan struct{}, ip string) (time.Duration, bool) {
+func (p *Prober) measureLatency(ctx context.Context, sem chan struct{}, ip string, doneCount *atomic.Int64, totalProbes int) (time.Duration, bool) {
 	samples := make([]time.Duration, 0, p.opts.LatencyProbes)
 	for range p.opts.LatencyProbes {
 		elapsed, ok, acquired := p.latencyProbeWithSem(ctx, sem, ip)
@@ -361,6 +364,7 @@ func (p *Prober) measureLatency(ctx context.Context, sem chan struct{}, ip strin
 		if ok {
 			samples = append(samples, elapsed)
 		}
+		p.reportStage2(doneCount, totalProbes)
 	}
 	if len(samples) == 0 {
 		return 0, false
@@ -454,8 +458,12 @@ func evaluateResponse(resp *http.Response, check domains.DomainCheck) bool {
 		return false
 	}
 	if check.CheckGeoBlock {
+		if isGeoBlocked(resp.Header.Get("Location"), nil) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodyBytes))
+			return false
+		}
 		bodyBytes, err := readGeoBlockBody(resp, maxGeoBlockBodyBytes)
-		if err != nil || isGeoBlocked(resp.Header.Get("Location"), bodyBytes) {
+		if err != nil || isGeoBlocked("", bodyBytes) {
 			return false
 		}
 		return true
@@ -470,7 +478,10 @@ func readGeoBlockBody(resp *http.Response, limit int64) ([]byte, error) {
 	switch enc {
 	case "", "identity":
 	case "gzip":
-		gr, err := gzip.NewReader(resp.Body)
+		gr, err := gzip.NewReader(io.LimitReader(resp.Body, limit*2))
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -487,11 +498,13 @@ func (p *Prober) newClient(ip, host string) (*http.Client, *http.Transport) {
 		Timeout:   p.opts.Timeout,
 		KeepAlive: -1,
 	}
-	targetAddr := dialTarget(ip, host, p.opts.Port)
 	transport := &http.Transport{
 		Proxy: nil, // Explicitly bypass HTTP_PROXY/HTTPS_PROXY/ALL_PROXY.
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp4", targetAddr)
+			if ip == "" && !p.opts.AllowNonPublic {
+				return dialSystemPublic(ctx, dialer, host, p.opts.Port)
+			}
+			return dialer.DialContext(ctx, "tcp4", dialTarget(ip, host, p.opts.Port))
 		},
 		TLSClientConfig: &tls.Config{
 			ServerName: host,
@@ -510,6 +523,36 @@ func (p *Prober) newClient(ip, host string) (*http.Client, *http.Transport) {
 		},
 	}
 	return client, transport
+}
+
+func dialSystemPublic(ctx context.Context, dialer *net.Dialer, host, port string) (net.Conn, error) {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if !netutil.IsPublicAddr(addr) || !addr.Is4() {
+			return nil, fmt.Errorf("probe: refusing non-public IP %s", addr)
+		}
+		return dialer.DialContext(ctx, "tcp4", net.JoinHostPort(addr.String(), port))
+	}
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("probe: no IPv4 addresses resolved for %s", host)
+	}
+	for _, addr := range addrs {
+		if !netutil.IsPublicAddr(addr) {
+			return nil, fmt.Errorf("probe: refusing non-public IP %s for %s", addr, host)
+		}
+	}
+	var lastErr error
+	for _, addr := range addrs {
+		conn, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort(addr.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // dialTarget returns the TCP address to dial: ip:port when ip is set, otherwise

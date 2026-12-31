@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const likedCoverDomain = "misc.scdn.co"
@@ -16,6 +18,7 @@ type Status struct {
 	Active          bool
 	IP              string
 	Domains         []string
+	DomainIPs       map[string]string
 	HasLikedCover   bool
 	HasOrigBackup   bool
 	HasLatestBackup bool
@@ -61,6 +64,9 @@ func ReadStatus(hostsPath, backupDir string) (Status, error) {
 }
 
 func regularFileExists(path string) bool {
+	if rp, err := winutil.IsReparsePoint(path); err != nil || rp {
+		return false
+	}
 	info, err := os.Lstat(path)
 	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
 }
@@ -121,6 +127,7 @@ func applyBlockEntries(st *Status, entries []blockEntry) {
 	var firstAddr netip.Addr
 	hasFirstAddr := false
 	seen := make(map[string]struct{})
+	domainIPs := make(map[string]string, len(entries))
 	for _, entry := range entries {
 		if !hasFirstAddr {
 			firstAddr = entry.addr
@@ -134,6 +141,7 @@ func applyBlockEntries(st *Status, entries []blockEntry) {
 			}
 			seen[domain] = struct{}{}
 			st.Domains = append(st.Domains, domain)
+			domainIPs[domain] = entry.ip
 			if domain == likedCoverDomain {
 				st.HasLikedCover = true
 			}
@@ -142,6 +150,7 @@ func applyBlockEntries(st *Status, entries []blockEntry) {
 	st.IP = primaryBlockIP(entries)
 	if len(st.Domains) > 0 {
 		st.Active = true
+		st.DomainIPs = domainIPs
 	}
 }
 

@@ -5,171 +5,15 @@ package flyout
 import (
 	"fmt"
 	"math"
-	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
-var (
-	modUser32   = syscall.NewLazyDLL("user32.dll")
-	modKernel32 = syscall.NewLazyDLL("kernel32.dll")
-	modGdi32    = syscall.NewLazyDLL("gdi32.dll")
-	modDwmapi   = syscall.NewLazyDLL("dwmapi.dll")
-	modShcore   = syscall.NewLazyDLL("shcore.dll")
-
-	procRegisterClassExW              = modUser32.NewProc("RegisterClassExW")
-	procCreateWindowExW               = modUser32.NewProc("CreateWindowExW")
-	procDestroyWindow                 = modUser32.NewProc("DestroyWindow")
-	procDefWindowProcW                = modUser32.NewProc("DefWindowProcW")
-	procShowWindow                    = modUser32.NewProc("ShowWindow")
-	procSetWindowPos                  = modUser32.NewProc("SetWindowPos")
-	procSetLayeredWindowAttrs         = modUser32.NewProc("SetLayeredWindowAttributes")
-	procSetForegroundWindow           = modUser32.NewProc("SetForegroundWindow")
-	procGetForegroundWindow           = modUser32.NewProc("GetForegroundWindow")
-	procIsWindow                      = modUser32.NewProc("IsWindow")
-	procIsWindowVisible               = modUser32.NewProc("IsWindowVisible")
-	procBeginPaint                    = modUser32.NewProc("BeginPaint")
-	procEndPaint                      = modUser32.NewProc("EndPaint")
-	procInvalidateRect                = modUser32.NewProc("InvalidateRect")
-	procUpdateWindow                  = modUser32.NewProc("UpdateWindow")
-	procPostMessageW                  = modUser32.NewProc("PostMessageW")
-	procSetTimer                      = modUser32.NewProc("SetTimer")
-	procKillTimer                     = modUser32.NewProc("KillTimer")
-	procGetKeyState                   = modUser32.NewProc("GetKeyState")
-	procTrackMouseEvent               = modUser32.NewProc("TrackMouseEvent")
-	procSetCapture                    = modUser32.NewProc("SetCapture")
-	procReleaseCapture                = modUser32.NewProc("ReleaseCapture")
-	procLoadCursorW                   = modUser32.NewProc("LoadCursorW")
-	procSetCursor                     = modUser32.NewProc("SetCursor")
-	procMonitorFromPoint              = modUser32.NewProc("MonitorFromPoint")
-	procGetMonitorInfoW               = modUser32.NewProc("GetMonitorInfoW")
-	procGetDpiForWindow               = modUser32.NewProc("GetDpiForWindow")
-	procSetProcessDpiAwarenessContext = modUser32.NewProc("SetProcessDpiAwarenessContext")
-	procSetProcessDPIAware            = modUser32.NewProc("SetProcessDPIAware")
-	procSetProcessDpiAwareness        = modShcore.NewProc("SetProcessDpiAwareness")
-	procGetDpiForMonitor              = modShcore.NewProc("GetDpiForMonitor")
-	procSystemParametersInfoW         = modUser32.NewProc("SystemParametersInfoW")
-	procGetModuleHandleW              = modKernel32.NewProc("GetModuleHandleW")
-	procCreateCompatibleDC            = modGdi32.NewProc("CreateCompatibleDC")
-	procCreateDIBSection              = modGdi32.NewProc("CreateDIBSection")
-	procSelectObject                  = modGdi32.NewProc("SelectObject")
-	procDeleteObject                  = modGdi32.NewProc("DeleteObject")
-	procDeleteDC                      = modGdi32.NewProc("DeleteDC")
-	procBitBlt                        = modGdi32.NewProc("BitBlt")
-
-	flyoutClassOnce sync.Once
-	flyoutClassErr  error
-	dpiAwareOnce    sync.Once
-	flyoutWndProc   = syscall.NewCallback(wndProc)
-	activeFlyouts   sync.Map // map[uintptr]*Window
-	flyoutClassName = "SpotifyIPFinderFlyoutWindow"
-)
-
-const (
-	wsPopup        = 0x80000000
-	wsExToolWindow = 0x00000080
-	wsExTopmost    = 0x00000008
-	wsExLayered    = 0x00080000
-	csDropShadow   = 0x00020000
-	swHide         = 0
-	swShow         = 5
-	swpNoZOrder    = 0x0004
-	swpNoActivate  = 0x0010
-	swpShowWindow  = 0x0040
-	hwndTopmost    = ^uintptr(0)
-	lwaAlpha       = 0x02
-
-	wmDestroy        = 0x0002
-	wmActivate       = 0x0006
-	wmPaint          = 0x000F
-	wmEraseBkgnd     = 0x0014
-	wmSettingChange  = 0x001A
-	wmSetCursor      = 0x0020
-	wmKeyDown        = 0x0100
-	wmTimer          = 0x0113
-	wmMouseMove      = 0x0200
-	wmLButtonDown    = 0x0201
-	wmLButtonUp      = 0x0202
-	wmMouseWheel     = 0x020A
-	wmCaptureChanged = 0x0215
-	wmMouseLeave     = 0x02A3
-	wmDpiChanged     = 0x02E0
-	wmApp            = 0x8000
-	wmFlyoutRefresh  = wmApp + 11
-
-	waInactive                      = 0
-	htClient                        = 1
-	tmeLeave                        = 0x00000002
-	idcArrow                        = 32512
-	idcHand                         = 32649
-	monitorDefaultToNearest         = 2
-	mdtEffectiveDPI                 = 0
-	dpiAwarenessContextPerMonitorV2 = ^uintptr(3) // -4
-	processPerMonitorDPIAware       = 2
-	spiGetClientAreaAnim            = 0x1042
-	flyoutAnimTimerID               = 1
-
-	vkTab    = 0x09
-	vkReturn = 0x0D
-	vkShift  = 0x10
-	vkEscape = 0x1B
-	vkSpace  = 0x20
-	vkPrior  = 0x21
-	vkNext   = 0x22
-	vkEnd    = 0x23
-	vkHome   = 0x24
-	vkLeft   = 0x25
-	vkUp     = 0x26
-	vkRight  = 0x27
-	vkDown   = 0x28
-)
-
-type wndClassExW struct {
-	cbSize        uint32
-	style         uint32
-	lpfnWndProc   uintptr
-	cbClsExtra    int32
-	cbWndExtra    int32
-	hInstance     uintptr
-	hIcon         uintptr
-	hCursor       uintptr
-	hbrBackground uintptr
-	lpszMenuName  *uint16
-	lpszClassName *uint16
-	hIconSm       uintptr
-}
-
-type winRect struct {
-	left, top, right, bottom int32
-}
-
-type monitorInfo struct {
-	cbSize    uint32
-	rcMonitor winRect
-	rcWork    winRect
-	dwFlags   uint32
-}
-
-type paintStruct struct {
-	hdc         uintptr
-	fErase      int32
-	rcPaint     winRect
-	fRestore    int32
-	fIncUpdate  int32
-	rgbReserved [32]byte
-}
-
-type trackMouseEventData struct {
-	cbSize      uint32
-	dwFlags     uint32
-	hwndTrack   uintptr
-	dwHoverTime uint32
-}
-
 // Window hosts the native Win32 Spotify Encore Dark tray flyout.
 type Window struct {
-	hwnd               uintptr
+	hwnd               atomic.Uintptr
 	ownerHwnd          uintptr
 	prevFg             uintptr
 	state              *State
@@ -184,8 +28,10 @@ type Window struct {
 	timerRunning       bool
 	timerMs            uint32
 	tracking           bool
-	inConfirm          bool
+	confirmDepth       int
 	inReleaseCapture   bool
+	lastMouseX         float32
+	lastMouseY         float32
 	appliedAlpha       int
 	appliedX           int32
 	appliedY           int32
@@ -197,52 +43,7 @@ type Window struct {
 	iconDPI            int
 	lastTick           time.Time
 	lastDeactivateHide time.Time
-	closed             bool
-}
-
-func registerFlyoutClass() error {
-	flyoutClassOnce.Do(func() {
-		hInst, _, _ := procGetModuleHandleW.Call(0)
-		cls, err := syscall.UTF16PtrFromString(flyoutClassName)
-		if err != nil {
-			flyoutClassErr = err
-			return
-		}
-		cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
-		wc := wndClassExW{
-			cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-			style:         csDropShadow,
-			lpfnWndProc:   flyoutWndProc,
-			hInstance:     hInst,
-			hCursor:       cursor,
-			lpszClassName: cls,
-		}
-		atom, _, callErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
-		if atom == 0 && callErr != syscall.Errno(1410) {
-			flyoutClassErr = fmt.Errorf("RegisterClassExW failed: %v", callErr)
-		}
-	})
-	return flyoutClassErr
-}
-
-// EnableDPIAwareness opts the process into Per-Monitor V2 DPI awareness,
-// falling back to Per-Monitor v1 and system DPI awareness on older Windows.
-func EnableDPIAwareness() {
-	dpiAwareOnce.Do(func() {
-		if procSetProcessDpiAwarenessContext.Find() == nil {
-			if r, _, _ := procSetProcessDpiAwarenessContext.Call(dpiAwarenessContextPerMonitorV2); r != 0 {
-				return
-			}
-		}
-		if procSetProcessDpiAwareness.Find() == nil {
-			if r, _, _ := procSetProcessDpiAwareness.Call(processPerMonitorDPIAware); r == 0 {
-				return
-			}
-		}
-		if procSetProcessDPIAware.Find() == nil {
-			procSetProcessDPIAware.Call()
-		}
-	})
+	closed             atomic.Bool
 }
 
 // New creates a hidden native Win32 flyout window wired to cb.
@@ -262,8 +63,8 @@ func New(ownerHwnd uintptr, cb Callbacks) (*Window, error) {
 		winH:         int(LogicalHeight),
 		appliedAlpha: -1,
 	}
-	wrapped := w.wrapCallbacks(cb)
-	w.state = NewState(wrapped)
+	w.state = NewState(w.wrapCallbacks(cb))
+	w.state.isClosed = w.closed.Load
 	w.refreshReducedMotion()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
@@ -280,7 +81,7 @@ func New(ownerHwnd uintptr, cb Callbacks) (*Window, error) {
 	if hwnd == 0 {
 		return nil, fmt.Errorf("CreateWindowExW failed: %v", callErr)
 	}
-	w.hwnd = hwnd
+	w.hwnd.Store(hwnd)
 	activeFlyouts.Store(hwnd, w)
 	applyDWMChrome(hwnd)
 	w.updateDPI(queryWindowDPI(hwnd))
@@ -301,8 +102,11 @@ func (w *Window) wrapCallbacks(cb Callbacks) Callbacks {
 	origConfirm := cb.Confirm
 	if origConfirm != nil {
 		cb.Confirm = func(title, msg string) bool {
-			w.inConfirm = true
-			defer func() { w.inConfirm = false }()
+			if w.closed.Load() {
+				return false
+			}
+			w.confirmDepth++
+			defer func() { w.confirmDepth-- }()
 			return origConfirm(title, msg)
 		}
 	}
@@ -311,7 +115,7 @@ func (w *Window) wrapCallbacks(cb Callbacks) Callbacks {
 
 // Toggle shows the flyout near (anchorX, anchorY) if hidden, or hides it if visible.
 func (w *Window) Toggle(anchorX, anchorY int32) {
-	if w == nil || w.closed || w.hwnd == 0 {
+	if w == nil || w.closed.Load() || w.hwnd.Load() == 0 {
 		return
 	}
 	if w.state.Anim.Hiding || (!w.lastDeactivateHide.IsZero() && time.Since(w.lastDeactivateHide) < 250*time.Millisecond) {
@@ -333,30 +137,42 @@ func (w *Window) reanchor() float32 {
 
 // Show positions, updates, and smoothly animates the flyout into view.
 func (w *Window) Show(anchorX, anchorY int32) {
-	if w == nil || w.closed || w.hwnd == 0 {
+	if w == nil || w.closed.Load() {
 		return
 	}
-	w.prevFg, _, _ = procGetForegroundWindow.Call()
+	hwnd := w.hwnd.Load()
+	if hwnd == 0 {
+		return
+	}
+	if !w.state.Anim.Visible {
+		w.prevFg, _, _ = procGetForegroundWindow.Call()
+	}
 	w.anchorX = anchorX
 	w.anchorY = anchorY
 	w.refreshReducedMotion()
 	if w.state.CB.Snapshot != nil {
 		w.state.SyncSnapshot(w.state.CB.Snapshot())
 	}
-	w.updateDPI(queryMonitorDPI(anchorX, anchorY, w.hwnd))
+	w.updateDPI(queryMonitorDPI(anchorX, anchorY, hwnd))
 	enterDY := w.reanchor()
 	w.state.Anim.StartShow(enterDY)
 	w.lastTick = time.Now()
 	w.applyWindowTransform()
-	procShowWindow.Call(w.hwnd, swShow)
-	procSetForegroundWindow.Call(w.hwnd)
+	procShowWindow.Call(hwnd, swShow)
+	procSetForegroundWindow.Call(hwnd)
 	w.repaintNow()
 	w.stepTimer(0)
+	if fn := w.state.CB.OnShown; fn != nil {
+		go func() {
+			defer func() { _ = recover() }()
+			fn()
+		}()
+	}
 }
 
 // Hide smoothly dismisses the flyout (or hides immediately under ReducedMotion).
 func (w *Window) Hide() {
-	if w == nil || w.closed || w.hwnd == 0 {
+	if w == nil || w.closed.Load() || w.hwnd.Load() == 0 {
 		return
 	}
 	if !w.state.Anim.Visible {
@@ -372,12 +188,18 @@ func (w *Window) Hide() {
 }
 
 func (w *Window) finishHide() {
+	w.state.Anim.ClearHideDone()
+	w.tracking = false
+	w.state.ResetInteraction()
 	w.syncTimer(false, 0)
 	w.appliedAlpha = -1
 	w.appliedW, w.appliedH = 0, 0
 	w.freeBackbuf()
-	procShowWindow.Call(w.hwnd, swHide)
-	if w.prevFg != 0 && w.prevFg != w.hwnd {
+	hwnd := w.hwnd.Load()
+	if hwnd != 0 {
+		procShowWindow.Call(hwnd, swHide)
+	}
+	if w.prevFg != 0 && w.prevFg != hwnd {
 		if ok, _, _ := procIsWindow.Call(w.prevFg); ok != 0 {
 			procSetForegroundWindow.Call(w.prevFg)
 		}
@@ -387,27 +209,27 @@ func (w *Window) finishHide() {
 
 // Refresh schedules a thread-safe snapshot reload and repaint from any goroutine.
 func (w *Window) Refresh() {
-	if w == nil || w.closed || w.hwnd == 0 {
+	if w == nil || w.closed.Load() {
 		return
 	}
-	procPostMessageW.Call(w.hwnd, wmFlyoutRefresh, 0, 0)
+	if hwnd := w.hwnd.Load(); hwnd != 0 {
+		procPostMessageW.Call(hwnd, wmFlyoutRefresh, 0, 0)
+	}
 }
 
 // Close stops timers and destroys the native flyout window.
 func (w *Window) Close() {
-	if w == nil || w.closed {
+	if w == nil || w.closed.Swap(true) {
 		return
 	}
-	w.closed = true
 	w.syncTimer(false, 0)
 	w.freeBackbuf()
-	if w.hwnd != 0 {
-		procSendMessageW.Call(w.hwnd, wmSetIcon, iconSmall, 0)
-		procSendMessageW.Call(w.hwnd, wmSetIcon, iconBig, 0)
+	if hwnd := w.hwnd.Swap(0); hwnd != 0 {
+		procSendMessageW.Call(hwnd, wmSetIcon, iconSmall, 0)
+		procSendMessageW.Call(hwnd, wmSetIcon, iconBig, 0)
 		w.destroyWindowIcons()
-		activeFlyouts.Delete(w.hwnd)
-		procDestroyWindow.Call(w.hwnd)
-		w.hwnd = 0
+		activeFlyouts.Delete(hwnd)
+		procDestroyWindow.Call(hwnd)
 	} else {
 		w.destroyWindowIcons()
 	}
@@ -433,33 +255,38 @@ func (w *Window) refreshReducedMotion() {
 }
 
 func (w *Window) applyWindowTransform() {
+	hwnd := w.hwnd.Load()
+	if hwnd == 0 {
+		return
+	}
 	alpha := int(math.Round(Clamp01(w.state.Anim.WinAlpha.Current/255.0) * 255))
 	if alpha != w.appliedAlpha {
-		procSetLayeredWindowAttrs.Call(w.hwnd, 0, uintptr(byte(alpha)), lwaAlpha)
+		procSetLayeredWindowAttrs.Call(hwnd, 0, uintptr(byte(alpha)), lwaAlpha)
 		w.appliedAlpha = alpha
 	}
 	dy := int32(math.Round(w.state.Anim.WinDY.Current * w.scale))
 	posX, posY, ww, wh := w.baseX, w.baseY+dy, w.winW, w.winH
 	if posX != w.appliedX || posY != w.appliedY || ww != w.appliedW || wh != w.appliedH {
 		w.appliedX, w.appliedY, w.appliedW, w.appliedH = posX, posY, ww, wh
-		procSetWindowPos.Call(w.hwnd, hwndTopmost, uintptr(int64(posX)), uintptr(int64(posY)), uintptr(ww), uintptr(wh), swpNoActivate)
+		procSetWindowPos.Call(hwnd, hwndTopmost, uintptr(int64(posX)), uintptr(int64(posY)), uintptr(ww), uintptr(wh), swpNoActivate)
 	}
 }
 
 func (w *Window) syncTimer(needsMore bool, intervalMs uint32) {
-	if w.hwnd == 0 {
+	hwnd := w.hwnd.Load()
+	if hwnd == 0 {
 		return
 	}
 	if !needsMore || intervalMs == 0 {
 		if w.timerRunning {
-			procKillTimer.Call(w.hwnd, flyoutAnimTimerID)
+			procKillTimer.Call(hwnd, flyoutAnimTimerID)
 			w.timerRunning = false
 			w.timerMs = 0
 		}
 		return
 	}
 	if !w.timerRunning || w.timerMs != intervalMs {
-		if r, _, _ := procSetTimer.Call(w.hwnd, flyoutAnimTimerID, uintptr(intervalMs), 0); r != 0 {
+		if r, _, _ := procSetTimer.Call(hwnd, flyoutAnimTimerID, uintptr(intervalMs), 0); r != 0 {
 			w.timerRunning = true
 			w.timerMs = intervalMs
 		}
@@ -467,8 +294,8 @@ func (w *Window) syncTimer(needsMore bool, intervalMs uint32) {
 }
 
 func (w *Window) stepTimer(dtSec float64) {
-	scanning := w.state.Snap.State == "scanning"
-	needsMore, intervalMs := w.state.Anim.Advance(dtSec, scanning)
+	busy := w.state.Snap.State == "scanning" || isUpdateBusy(w.state.Snap.UpdateState)
+	needsMore, intervalMs := w.state.Anim.Advance(dtSec, busy)
 	w.state.ScrollY = float32(w.state.Anim.ScrollY.Current)
 	if w.state.Anim.HideDone() {
 		w.finishHide()
@@ -483,18 +310,26 @@ func (w *Window) stepTimer(dtSec float64) {
 }
 
 func (w *Window) repaintNow() {
-	procInvalidateRect.Call(w.hwnd, 0, 0)
-	procUpdateWindow.Call(w.hwnd)
+	if hwnd := w.hwnd.Load(); hwnd != 0 {
+		procInvalidateRect.Call(hwnd, 0, 0)
+		procUpdateWindow.Call(hwnd)
+	}
 }
 
 func (w *Window) handleRefresh() {
 	if w.state.CB.Snapshot != nil {
 		w.state.SyncSnapshot(w.state.CB.Snapshot())
 	}
-	if vis, _, _ := procIsWindowVisible.Call(w.hwnd); vis != 0 {
+	hwnd := w.hwnd.Load()
+	if hwnd == 0 {
+		return
+	}
+	if vis, _, _ := procIsWindowVisible.Call(hwnd); vis != 0 {
 		w.stepTimer(0)
 		w.repaintNow()
+		return
 	}
+	w.state.Anim.ExpireTransient()
 }
 
 func (w *Window) handleMessage(msg uint32, wParam, lParam uintptr) uintptr {
@@ -519,7 +354,7 @@ func (w *Window) handleMessage(msg uint32, wParam, lParam uintptr) uintptr {
 	case wmKeyDown:
 		return w.handleKeyDown(wParam)
 	}
-	r, _, _ := procDefWindowProcW.Call(w.hwnd, uintptr(msg), wParam, lParam)
+	r, _, _ := procDefWindowProcW.Call(w.hwnd.Load(), uintptr(msg), wParam, lParam)
 	return r
 }
 
@@ -532,8 +367,10 @@ func (w *Window) handleLifecycleMsg(msg uint32, wParam, _ uintptr) (bool, uintpt
 		return true, 0
 	case wmSettingChange:
 		w.refreshReducedMotion()
-		w.stepTimer(0)
-		w.repaintNow()
+		if w.state.Anim.Visible {
+			w.stepTimer(0)
+			w.repaintNow()
+		}
 		return true, 0
 	case wmDpiChanged:
 		newDPI := int(uint16(wParam & 0xFFFF))
@@ -548,7 +385,7 @@ func (w *Window) handleLifecycleMsg(msg uint32, wParam, _ uintptr) (bool, uintpt
 		}
 		return true, 0
 	case wmActivate:
-		if uint16(wParam&0xFFFF) == waInactive && !w.inConfirm && w.state.Anim.Visible && !w.state.Anim.Hiding {
+		if uint16(wParam&0xFFFF) == waInactive && w.confirmDepth == 0 && w.state.Anim.Visible && !w.state.Anim.Hiding {
 			w.prevFg = 0
 			w.lastDeactivateHide = time.Now()
 			w.Hide()
@@ -560,10 +397,13 @@ func (w *Window) handleLifecycleMsg(msg uint32, wParam, _ uintptr) (bool, uintpt
 		}
 		return true, 0
 	case wmDestroy:
+		w.closed.Store(true)
 		w.syncTimer(false, 0)
 		w.freeBackbuf()
 		w.destroyWindowIcons()
-		activeFlyouts.Delete(w.hwnd)
+		if hwnd := w.hwnd.Swap(0); hwnd != 0 {
+			activeFlyouts.Delete(hwnd)
+		}
 		return true, 0
 	}
 	return false, 0
@@ -590,8 +430,12 @@ func (w *Window) freeBackbuf() {
 }
 
 func (w *Window) handlePaint() {
+	hwnd := w.hwnd.Load()
+	if hwnd == 0 {
+		return
+	}
 	var ps paintStruct
-	hdc, _, _ := procBeginPaint.Call(w.hwnd, uintptr(unsafe.Pointer(&ps)))
+	hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 	if hdc != 0 {
 		if buf, err := w.ensureBackbuf(); err == nil {
 			if paintStateToDC(buf.hdcMem, w.scale, w.state, time.Now()) == nil {
@@ -599,7 +443,7 @@ func (w *Window) handlePaint() {
 			}
 		}
 	}
-	procEndPaint.Call(w.hwnd, uintptr(unsafe.Pointer(&ps)))
+	procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 }
 
 func (w *Window) handleTimerTick(wParam uintptr) {
@@ -619,12 +463,16 @@ func (w *Window) handleTimerTick(wParam uintptr) {
 }
 
 func (w *Window) handleMouse(msg uint32, wParam, lParam uintptr) uintptr {
+	if w.confirmDepth > 0 {
+		return 0
+	}
 	x := float32(int16(lParam & 0xFFFF))
 	y := float32(int16((lParam >> 16) & 0xFFFF))
 	switch msg {
 	case wmMouseMove:
+		w.lastMouseX, w.lastMouseY = x, y
 		if !w.tracking {
-			tme := trackMouseEventData{cbSize: uint32(unsafe.Sizeof(trackMouseEventData{})), dwFlags: tmeLeave, hwndTrack: w.hwnd}
+			tme := trackMouseEventData{cbSize: uint32(unsafe.Sizeof(trackMouseEventData{})), dwFlags: tmeLeave, hwndTrack: w.hwnd.Load()}
 			procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
 			w.tracking = true
 		}
@@ -638,7 +486,7 @@ func (w *Window) handleMouse(msg uint32, wParam, lParam uintptr) uintptr {
 		}
 	case wmLButtonDown:
 		w.inReleaseCapture = false
-		procSetCapture.Call(w.hwnd)
+		procSetCapture.Call(w.hwnd.Load())
 		if w.state.HandleMouseDown(x, y, w.scale) {
 			w.kickAnimation()
 		}
@@ -648,19 +496,25 @@ func (w *Window) handleMouse(msg uint32, wParam, lParam uintptr) uintptr {
 			w.kickAnimation()
 		}
 	case wmMouseWheel:
-		delta := int16((wParam >> 16) & 0xFFFF)
-		notches := int(delta) / 120
-		if delta != 0 && notches == 0 {
-			if delta > 0 {
-				notches = 1
-			} else {
-				notches = -1
-			}
-		}
-		w.state.HandleWheel(notches)
-		w.kickAnimation()
+		w.handleWheelMsg(wParam)
 	}
 	return 0
+}
+
+func (w *Window) handleWheelMsg(wParam uintptr) {
+	delta := int16((wParam >> 16) & 0xFFFF)
+	notches := int(delta) / 120
+	if delta != 0 && notches == 0 {
+		if delta > 0 {
+			notches = 1
+		} else {
+			notches = -1
+		}
+	}
+	if w.state.HandleWheel(notches) {
+		w.state.HandleMouseMove(w.lastMouseX, w.lastMouseY, w.scale)
+		w.kickAnimation()
+	}
 }
 
 func (w *Window) releaseCapture() {
@@ -670,113 +524,24 @@ func (w *Window) releaseCapture() {
 }
 
 func (w *Window) handleKeyDown(wParam uintptr) uintptr {
+	if w.confirmDepth > 0 {
+		return 0
+	}
 	shift, _, _ := procGetKeyState.Call(vkShift)
 	key := mapVK(wParam, int16(shift) < 0)
 	if w.state.HandleKey(key) {
 		w.kickAnimation()
 		return 0
 	}
-	r, _, _ := procDefWindowProcW.Call(w.hwnd, wmKeyDown, wParam, 0)
+	r, _, _ := procDefWindowProcW.Call(w.hwnd.Load(), wmKeyDown, wParam, 0)
 	return r
 }
 
 func (w *Window) kickAnimation() {
-	if !w.state.Anim.Visible || w.closed {
+	if !w.state.Anim.Visible || w.closed.Load() {
 		return
 	}
 	w.lastTick = time.Now()
 	w.stepTimer(0)
 	w.repaintNow()
-}
-
-func mapVK(vk uintptr, shift bool) KeyCode {
-	switch vk {
-	case vkEscape:
-		return KeyEscape
-	case vkTab:
-		if shift {
-			return KeyShiftTab
-		}
-		return KeyTab
-	case vkLeft:
-		return KeyLeft
-	case vkRight:
-		return KeyRight
-	case vkUp:
-		return KeyUp
-	case vkDown:
-		return KeyDown
-	case vkHome:
-		return KeyHome
-	case vkEnd:
-		return KeyEnd
-	case vkPrior:
-		return KeyPageUp
-	case vkNext:
-		return KeyPageDown
-	case vkReturn:
-		return KeyEnter
-	case vkSpace:
-		return KeySpace
-	case '1':
-		return Key1
-	case '2':
-		return Key2
-	case '3':
-		return Key3
-	default:
-		return KeyNone
-	}
-}
-
-func monitorFromPoint(x, y int32) uintptr {
-	packed := uintptr(uint32(x)) | (uintptr(uint32(y)) << 32)
-	mon, _, _ := procMonitorFromPoint.Call(packed, monitorDefaultToNearest)
-	return mon
-}
-
-func queryMonitorDPI(x, y int32, hwnd uintptr) int {
-	mon := monitorFromPoint(x, y)
-	if mon != 0 && procGetDpiForMonitor.Find() == nil {
-		var dpiX, dpiY uint32
-		r, _, _ := procGetDpiForMonitor.Call(mon, mdtEffectiveDPI, uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY)))
-		if r == 0 && dpiX > 0 {
-			return int(dpiX)
-		}
-	}
-	return queryWindowDPI(hwnd)
-}
-
-func queryWindowDPI(hwnd uintptr) int {
-	if hwnd != 0 && procGetDpiForWindow.Find() == nil {
-		if r, _, _ := procGetDpiForWindow.Call(hwnd); r > 0 {
-			return int(r)
-		}
-	}
-	return 96
-}
-
-func queryWorkArea(x, y int32) Rect {
-	mon := monitorFromPoint(x, y)
-	if mon != 0 {
-		var mi monitorInfo
-		mi.cbSize = uint32(unsafe.Sizeof(mi))
-		if ok, _, _ := procGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi))); ok != 0 {
-			return Rect{
-				X: float32(mi.rcWork.left),
-				Y: float32(mi.rcWork.top),
-				W: float32(mi.rcWork.right - mi.rcWork.left),
-				H: float32(mi.rcWork.bottom - mi.rcWork.top),
-			}
-		}
-	}
-	return Rect{0, 0, 1920, 1040}
-}
-
-func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
-	if v, ok := activeFlyouts.Load(hwnd); ok {
-		return v.(*Window).handleMessage(msg, wParam, lParam)
-	}
-	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
-	return r
 }

@@ -28,21 +28,15 @@ func TestBuildTaskCommand(t *testing.T) {
 	}
 }
 
-func TestDefaultWindowsSchtasksAndResolveSystemDir(t *testing.T) {
+func TestResolveSystemDir(t *testing.T) {
 	t.Parallel()
-	if got := defaultWindowsSchtasks(`D:\Win`); got != filepath.Join(`D:\Win`, "System32", "schtasks.exe") {
-		t.Errorf("got %q", got)
-	}
-	if got := defaultWindowsSchtasks(""); got != filepath.Join(`C:\Windows`, "System32", "schtasks.exe") {
-		t.Errorf("default got %q", got)
-	}
-	if got := resolveSystemDir(func() (string, bool) { return `E:\Win\System32`, true }, `D:\Other`); got != `E:\Win\System32` {
+	if got := resolveSystemDir(func() (string, error) { return `E:\Win\System32`, nil }, `D:\Other`); got != `E:\Win\System32` {
 		t.Errorf("resolveSystemDir API = %q", got)
 	}
-	if got := resolveSystemDir(func() (string, bool) { return "", false }, `D:\Win`); got != filepath.Join(`D:\Win`, "System32") {
+	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, `D:\Win`); got != filepath.Join(`D:\Win`, "System32") {
 		t.Errorf("resolveSystemDir fallback = %q", got)
 	}
-	if got := resolveSystemDir(func() (string, bool) { return "", false }, ""); got != filepath.Join(`C:\Windows`, "System32") {
+	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, ""); got != filepath.Join(`C:\Windows`, "System32") {
 		t.Errorf("resolveSystemDir default = %q", got)
 	}
 }
@@ -126,6 +120,9 @@ func TestManager_QueryCreateDelete(t *testing.T) {
 		t.Fatalf("installed target = %q, %v", data, err)
 	}
 
+	if err := os.WriteFile(target+".old", []byte("old-exe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := m.deleteTask(context.Background()); err != nil {
 		t.Fatalf("deleteTask: %v", err)
 	}
@@ -135,6 +132,9 @@ func TestManager_QueryCreateDelete(t *testing.T) {
 	}
 	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected target removed, got %v", err)
+	}
+	if _, err := os.Stat(target + ".old"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected target.old removed, got %v", err)
 	}
 }
 
@@ -271,5 +271,70 @@ func TestInstallTargetAndPathsEqual(t *testing.T) {
 	}
 	if err := mMissing.deleteTask(context.Background()); err != nil {
 		t.Fatalf("deleteTask absent target: %v", err)
+	}
+	// removeRegularTarget rejects directory and missing-parent errors cleanly.
+	if err := removeRegularTarget(t.TempDir()); err == nil {
+		t.Error("removeRegularTarget must reject directory")
+	}
+	if err := removeRegularTarget(""); err == nil {
+		t.Error("removeRegularTarget must reject empty path")
+	}
+	removeRegularFileBestEffort("")
+	removeRegularFileBestEffort(t.TempDir())
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+
+func TestCopySyncCloseAndWriteAtomicCopy_Errors(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	f, err := os.CreateTemp(dir, "sync-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := copySyncClose(errReader{}, f); err == nil {
+		t.Fatal("expected copy error")
+	}
+	f2, err := os.CreateTemp(dir, "closed-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f2.Close()
+	if err := copySyncClose(strings.NewReader(""), f2); err == nil {
+		t.Fatal("expected sync error on closed file")
+	}
+	if err := writeAtomicCopy(errReader{}, filepath.Join(dir, "dst.exe")); err == nil {
+		t.Fatal("expected writeAtomicCopy reader error")
+	}
+	if err := writeAtomicCopy(strings.NewReader("ok"), filepath.Join(dir, "missing-dir", "dst.exe")); err == nil {
+		t.Fatal("expected writeAtomicCopy missing dir error")
+	}
+	if err := writeAtomicCopy(strings.NewReader("ok"), dir); err == nil {
+		t.Fatal("expected writeAtomicCopy directory target error")
+	}
+}
+
+func TestManager_CreateTaskFailsClosedWhenProtectedPathEmpty(t *testing.T) {
+	t.Parallel()
+	src := writeTempExe(t, "src.exe")
+	for _, rawTarget := range []string{"", "   "} {
+		m := &Manager{
+			InstallTarget:    "",
+			ProtectedExePath: func() string { return rawTarget },
+			IsAdmin:          func() bool { return true },
+			CopyFile: func(string, string) error {
+				t.Fatal("must not copy when protected install target is unavailable")
+				return nil
+			},
+			Runner: func(context.Context, string, ...string) ([]byte, error) {
+				t.Fatal("must not invoke schtasks when protected install target is unavailable")
+				return nil, nil
+			},
+		}
+		if err := m.createTask(context.Background(), src); err == nil {
+			t.Fatalf("createTask(ProtectedExePath=%q) succeeded; want fail-closed error", rawTarget)
+		}
 	}
 }

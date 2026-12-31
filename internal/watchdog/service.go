@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/sources"
 	"github.com/Faboris1/Spotify-ipfinder/internal/spotify"
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const (
@@ -40,7 +42,10 @@ type i18nError string
 
 func (e i18nError) Error() string { return i18n.T(string(e)) }
 
-var errNeedsAdmin = i18nError("watchdog.err_needs_admin")
+var (
+	errNeedsAdmin              = i18nError("watchdog.err_needs_admin")
+	errProtectedBackupDirUnset = i18nError("elev.err.backup_dir_unset")
+)
 
 // Service owns application state, scan orchestration, hosts operations, and settings.
 type Service struct {
@@ -51,6 +56,7 @@ type Service struct {
 	mu             sync.Mutex
 	cfg            config.Config
 	snap           Snapshot
+	domainIPs      map[string]string
 	scanning       bool
 	lastSwitchOK   time.Time
 	lastFailedScan time.Time
@@ -183,7 +189,47 @@ func (s *Service) configPath() string      { return filepath.Join(s.d.DataDir, c
 func (s *Service) ipsPath() string         { return filepath.Join(s.d.DataDir, ipsFileName) }
 func (s *Service) resultsPath() string     { return filepath.Join(s.d.DataDir, resultsFileName) }
 func (s *Service) resultsJSONPath() string { return filepath.Join(s.d.DataDir, resultsJSONFileName) }
-func (s *Service) origBackupPath() string  { return filepath.Join(s.d.DataDir, hosts.OrigBackupName) }
+
+var (
+	ensureProtectedBackupDir = hosts.EnsureProtectedDir
+	isProcessElevated        = winutil.IsElevated
+)
+
+func (s *Service) backupDir() string {
+	prot := strings.TrimSpace(s.d.ProtectedBackupDir)
+	if prot != "" && s.d.IsAdmin() {
+		return prot
+	}
+	if s.d.RequireProtectedBackupDir && s.d.IsAdmin() && isProcessElevated() {
+		return ""
+	}
+	return s.d.DataDir
+}
+
+func (s *Service) ensureBackupDirProtected() (string, error) {
+	prot := strings.TrimSpace(s.d.ProtectedBackupDir)
+	if s.d.IsAdmin() && isProcessElevated() {
+		if prot == "" {
+			if s.d.RequireProtectedBackupDir {
+				return "", errProtectedBackupDirUnset
+			}
+			return s.backupDir(), nil
+		}
+		if err := ensureProtectedBackupDir(prot); err != nil {
+			return "", err
+		}
+		return prot, nil
+	}
+	return s.backupDir(), nil
+}
+
+func (s *Service) origBackupPath() string {
+	bdir := s.backupDir()
+	if bdir == "" {
+		return ""
+	}
+	return filepath.Join(bdir, hosts.OrigBackupName)
+}
 
 // SetWakeFunc registers a callback invoked whenever state changes require the
 // background Watchdog loop to wake up immediately.
@@ -278,7 +324,7 @@ func (s *Service) wake() {
 }
 
 func (s *Service) refreshHostsStatus() {
-	st, err := s.d.ReadStatus(s.d.HostsPath, s.d.DataDir)
+	st, err := s.d.ReadStatus(s.d.HostsPath, s.backupDir())
 	if err != nil {
 		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_hosts_read_err", err.Error()))
 		return
@@ -287,7 +333,18 @@ func (s *Service) refreshHostsStatus() {
 	s.snap.ActiveIP = st.IP
 	s.snap.DomainCount = len(st.Domains)
 	s.snap.HasCovers = st.HasLikedCover
+	if !st.Active {
+		s.snap.CoverFallbackIP = ""
+		s.domainIPs = nil
+	} else {
+		s.domainIPs = maps.Clone(st.DomainIPs)
+		s.snap.CoverFallbackIP = coverFallbackFromDomainIPs(st.IP, st.DomainIPs)
+	}
 	s.mu.Unlock()
+}
+
+type lightCheckOverrideProber interface {
+	LightCheckWithOverrides(ctx context.Context, ip string, checks []domains.DomainCheck, overrides map[string]string) (bool, time.Duration)
 }
 
 // RunLightCheck probes the lightweight Spotify domain set (including misc.scdn.co
@@ -296,9 +353,18 @@ func (s *Service) RunLightCheck(ctx context.Context) (bool, string, time.Duratio
 	s.refreshHostsStatus()
 	s.mu.Lock()
 	ip := s.snap.ActiveIP
+	overrides := maps.Clone(s.domainIPs)
 	s.mu.Unlock()
 
-	ok, latency := s.d.Prober.LightCheck(ctx, ip, domains.LightCheckDomains())
+	var (
+		ok      bool
+		latency time.Duration
+	)
+	if op, has := s.d.Prober.(lightCheckOverrideProber); has {
+		ok, latency = op.LightCheckWithOverrides(ctx, ip, domains.LightCheckDomains(), overrides)
+	} else {
+		ok, latency = s.d.Prober.LightCheck(ctx, ip, domains.LightCheckDomains())
+	}
 	if latency > 0 {
 		ms := max(1, int(latency.Round(time.Millisecond).Milliseconds()))
 		s.mu.Lock()
@@ -334,13 +400,17 @@ func (s *Service) RunManualLightCheck(ctx context.Context) (bool, string, time.D
 }
 
 func (s *Service) removeManagedEntries(managed []string) (bool, error) {
+	bdir, err := s.ensureBackupDirProtected()
+	if err != nil {
+		return false, err
+	}
 	if s.d.RemoveManagedResult != nil {
-		return s.d.RemoveManagedResult(s.d.HostsPath, s.d.DataDir, managed)
+		return s.d.RemoveManagedResult(s.d.HostsPath, bdir, managed)
 	}
 	if s.d.RemoveManaged == nil {
 		return false, i18nError("watchdog.err_remove_unavailable")
 	}
-	return true, s.d.RemoveManaged(s.d.HostsPath, s.d.DataDir, managed)
+	return true, s.d.RemoveManaged(s.d.HostsPath, bdir, managed)
 }
 
 func (s *Service) flushDNSIfEnabled(ctx context.Context, cfg config.Config) {
@@ -355,6 +425,11 @@ func (s *Service) flushDNSIfEnabled(ctx context.Context, cfg config.Config) {
 // RemoveHosts removes managed Spotify entries from hosts and pauses the watchdog
 // so it does not immediately overwrite the user's choice.
 func (s *Service) RemoveHosts(ctx context.Context, allowUAC bool) error {
+	if !s.scanMu.TryLock() {
+		return i18nError("watchdog.msg_busy_op")
+	}
+	defer s.scanMu.Unlock()
+
 	s.mu.Lock()
 	cfg := s.cfg
 	s.mu.Unlock()
@@ -390,6 +465,11 @@ func (s *Service) RemoveHosts(ctx context.Context, allowUAC bool) error {
 // RestoreHosts restores the original hosts backup (or removes managed entries
 // when the original backup does not exist) and pauses the watchdog.
 func (s *Service) RestoreHosts(ctx context.Context, allowUAC bool) error {
+	if !s.scanMu.TryLock() {
+		return i18nError("watchdog.msg_busy_op")
+	}
+	defer s.scanMu.Unlock()
+
 	s.mu.Lock()
 	cfg := s.cfg
 	s.mu.Unlock()
@@ -417,6 +497,9 @@ func (s *Service) RestoreHosts(ctx context.Context, allowUAC bool) error {
 }
 
 func (s *Service) restoreHostsAdmin() (bool, string, error) {
+	if _, err := s.ensureBackupDirProtected(); err != nil {
+		return false, "", err
+	}
 	origPath := s.origBackupPath()
 	info, statErr := os.Lstat(origPath)
 	if statErr == nil {
@@ -446,6 +529,8 @@ func (s *Service) pauseAfterHostsAction(msg string) {
 	s.mu.Lock()
 	s.snap.ManualPaused = true
 	s.snap.PendingApply = nil
+	s.snap.CoverFallbackIP = ""
+	s.domainIPs = nil
 	s.snap.Failures = 0
 	s.snap.NextCheckAt = time.Time{}
 	s.snap.State = StatePaused
@@ -472,8 +557,28 @@ func (s *Service) RestartSpotify(ctx context.Context) error {
 	return err
 }
 
-// CheckForUpdate checks for a newer release, records it in Snapshot, and notifies once per tag.
-func (s *Service) CheckForUpdate(ctx context.Context) (UpdateInfo, error) {
+// RecordUpdateError appends an error event for update failures and emits a snapshot update.
+func (s *Service) RecordUpdateError(msg string) {
+	s.recordEvent(eventErr, msg)
+	s.emitUpdate()
+}
+
+// ClearLatestRelease clears any cached release tag/URL and emits an update if changed.
+func (s *Service) ClearLatestRelease() {
+	s.mu.Lock()
+	changed := s.snap.LatestReleaseTag != "" || s.snap.LatestReleaseURL != ""
+	s.snap.LatestReleaseTag = ""
+	s.snap.LatestReleaseURL = ""
+	s.mu.Unlock()
+	if changed {
+		s.emitUpdate()
+	}
+}
+
+// CheckForUpdate checks for a newer release, records it in Snapshot, clears
+// stale release info when no update is available, and notifies once per tag
+// when notify is true and NotificationsEnabled is set.
+func (s *Service) CheckForUpdate(ctx context.Context, notify bool) (UpdateInfo, error) {
 	if s.d.CheckUpdate == nil {
 		return UpdateInfo{}, nil
 	}
@@ -481,7 +586,14 @@ func (s *Service) CheckForUpdate(ctx context.Context) (UpdateInfo, error) {
 	if err != nil {
 		return UpdateInfo{}, err
 	}
+	now := s.d.Now()
 	if !info.Available || info.LatestTag == "" {
+		s.mu.Lock()
+		s.snap.LatestReleaseTag = ""
+		s.snap.LatestReleaseURL = ""
+		s.snap.UpdateCheckedAt = now
+		s.mu.Unlock()
+		s.emitUpdate()
 		return info, nil
 	}
 	var ev *Event
@@ -489,6 +601,7 @@ func (s *Service) CheckForUpdate(ctx context.Context) (UpdateInfo, error) {
 	isNew := info.LatestTag != s.snap.LatestReleaseTag
 	s.snap.LatestReleaseTag = info.LatestTag
 	s.snap.LatestReleaseURL = info.ReleaseURL
+	s.snap.UpdateCheckedAt = now
 	if isNew {
 		e := s.appendEventLocked(eventInfo, i18n.Tf("watchdog.event_update_available", info.LatestTag))
 		ev = &e
@@ -497,184 +610,9 @@ func (s *Service) CheckForUpdate(ctx context.Context) (UpdateInfo, error) {
 	if ev != nil {
 		s.dispatchEvent(*ev)
 	}
-	if isNew {
-		s.emitUpdate()
+	s.emitUpdate()
+	if notify && isNew && ctx.Err() == nil {
 		s.notify(i18n.T("watchdog.notify_title"), i18n.Tf("watchdog.notify_update", info.LatestTag))
 	}
 	return info, nil
-}
-
-func (s *Service) persistConfig() {
-	if s.d.DataDir == "" || s.d.SaveConfig == nil {
-		return
-	}
-	if s.d.ConfigCorrupt {
-		s.recordEvent(eventWarn, i18n.T("watchdog.event_config_corrupt"))
-		return
-	}
-	s.saveMu.Lock()
-	s.mu.Lock()
-	cfg := s.cfg
-	s.mu.Unlock()
-	err := s.d.SaveConfig(s.configPath(), cfg)
-	s.saveMu.Unlock()
-	if err != nil {
-		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_config_save_err", err.Error()))
-	}
-}
-
-// SetWatchdogEnabled enables or disables background monitoring and persists config.
-func (s *Service) SetWatchdogEnabled(enabled bool) {
-	s.mu.Lock()
-	s.cfg.Watchdog.Enabled = enabled
-	s.snap.WatchdogEnabled = enabled
-	if !enabled {
-		s.snap.Failures = 0
-		s.snap.NextCheckAt = time.Time{}
-		if !s.scanning && s.snap.State != StateNeedsApply {
-			s.snap.State = StatePaused
-			s.snap.StatusText = i18n.T("watchdog.status_disabled")
-		}
-	} else if !s.snap.ManualPaused && s.snap.State == StatePaused {
-		s.snap.State = StateStarting
-		s.snap.StatusText = i18n.T("watchdog.status_enabled")
-		s.snap.NextCheckAt = time.Time{}
-	}
-	s.mu.Unlock()
-	s.persistConfig()
-	s.emitUpdate()
-	s.wake()
-}
-
-// SetManualPaused pauses or resumes monitoring for the current session.
-func (s *Service) SetManualPaused(paused bool) {
-	s.mu.Lock()
-	s.snap.ManualPaused = paused
-	if paused {
-		s.snap.Failures = 0
-		s.snap.NextCheckAt = time.Time{}
-		if !s.scanning {
-			s.snap.State = StatePaused
-			s.snap.StatusText = i18n.T("watchdog.status_paused")
-		}
-	} else if s.snap.WatchdogEnabled && s.snap.State == StatePaused {
-		s.snap.State = StateStarting
-		s.snap.StatusText = i18n.T("watchdog.status_resumed")
-		s.snap.NextCheckAt = time.Time{}
-	}
-	s.mu.Unlock()
-	s.emitUpdate()
-	s.wake()
-}
-
-// SetAutoRestartSpotify toggles automatic Spotify restarts after hosts changes.
-func (s *Service) SetAutoRestartSpotify(enabled bool) {
-	s.mu.Lock()
-	s.cfg.Watchdog.AutoRestartSpotify = enabled
-	s.snap.AutoRestartSpotify = enabled
-	s.mu.Unlock()
-	s.persistConfig()
-	s.emitUpdate()
-}
-
-// SetAutoUpdateCheck toggles automatic update checks and persists config.
-func (s *Service) SetAutoUpdateCheck(enabled bool) {
-	s.mu.Lock()
-	s.cfg.AutoUpdateCheck = enabled
-	s.snap.AutoUpdateCheck = enabled
-	s.mu.Unlock()
-	s.persistConfig()
-	s.emitUpdate()
-}
-
-// SetNotificationsEnabled toggles user notifications and persists config.
-func (s *Service) SetNotificationsEnabled(enabled bool) {
-	s.mu.Lock()
-	s.cfg.NotificationsEnabled = enabled
-	s.snap.NotificationsEnabled = enabled
-	s.mu.Unlock()
-	s.persistConfig()
-	s.emitUpdate()
-}
-
-// SetLanguage switches the active UI language, emits an event, persists config,
-// and notifies snapshot listeners.
-func (s *Service) SetLanguage(lang i18n.Lang) {
-	lang = i18n.Normalize(string(lang))
-	s.mu.Lock()
-	i18n.Set(lang)
-	s.cfg.Language = string(lang)
-	s.relocalizeStatusLocked()
-	ev := s.appendEventLocked(eventInfo, i18n.Tf("ui.lang.saved", i18n.DisplayName(lang)))
-	s.mu.Unlock()
-	s.finishLanguageChange(ev)
-}
-
-// ToggleLanguage atomically switches between RU and EN under s.mu, emits an
-// event, persists config, and notifies snapshot listeners.
-func (s *Service) ToggleLanguage() i18n.Lang {
-	s.mu.Lock()
-	lang := i18n.Toggle()
-	s.cfg.Language = string(lang)
-	s.relocalizeStatusLocked()
-	ev := s.appendEventLocked(eventInfo, i18n.Tf("ui.lang.saved", i18n.DisplayName(lang)))
-	s.mu.Unlock()
-	s.finishLanguageChange(ev)
-	return lang
-}
-
-func (s *Service) relocalizeStatusLocked() {
-	switch s.snap.State {
-	case StateStarting:
-		s.snap.StatusText = i18n.T("watchdog.status_init")
-	case StateOK:
-		target := s.snap.ActiveIP
-		if target == "" {
-			target = "DNS"
-		}
-		s.snap.StatusText = i18n.Tf("watchdog.status_ok", target, s.snap.LastPingMs)
-	case StateSuspect:
-		s.snap.StatusText = i18n.Tf("watchdog.status_suspect", s.snap.Failures, s.snap.FailThreshold)
-	case StateOffline:
-		s.snap.StatusText = i18n.T("watchdog.status_offline")
-	case StateScanning:
-		s.snap.StatusText = i18n.T("watchdog.status_scanning")
-	case StateCooldown:
-		key := matchLocalizedKey(s.snap.StatusText, "watchdog.status_cooldown_fail")
-		if key == "" {
-			key = "watchdog.status_cooldown_switch"
-		}
-		s.snap.StatusText = i18n.T(key)
-	case StatePaused:
-		if !s.cfg.Watchdog.Enabled {
-			s.snap.StatusText = i18n.T("watchdog.status_disabled")
-		} else {
-			s.snap.StatusText = i18n.T("watchdog.status_paused")
-		}
-	case StateNeedsApply:
-		key := matchLocalizedKey(s.snap.StatusText,
-			"watchdog.status_pending_auto_off",
-			"watchdog.status_needs_admin",
-			"watchdog.status_uac_cancelled",
-		)
-		if key == "" {
-			key = "watchdog.status_pending"
-		}
-		s.snap.StatusText = i18n.T(key)
-	}
-}
-
-func matchLocalizedKey(text string, keys ...string) string {
-	for _, k := range keys {
-		if text == i18n.For(i18n.LangRU, k) || text == i18n.For(i18n.LangEN, k) {
-			return k
-		}
-	}
-	return ""
-}
-
-func (s *Service) finishLanguageChange(ev Event) {
-	s.dispatchEvent(ev)
-	s.persistConfig()
-	s.emitUpdate()
 }

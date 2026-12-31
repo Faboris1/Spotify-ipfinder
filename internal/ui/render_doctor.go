@@ -2,6 +2,7 @@ package ui
 
 import (
 	"io"
+	"os"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -216,9 +217,31 @@ func formatDoctorSavedIPsLines(t Theme, count int, errText string) []string {
 	return []string{doctorRow(t, label, t.Secondary(i18n.Tf("ui.status.local_count", count)))}
 }
 
+func abbreviateUserProfile(p string) string {
+	profile := os.Getenv("USERPROFILE")
+	if profile == "" || p == "" {
+		return p
+	}
+	profile = strings.TrimRight(profile, `\/`)
+	if profile == "" || len(p) < len(profile) {
+		return p
+	}
+	if !strings.EqualFold(p[:len(profile)], profile) {
+		return p
+	}
+	rest := p[len(profile):]
+	if rest == "" {
+		return "~"
+	}
+	if rest[0] == '\\' || rest[0] == '/' {
+		return "~" + rest
+	}
+	return p
+}
+
 func formatDoctorSpotifyLines(t Theme, running bool, path string) []string {
 	lines := []string{doctorRow(t, i18n.T("ui.status.label_spotify"), formatSpotifyStatus(t, running))}
-	for _, chunk := range wrapVisible(SanitizeText(path), doctorMaxPathCols) {
+	for _, chunk := range wrapVisible(abbreviateUserProfile(SanitizeText(path)), doctorMaxPathCols) {
 		lines = append(lines, doctorSubLine(t.Muted(chunk)))
 	}
 	return lines
@@ -230,7 +253,7 @@ func formatDoctorDataDirLines(t Theme, dir string, writable bool) []string {
 		status = "✅ " + t.Secondary(i18n.T("ui.doctor.datadir_writable"))
 	}
 	lines := []string{doctorRow(t, i18n.T("ui.doctor.label_datadir"), status)}
-	for _, chunk := range wrapVisible(SanitizeText(dir), doctorMaxPathCols) {
+	for _, chunk := range wrapVisible(abbreviateUserProfile(SanitizeText(dir)), doctorMaxPathCols) {
 		lines = append(lines, doctorSubLine(t.Muted(chunk)))
 	}
 	return lines

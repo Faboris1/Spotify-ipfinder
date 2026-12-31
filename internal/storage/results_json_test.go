@@ -94,6 +94,22 @@ func TestLoadResultsJSONInvalid(t *testing.T) {
 	}
 }
 
+func TestLoadResultsJSONStripsUTF8BOM(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "bom.json")
+	raw := "\xef\xbb\xbf" + `{"total_domains":18,"min_pass":9,"results":[{"IP":"1.1.1.1","PassedCount":18,"Working":true}]}`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadResultsJSON(path)
+	if err != nil {
+		t.Fatalf("LoadResultsJSON with BOM failed: %v", err)
+	}
+	if got.TotalDomains != 18 || len(got.Results) != 1 || got.Results[0].IP != "1.1.1.1" {
+		t.Fatalf("unexpected snapshot: %+v", got)
+	}
+}
+
 func TestLoadResultsJSONTooLarge(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "big.json")

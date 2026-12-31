@@ -51,16 +51,49 @@ type noopStepReporter struct{}
 
 func (noopStepReporter) Update(int, int, string) {}
 
+type stepProgressState struct {
+	done   atomic.Int64
+	total  atomic.Int64
+	detail atomic.Value // string
+}
+
+func (s *stepProgressState) update(done, total int, detail string) {
+	for {
+		cur := s.done.Load()
+		if int64(done) <= cur || s.done.CompareAndSwap(cur, int64(done)) {
+			break
+		}
+	}
+	for {
+		cur := s.total.Load()
+		if int64(total) <= cur || s.total.CompareAndSwap(cur, int64(total)) {
+			break
+		}
+	}
+	if detail != "" {
+		s.detail.Store(detail)
+	}
+}
+
+func (s *stepProgressState) load() (done, total int, detail string) {
+	done = int(s.done.Load())
+	total = int(s.total.Load())
+	if v, ok := s.detail.Load().(string); ok {
+		detail = v
+	}
+	return done, total, detail
+}
+
 type teaStepReporter struct {
 	stopped *atomic.Bool
-	send    func(tea.Msg)
+	state   *stepProgressState
 }
 
 func (r teaStepReporter) Update(done, total int, detail string) {
-	if r.stopped.Load() {
+	if r.stopped.Load() || r.state == nil {
 		return
 	}
-	r.send(stepProgressMsg{done: done, total: total, detail: detail})
+	r.state.update(done, total, detail)
 }
 
 type stepTickMsg time.Time
@@ -83,6 +116,7 @@ type stepModel struct {
 	done     int
 	total    int
 	detail   string
+	progress *stepProgressState
 	finished bool
 	outcome  StepOutcome
 	err      error
@@ -107,6 +141,18 @@ func (m stepModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case stepTickMsg:
 		if m.finished {
 			return m, nil
+		}
+		if m.progress != nil {
+			d, tot, det := m.progress.load()
+			if d > m.done {
+				m.done = d
+			}
+			if tot > m.total {
+				m.total = tot
+			}
+			if det != "" {
+				m.detail = det
+			}
 		}
 		m.frame = (m.frame + 1) % len(spinnerFrames)
 		return m, stepTickCmd()
@@ -162,12 +208,18 @@ func RunStep(ctx context.Context, out io.Writer, t Theme, label string, work fun
 		return err
 	}
 	var stopped atomic.Bool
-	prog := tea.NewProgram(
-		newStepModel(t, label),
+	var progress stepProgressState
+	model := newStepModel(t, label)
+	model.progress = &progress
+	opts := []tea.ProgramOption{
 		tea.WithOutput(out),
 		tea.WithInput(nil),
 		tea.WithContext(ctx),
-	)
+	}
+	if ctx != nil {
+		opts = append(opts, tea.WithoutSignalHandler())
+	}
+	prog := tea.NewProgram(model, opts...)
 	var (
 		wg      sync.WaitGroup
 		workErr error
@@ -175,7 +227,7 @@ func RunStep(ctx context.Context, out io.Writer, t Theme, label string, work fun
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		outcome, err := work(ctx, teaStepReporter{stopped: &stopped, send: prog.Send})
+		outcome, err := work(ctx, teaStepReporter{stopped: &stopped, state: &progress})
 		workErr = err
 		if !stopped.Load() {
 			prog.Send(stepDoneMsg{outcome: outcome, err: err})

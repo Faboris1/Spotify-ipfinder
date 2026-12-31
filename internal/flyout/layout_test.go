@@ -107,9 +107,9 @@ func TestRectHelpers(t *testing.T) {
 	if !r.Contains(10, 20) || r.Contains(110, 20) || r.Contains(10, 70) {
 		t.Fatalf("Rect.Contains boundary mismatch")
 	}
-	sc := r.Scale(1.5)
+	sc := Rect{X: r.X * 1.5, Y: r.Y * 1.5, W: r.W * 1.5, H: r.H * 1.5}
 	if sc.X != 15 || sc.Y != 30 || sc.W != 150 || sc.H != 75 {
-		t.Fatalf("Rect.Scale mismatch: %+v", sc)
+		t.Fatalf("Rect scale mismatch: %+v", sc)
 	}
 	in := r.Inset(5, 10)
 	if in.X != 15 || in.Y != 30 || in.W != 90 || in.H != 30 {

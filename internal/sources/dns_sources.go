@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -39,44 +38,26 @@ const (
 )
 
 var (
-	defaultSmartDNSURLs = []string{
+	smartDNSURLs = []string{
 		"https://dns.comss.one/dns-query",
 		"https://dns.astracat.ru/dns-query",
 	}
-	defaultDNSPoolHosts = []string{
+	dnsPoolHosts = []string{
 		"eu.geohide.ru",
 		"us.geohide.ru",
 		"geohide.ru",
 	}
-	defaultDirectDNSURLs = []string{
+	directDNSURLs = []string{
 		"https://dns.google/resolve",
 		"https://cloudflare-dns.com/dns-query",
 	}
-
-	smartDNSURLs   = defaultSmartDNSURLs
-	dnsPoolHosts   = defaultDNSPoolHosts
-	directDNSURLs  = defaultDirectDNSURLs
 	defaultLookup4 = net.DefaultResolver.LookupNetIP
 )
 
-// DefaultSmartDNSURLs returns a copy of the default Smart DNS DoH endpoints.
-func DefaultSmartDNSURLs() []string {
-	return slices.Clone(defaultSmartDNSURLs)
-}
-
-// DefaultDNSPoolHosts returns a copy of the default DNS pool proxy hostnames.
-func DefaultDNSPoolHosts() []string {
-	return slices.Clone(defaultDNSPoolHosts)
-}
-
-// DefaultDirectDNSURLs returns a copy of the default direct JSON DoH endpoints.
-func DefaultDirectDNSURLs() []string {
-	return slices.Clone(defaultDirectDNSURLs)
-}
-
-// FetchSmartCandidates resolves direct Spotify baseline IPs, queries Smart DNS
-// DoH endpoints in parallel (excluding baseline direct IPs), and resolves DNS
-// pool hostnames. Returns deduplicated public IPv4s and best-effort warnings.
+// FetchSmartCandidates resolves direct Spotify baseline IPs (for api.spotify.com
+// and open.spotify.com, with system-DNS fallback), queries Smart DNS DoH endpoints
+// (excluding baseline direct IPs), and resolves DNS pool hostnames concurrently.
+// Returns deduplicated public IPv4s and best-effort warnings.
 func FetchSmartCandidates(ctx context.Context, client *http.Client) (ips []string, warnings []string) {
 	if err := ctx.Err(); err != nil {
 		return nil, []string{sanitizeWarning(err.Error())}
@@ -86,13 +67,32 @@ func FetchSmartCandidates(ctx context.Context, client *http.Client) (ips []strin
 		client = newDefaultClient()
 	}
 
-	baseline, baseWarns := fetchBaselineIPs(ctx, client, strict)
+	var (
+		baseline  map[string]struct{}
+		baseWarns []string
+		smartRaw  smartDoHRawResult
+		poolIPs   []string
+		poolWarns []string
+		wg        sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		baseline, baseWarns = fetchBaselineIPs(ctx, client, strict)
+	}()
+	go func() {
+		defer wg.Done()
+		smartRaw = fetchSmartDoHRaw(ctx, client, strict)
+	}()
+	go func() {
+		defer wg.Done()
+		poolIPs, poolWarns = fetchDNSPoolIPs(ctx)
+	}()
+	wg.Wait()
+
+	smartIPs, smartWarns := filterSmartResults(smartRaw.targets, smartRaw.perResult, smartRaw.perErr, baseline)
 	warnings = append(warnings, baseWarns...)
-
-	smartIPs, smartWarns := fetchSmartDoHIPs(ctx, client, strict, baseline)
 	warnings = append(warnings, smartWarns...)
-
-	poolIPs, poolWarns := fetchDNSPoolIPs(ctx)
 	warnings = append(warnings, poolWarns...)
 
 	seen := make(map[string]struct{}, len(smartIPs)+len(poolIPs))
@@ -101,60 +101,29 @@ func FetchSmartCandidates(ctx context.Context, client *http.Client) (ips []strin
 	return ips, warnings
 }
 
-// FetchDirectCoverIPs returns deduplicated direct public IPv4s for domain
-// obtained from direct JSON DoH endpoints and system DNS with bounded timeouts.
-func FetchDirectCoverIPs(ctx context.Context, client *http.Client, domain string) []string {
-	domain = strings.TrimSuffix(strings.TrimSpace(domain), ".")
-	if domain == "" || ctx.Err() != nil {
-		return nil
-	}
-	if _, err := buildDNSQueryA(domain); err != nil {
-		return nil
-	}
-	strict := client == nil
-	if strict {
-		client = newDefaultClient()
-	}
-
-	reqCtx, cancel := context.WithTimeout(ctx, dnsPoolTimeout)
-	defer cancel()
-
-	perURL := make([][]string, len(directDNSURLs)+1)
-	var wg sync.WaitGroup
-	for i, ep := range directDNSURLs {
-		wg.Add(1)
-		go func(idx int, endpoint string) {
-			defer wg.Done()
-			if found, err := queryDoHJSON(reqCtx, client, endpoint, domain, strict); err == nil {
-				perURL[idx] = found
-			}
-		}(i, ep)
-	}
-	wg.Add(1)
-	go func(idx int) {
-		defer wg.Done()
-		perURL[idx], _ = lookupPublicIPv4(reqCtx, domain)
-	}(len(directDNSURLs))
-	wg.Wait()
-
-	var out []string
-	seen := make(map[string]struct{})
-	for _, list := range perURL {
-		out = appendUnique(out, seen, list)
-	}
-	return out
+type smartDoHRawResult struct {
+	targets   []dohTarget
+	perResult [][]string
+	perErr    []error
 }
 
 func fetchBaselineIPs(ctx context.Context, client *http.Client, strict bool) (map[string]struct{}, []string) {
-	perURL := make([][]string, len(directDNSURLs))
-	perErr := make([]error, len(directDNSURLs))
+	hosts := []string{spotifyAPIHost, spotifyOpenHost}
+	targets := make([]dohTarget, 0, len(directDNSURLs)*len(hosts))
+	for _, ep := range directDNSURLs {
+		for _, h := range hosts {
+			targets = append(targets, dohTarget{endpoint: ep, host: h})
+		}
+	}
+	perURL := make([][]string, len(targets))
+	perErr := make([]error, len(targets))
 	var wg sync.WaitGroup
-	for i, ep := range directDNSURLs {
+	for i, tgt := range targets {
 		wg.Add(1)
-		go func(idx int, endpoint string) {
+		go func(idx int, t dohTarget) {
 			defer wg.Done()
-			perURL[idx], perErr[idx] = queryDoHJSON(ctx, client, endpoint, spotifyAPIHost, strict)
-		}(i, ep)
+			perURL[idx], perErr[idx] = queryDoHJSON(ctx, client, t.endpoint, t.host, strict)
+		}(i, tgt)
 	}
 	wg.Wait()
 
@@ -162,14 +131,40 @@ func fetchBaselineIPs(ctx context.Context, client *http.Client, strict bool) (ma
 	var warnings []string
 	for i, err := range perErr {
 		if err != nil {
-			warnings = append(warnings, sanitizeWarning(fmt.Sprintf("direct DNS %s: %v", directDNSURLs[i], err)))
+			warnings = append(warnings, sanitizeWarning(fmt.Sprintf("direct DNS %s (%s): %v", redactURL(targets[i].endpoint), targets[i].host, err)))
 			continue
 		}
 		for _, ip := range perURL[i] {
 			baseline[ip] = struct{}{}
 		}
 	}
+	if len(baseline) == 0 && ctx.Err() == nil {
+		addSystemBaselineFallback(ctx, hosts, baseline)
+	}
 	return baseline, warnings
+}
+
+func addSystemBaselineFallback(ctx context.Context, hosts []string, baseline map[string]struct{}) {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, h := range hosts {
+		wg.Add(1)
+		go func(host string) {
+			defer wg.Done()
+			fbCtx, cancel := context.WithTimeout(ctx, dnsPoolTimeout)
+			defer cancel()
+			found, err := lookupPublicIPv4(fbCtx, host)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			for _, ip := range found {
+				baseline[ip] = struct{}{}
+			}
+			mu.Unlock()
+		}(h)
+	}
+	wg.Wait()
 }
 
 type dohTarget struct {
@@ -177,7 +172,7 @@ type dohTarget struct {
 	host     string
 }
 
-func fetchSmartDoHIPs(ctx context.Context, client *http.Client, strict bool, baseline map[string]struct{}) ([]string, []string) {
+func fetchSmartDoHRaw(ctx context.Context, client *http.Client, strict bool) smartDoHRawResult {
 	hosts := []string{spotifyAPIHost, spotifyOpenHost}
 	targets := make([]dohTarget, 0, len(smartDNSURLs)*len(hosts))
 	for _, ep := range smartDNSURLs {
@@ -197,8 +192,7 @@ func fetchSmartDoHIPs(ctx context.Context, client *http.Client, strict bool, bas
 		}(i, t)
 	}
 	wg.Wait()
-
-	return filterSmartResults(targets, perResult, perErr, baseline)
+	return smartDoHRawResult{targets: targets, perResult: perResult, perErr: perErr}
 }
 
 func filterSmartResults(targets []dohTarget, perResult [][]string, perErr []error, baseline map[string]struct{}) ([]string, []string) {
@@ -207,7 +201,7 @@ func filterSmartResults(targets []dohTarget, perResult [][]string, perErr []erro
 	seen := make(map[string]struct{})
 	for i, err := range perErr {
 		if err != nil {
-			warnings = append(warnings, sanitizeWarning(fmt.Sprintf("smart DNS %s (%s): %v", targets[i].endpoint, targets[i].host, err)))
+			warnings = append(warnings, sanitizeWarning(fmt.Sprintf("smart DNS %s (%s): %v", redactURL(targets[i].endpoint), targets[i].host, err)))
 			continue
 		}
 		for _, ip := range perResult[i] {
@@ -383,7 +377,7 @@ func doDoHGet(ctx context.Context, client *http.Client, reqURL, accept string) (
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch: %w", err)
+		return nil, fmt.Errorf("fetch: %w", sanitizeURLError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 

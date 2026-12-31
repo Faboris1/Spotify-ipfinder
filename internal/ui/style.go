@@ -116,31 +116,29 @@ func (t Theme) boldGreen(s string) string { return t.renderFG(colorGreen, true, 
 // AccentDot returns the Spotify brand status dot in green (#1DB954).
 func (t Theme) AccentDot() string { return t.Green("●") }
 
-// MutedDot returns an inactive status dot in muted gray (#7A8288).
-func (t Theme) MutedDot() string { return t.Muted("●") }
-
-// StripANSI removes ANSI CSI escape sequences from s.
+// StripANSI removes ANSI CSI, OSC, C1 control introducer, and 2-byte ESC sequences from s.
 func StripANSI(s string) string {
-	if !strings.ContainsRune(s, '\x1b') {
+	if !strings.ContainsAny(s, "\x1b\u009b\u009d") {
 		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	inCSI := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if inCSI {
-			if c >= 0x40 && c <= 0x7e {
-				inCSI = false
-			}
+	for i := 0; i < len(s); {
+		if s[i] == '\x1b' {
+			i = skipESCSequence(s, i)
 			continue
 		}
-		if c == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
-			inCSI = true
-			i++
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == 0x9b {
+			i = skipCSI(s, i+size)
 			continue
 		}
-		b.WriteByte(c)
+		if r == 0x9d {
+			i = skipOSC(s, i+size)
+			continue
+		}
+		b.WriteRune(r)
+		i += size
 	}
 	return b.String()
 }
@@ -187,7 +185,7 @@ func skipESCSequence(s string, i int) int {
 	case ']':
 		return skipOSC(s, i+2)
 	default:
-		return i + 1
+		return i + 2
 	}
 }
 

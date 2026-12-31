@@ -129,12 +129,15 @@ func RunLanguagePicker(ctx context.Context, in io.Reader, out io.Writer, t Theme
 	if !t.Animate {
 		return runPlainLanguagePicker(ctx, in, out, t, appName, version)
 	}
-	prog := tea.NewProgram(
-		newLangModel(t, appName, version),
+	opts := []tea.ProgramOption{
 		tea.WithInput(in),
 		tea.WithOutput(out),
 		tea.WithContext(ctx),
-	)
+	}
+	if ctx != nil {
+		opts = append(opts, tea.WithoutSignalHandler())
+	}
+	prog := tea.NewProgram(newLangModel(t, appName, version), opts...)
 	final, err := prog.Run()
 	if err != nil {
 		return "", err

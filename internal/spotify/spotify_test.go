@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
 func TestFindExecutableIn(t *testing.T) {
@@ -69,26 +71,27 @@ func TestFindExecutableIn(t *testing.T) {
 	})
 }
 
-func TestTaskkillPath(t *testing.T) {
+func TestTaskkillPathFromDir(t *testing.T) {
 	t.Parallel()
-	if got := taskkillPath(""); got != filepath.Join(`C:\Windows`, "System32", "taskkill.exe") {
-		t.Errorf("taskkillPath empty = %q", got)
+	if got := taskkillPathFromDir(`C:\Windows\System32`); got != filepath.Join(`C:\Windows`, "System32", "taskkill.exe") {
+		t.Errorf("taskkillPathFromDir = %q", got)
 	}
-	if got := taskkillPath(`D:\Win`); got != filepath.Join(`D:\Win`, "System32", "taskkill.exe") {
-		t.Errorf("taskkillPath custom = %q", got)
+	if got := taskkillPathFromDir(`D:\Win\System32`); got != filepath.Join(`D:\Win`, "System32", "taskkill.exe") {
+		t.Errorf("taskkillPathFromDir custom = %q", got)
 	}
 }
 
 func TestStopWith(t *testing.T) {
 	t.Parallel()
 
-	t.Run("graceful stop succeeds without force", func(t *testing.T) {
+	t.Run("graceful stop succeeds without force and pins session filter", func(t *testing.T) {
 		t.Parallel()
 		var calls []string
 		checks := 0
 		err := stopWith(
 			context.Background(),
 			`C:\Windows\System32\taskkill.exe`,
+			7,
 			func(_ context.Context, _ string, args ...string) error {
 				calls = append(calls, strings.Join(args, " "))
 				return nil
@@ -103,8 +106,8 @@ func TestStopWith(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if len(calls) != 1 || calls[0] != "/IM Spotify.exe" {
-			t.Fatalf("calls = %v; want [/IM Spotify.exe]", calls)
+		if len(calls) != 1 || calls[0] != "/FI SESSION eq 7 /IM Spotify.exe" {
+			t.Fatalf("calls = %v; want [/FI SESSION eq 7 /IM Spotify.exe]", calls)
 		}
 	})
 
@@ -114,6 +117,7 @@ func TestStopWith(t *testing.T) {
 		err := stopWith(
 			context.Background(),
 			`C:\Windows\System32\taskkill.exe`,
+			-1,
 			func(_ context.Context, _ string, args ...string) error {
 				calls = append(calls, strings.Join(args, " "))
 				return nil
@@ -130,12 +134,13 @@ func TestStopWith(t *testing.T) {
 		}
 	})
 
-	t.Run("falls back to /F when still running after timeout", func(t *testing.T) {
+	t.Run("falls back to /F with session filter when still running after timeout", func(t *testing.T) {
 		t.Parallel()
 		var calls []string
 		err := stopWith(
 			context.Background(),
 			`C:\Windows\System32\taskkill.exe`,
+			3,
 			func(_ context.Context, _ string, args ...string) error {
 				calls = append(calls, strings.Join(args, " "))
 				return nil
@@ -147,7 +152,7 @@ func TestStopWith(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		want := []string{"/IM Spotify.exe", "/F /IM Spotify.exe"}
+		want := []string{"/FI SESSION eq 3 /IM Spotify.exe", "/F /FI SESSION eq 3 /IM Spotify.exe"}
 		if strings.Join(calls, ",") != strings.Join(want, ",") {
 			t.Fatalf("calls = %v; want %v", calls, want)
 		}
@@ -158,6 +163,7 @@ func TestStopWith(t *testing.T) {
 		err := stopWith(
 			context.Background(),
 			`C:\Windows\System32\taskkill.exe`,
+			1,
 			func(_ context.Context, _ string, args ...string) error {
 				if len(args) > 0 && args[0] == "/F" {
 					return errors.New("access denied")
@@ -179,6 +185,7 @@ func TestStopWith(t *testing.T) {
 		err := stopWith(
 			context.Background(),
 			`C:\Windows\System32\taskkill.exe`,
+			1,
 			func(_ context.Context, _ string, args ...string) error {
 				if len(args) > 0 && args[0] == "/F" {
 					forceCalled = true
@@ -202,6 +209,7 @@ func TestStopWith(t *testing.T) {
 		err := stopWith(
 			ctx,
 			`C:\Windows\System32\taskkill.exe`,
+			1,
 			func(_ context.Context, _ string, _ ...string) error { return nil },
 			func() bool { return true },
 			200*time.Millisecond,
@@ -212,15 +220,23 @@ func TestStopWith(t *testing.T) {
 		}
 
 		ctx2, cancel2 := context.WithCancel(context.Background())
+		polled := make(chan struct{}, 1)
 		go func() {
-			time.Sleep(15 * time.Millisecond)
+			<-polled
 			cancel2()
 		}()
 		err = stopWith(
 			ctx2,
 			`C:\Windows\System32\taskkill.exe`,
+			1,
 			func(_ context.Context, _ string, _ ...string) error { return nil },
-			func() bool { return true },
+			func() bool {
+				select {
+				case polled <- struct{}{}:
+				default:
+				}
+				return true
+			},
 			500*time.Millisecond,
 			5*time.Millisecond,
 		)
@@ -263,8 +279,10 @@ func TestRestartWith(t *testing.T) {
 		}
 	})
 
-	t.Run("missing executable returns descriptive error", func(t *testing.T) {
-		t.Parallel()
+	t.Run("missing executable returns localized error", func(t *testing.T) {
+		prev := i18n.Current()
+		t.Cleanup(func() { i18n.Set(prev) })
+		i18n.Set(i18n.LangEN)
 		stopped := false
 		err := restartWith(
 			context.Background(),
@@ -275,8 +293,8 @@ func TestRestartWith(t *testing.T) {
 			func() (string, bool) { return "", false },
 			func(_ string) error { return nil },
 		)
-		if err == nil || !strings.Contains(err.Error(), "Spotify") {
-			t.Fatalf("expected descriptive error mentioning Spotify, got: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "Spotify.exe executable not found") {
+			t.Fatalf("expected EN localized error, got: %v", err)
 		}
 		if stopped {
 			t.Error("must not stop Spotify when executable is missing")

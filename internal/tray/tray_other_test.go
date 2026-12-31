@@ -18,9 +18,6 @@ func TestOtherStubs(t *testing.T) {
 	if SignalExistingFlyout() {
 		t.Fatal("SignalExistingFlyout should return false on non-Windows")
 	}
-	if err := Run(context.Background(), nil, nil); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("Run err = %v, want ErrUnsupported", err)
-	}
 	if err := RunWithOptions(context.Background(), nil, RunOptions{OpenOnStart: true}, nil); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("RunWithOptions err = %v, want ErrUnsupported", err)
 	}

@@ -105,13 +105,112 @@ func TestSyncSnapshotAndTransitions(t *testing.T) {
 
 	// Shrinking server list clamps TargetScrollY.
 	s.SetTab(TabServers)
-	s.HandleWheel(-10)
+	if !s.HandleWheel(-10) {
+		t.Fatalf("expected HandleWheel(-10) to return true when scrolling")
+	}
+	if s.HandleWheel(-10) {
+		t.Fatalf("expected HandleWheel(-10) at bottom bound to return false")
+	}
 	if s.TargetScrollY <= 0 {
 		t.Fatalf("expected scrolled down on servers tab")
 	}
 	s.SyncSnapshot(Snapshot{State: "ok", Servers: makeServers(2)})
 	if s.TargetScrollY != 0 {
 		t.Fatalf("expected TargetScrollY clamped to 0, got %v", s.TargetScrollY)
+	}
+}
+
+func TestInteractionAndFocusFixes(t *testing.T) {
+	s := NewState(Callbacks{})
+	s.SyncSnapshot(Snapshot{State: "ok", HasPending: true, Servers: makeServers(4)})
+
+	// HandleMouseDown returns true when FocusVisible changes even outside controls.
+	s.FocusVisible = true
+	s.Focused = ControlPrimaryCTA
+	s.Anim.SetFocusVisible(true, true)
+	if !s.HandleMouseDown(2, 2, 1.0) {
+		t.Fatal("expected HandleMouseDown to return true when FocusVisible cleared")
+	}
+	if s.FocusVisible {
+		t.Fatal("expected FocusVisible cleared")
+	}
+
+	// HandleMouseUp returns true when releasing a pressed control outside its bounds.
+	lay := s.Layout()
+	cx := lay.PrimaryCTA.X + 10
+	cy := lay.PrimaryCTA.Y + 10
+	if !s.HandleMouseDown(cx, cy, 1.0) || s.Pressed != ControlPrimaryCTA {
+		t.Fatal("expected PrimaryCTA pressed")
+	}
+	if !s.HandleMouseUp(2, 2, 1.0) || s.Pressed != ControlNone {
+		t.Fatal("expected HandleMouseUp outside control to return true and clear Pressed")
+	}
+
+	// SetTab clears Hovered and Pressed.
+	s.Hovered = ControlPrimaryCTA
+	s.Pressed = ControlPrimaryCTA
+	s.SetTab(TabServers)
+	if s.Hovered != ControlNone || s.Pressed != ControlNone {
+		t.Fatalf("SetTab did not clear interaction state: hovered=%v pressed=%v", s.Hovered, s.Pressed)
+	}
+
+	// HandleWheel returns false on non-Servers tab.
+	s.SetTab(TabOverview)
+	if s.HandleWheel(-1) {
+		t.Fatal("expected HandleWheel to return false on Overview tab")
+	}
+
+	// SyncSnapshot resets/clamps Focused when control disappears.
+	s.FocusVisible = true
+	s.Focused = ControlPendingApply
+	s.SyncSnapshot(Snapshot{State: "ok", HasPending: false, Servers: makeServers(4)})
+	if s.Focused != ControlNone || s.FocusVisible {
+		t.Fatalf("expected disappearing banner focus reset, got focused=%v visible=%v", s.Focused, s.FocusVisible)
+	}
+
+	s.SetTab(TabServers)
+	s.FocusVisible = true
+	s.Focused = ControlServerRowBase + 3
+	s.SyncSnapshot(Snapshot{State: "ok", Servers: makeServers(2)})
+	if s.Focused != ControlServerRowBase+1 {
+		t.Fatalf("expected server row focus clamped to last row, got %v", s.Focused)
+	}
+
+	// ResetInteraction clears everything.
+	s.Hovered = ControlClose
+	s.Pressed = ControlClose
+	s.FocusVisible = true
+	s.ResetInteraction()
+	if s.Hovered != ControlNone || s.Pressed != ControlNone || s.FocusVisible {
+		t.Fatalf("ResetInteraction failed: hovered=%v pressed=%v focus=%v", s.Hovered, s.Pressed, s.FocusVisible)
+	}
+
+	// confirmAndRun bails out if window closed during confirm dialog.
+	ran := false
+	s.isClosed = func() bool { return true }
+	s.CB.Confirm = func(_, _ string) bool { return true }
+	s.confirmAndRun("t", "m", func() { ran = true })
+	if ran {
+		t.Fatal("confirmAndRun must not execute callback after window closed")
+	}
+}
+
+func TestExpireTransient(t *testing.T) {
+	a := NewAnimState()
+	a.SetCTAPhase(CTASuccess)
+	a.SetQuickPhase(QuickOK)
+	a.TriggerRowStagger(4)
+	a.ExpireTransient()
+	if a.CTAPhase != CTAIdle || a.QuickPhase != QuickIdle || a.StaggerActive {
+		t.Fatalf("ExpireTransient did not clear states: cta=%v quick=%v stagger=%v",
+			a.CTAPhase, a.QuickPhase, a.StaggerActive)
+	}
+	a.SetCTAPhase(CTAError)
+	a.SetQuickPhase(QuickFail)
+	a.ExpireTransient()
+	if a.CTAPhase != CTAIdle || a.QuickPhase != QuickIdle {
+		t.Fatalf("ExpireTransient did not clear error/fail states: cta=%v quick=%v",
+			a.CTAPhase, a.QuickPhase)
 	}
 }
 

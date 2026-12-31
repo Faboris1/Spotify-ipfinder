@@ -20,7 +20,3 @@ func ProtectedExePath() string {
 func defaultRunner(_ context.Context, _ string, _ ...string) ([]byte, error) {
 	return nil, ErrUnsupported
 }
-
-func decodeOEM(b []byte) string {
-	return string(b)
-}

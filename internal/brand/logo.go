@@ -1,8 +1,6 @@
 package brand
 
 import (
-	"image"
-	"image/color"
 	"math"
 )
 
@@ -119,10 +117,10 @@ func paletteForStatus(status Status) statusPalette {
 	return statusPalettes[status]
 }
 
-// RenderPremulBGRA renders the Variant 1 Refined Signal Disc into dst as packed
+// renderPremulBGRA renders the Variant 1 Refined Signal Disc into dst as packed
 // little-endian 0xAARRGGBB (B, G, R, A byte order in memory) premultiplied sRGB.
 // When scanPhase < 0, the static icon is rendered.
-func RenderPremulBGRA(dst []uint32, size int, status Status, scanPhase float64) {
+func renderPremulBGRA(dst []uint32, size int, status Status, scanPhase float64) {
 	if size <= 0 || len(dst) < size*size {
 		return
 	}
@@ -155,13 +153,13 @@ func RenderStraightBGRA(dst []uint32, size int, status Status, scanPhase float64
 }
 
 // RenderPremulBGRABytes renders the icon into a newly allocated size*size*4 byte
-// buffer in B, G, R, A premultiplied sRGB order matching RenderPremulBGRA.
+// buffer in B, G, R, A premultiplied sRGB order.
 func RenderPremulBGRABytes(size int, status Status, scanPhase float64) []byte {
 	if size <= 0 {
 		return nil
 	}
 	pixels := make([]uint32, size*size)
-	RenderPremulBGRA(pixels, size, status, scanPhase)
+	renderPremulBGRA(pixels, size, status, scanPhase)
 	out := make([]byte, len(pixels)*4)
 	for i, v := range pixels {
 		j := i * 4
@@ -171,22 +169,6 @@ func RenderPremulBGRABytes(size int, status Status, scanPhase float64) []byte {
 		out[j+3] = byte(v >> 24)
 	}
 	return out
-}
-
-// RenderNRGBA renders the icon into a straight-alpha image.NRGBA.
-func RenderNRGBA(size int, status Status, scanPhase float64) *image.NRGBA {
-	if size <= 0 {
-		return nil
-	}
-	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	pal := paletteForStatus(status)
-	aa := 0.28 / float64(size)
-	for py := 0; py < size; py++ {
-		for px := 0; px < size; px++ {
-			img.SetNRGBA(px, py, toNRGBA(samplePixel4x4(px, py, size, aa, pal, scanPhase)))
-		}
-	}
-	return img
 }
 
 func samplePixel4x4(px, py, size int, aa float64, pal statusPalette, scanPhase float64) linColor {
@@ -237,19 +219,6 @@ func packStraightBGRA(acc linColor) uint32 {
 	gu := uint32(math.Round(linToSrgb(acc.g/a) * 255.0))
 	bu := uint32(math.Round(linToSrgb(acc.b/a) * 255.0))
 	return (au << 24) | (ru << 16) | (gu << 8) | bu
-}
-
-func toNRGBA(c linColor) color.NRGBA {
-	if c.a <= 1e-6 {
-		return color.NRGBA{}
-	}
-	a := clamp01(c.a)
-	return color.NRGBA{
-		R: uint8(math.Round(linToSrgb(c.r/a) * 255.0)),
-		G: uint8(math.Round(linToSrgb(c.g/a) * 255.0)),
-		B: uint8(math.Round(linToSrgb(c.b/a) * 255.0)),
-		A: uint8(math.Round(a * 255.0)),
-	}
 }
 
 func minU32(a, b uint32) uint32 {

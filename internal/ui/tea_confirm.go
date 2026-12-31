@@ -96,18 +96,21 @@ func (m confirmModel) formatPill(label string, active, isYes bool) string {
 
 // RunConfirm runs an inline Bubble Tea Да/Нет toggle confirmation prompt.
 func RunConfirm(ctx context.Context, in io.Reader, out io.Writer, t Theme, prompt string, defaultYes bool) (bool, error) {
-	prog := tea.NewProgram(
-		newConfirmModel(t, prompt, defaultYes),
+	opts := []tea.ProgramOption{
 		tea.WithInput(in),
 		tea.WithOutput(out),
 		tea.WithContext(ctx),
-	)
+	}
+	if ctx != nil {
+		opts = append(opts, tea.WithoutSignalHandler())
+	}
+	prog := tea.NewProgram(newConfirmModel(t, prompt, defaultYes), opts...)
 	final, err := prog.Run()
 	if err != nil {
 		return false, err
 	}
 	m, ok := final.(confirmModel)
-	if !ok || m.cancelled {
+	if !ok || !m.done || m.cancelled {
 		return false, ErrCancelled
 	}
 	return m.choice, nil

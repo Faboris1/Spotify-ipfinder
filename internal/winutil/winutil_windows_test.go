@@ -1,0 +1,420 @@
+//go:build windows
+
+package winutil
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/windows"
+)
+
+func TestKnownFoldersIgnoreEnvOverrides(t *testing.T) {
+	t.Setenv("ProgramFiles", `Z:\FakeProgramFiles`)
+	t.Setenv("ProgramData", `Z:\FakeProgramData`)
+
+	pf, err := KnownFolderProgramFiles()
+	if err != nil {
+		t.Fatalf("KnownFolderProgramFiles: %v", err)
+	}
+	if pf == "" || !filepath.IsAbs(pf) || strings.HasPrefix(strings.ToLower(pf), `z:\fake`) {
+		t.Fatalf("KnownFolderProgramFiles trusted env var or invalid: %q", pf)
+	}
+
+	pd, err := KnownFolderProgramData()
+	if err != nil {
+		t.Fatalf("KnownFolderProgramData: %v", err)
+	}
+	if pd == "" || !filepath.IsAbs(pd) || strings.HasPrefix(strings.ToLower(pd), `z:\fake`) {
+		t.Fatalf("KnownFolderProgramData trusted env var or invalid: %q", pd)
+	}
+}
+
+func TestKnownFolderHelperFailClosed(t *testing.T) {
+	t.Parallel()
+	boom := errors.New("shell32 error")
+	if _, err := resolveKnownFolder(func() (string, error) { return "", boom }, "ProgramFiles"); !errors.Is(err, boom) {
+		t.Fatalf("got %v; want boom", err)
+	}
+	for _, bad := range []string{"", "   ", "relative\\path", `\\server\share`} {
+		if _, err := resolveKnownFolder(func() (string, error) { return bad, nil }, "ProgramData"); err == nil {
+			t.Errorf("expected error for invalid known folder %q", bad)
+		}
+	}
+}
+
+func TestIsReparsePoint_Junction(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	junction := filepath.Join(base, "junc")
+	cmd := exec.Command("cmd", "/c", "mklink", "/J", junction, realDir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("mklink /J unavailable: %v (%s)", err, string(out))
+	}
+	rp, err := IsReparsePoint(junction)
+	if err != nil || !rp {
+		t.Fatalf("IsReparsePoint(junction) = (%v, %v); want (true, nil)", rp, err)
+	}
+	err = CheckNoSymlinkAncestors(filepath.Join(junction, "nested", "file.json"))
+	if !errors.Is(err, ErrReparsePoint) {
+		t.Fatalf("CheckNoSymlinkAncestors through junction = %v; want ErrReparsePoint", err)
+	}
+}
+
+func TestDecodeOEM_CP866(t *testing.T) {
+	t.Parallel()
+	// CP866 bytes for "Привет"
+	cp866 := []byte{0x8F, 0xE0, 0xA8, 0xA2, 0xA5, 0xE2}
+	if got := decodeWithCodePage(866, cp866); got != "Привет" {
+		t.Fatalf("decodeWithCodePage(866) = %q; want Привет", got)
+	}
+	if got := decodeWithCodePage(866, nil); got != "" {
+		t.Fatalf("decodeWithCodePage(nil) = %q; want empty", got)
+	}
+}
+
+func TestAdminDirSDDL_ValidOnWindows(t *testing.T) {
+	t.Parallel()
+	for _, userRO := range []bool{false, true} {
+		sddl := adminDirSDDL(userRO)
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatalf("SecurityDescriptorFromString(%q): %v", sddl, err)
+		}
+		if _, _, err := sd.DACL(); err != nil {
+			t.Fatalf("sd.DACL(%q): %v", sddl, err)
+		}
+	}
+}
+
+func TestEnsureAdminOwnedDir_BehaviorAndSeams(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "admin-dir")
+
+	if !IsElevated() {
+		err := EnsureAdminOwnedDir(dir, true)
+		if !errors.Is(err, ErrNotElevated) {
+			t.Fatalf("non-admin EnsureAdminOwnedDir = %v; want ErrNotElevated", err)
+		}
+	} else {
+		if err := EnsureAdminOwnedDir(dir, true); err != nil {
+			t.Fatalf("elevated EnsureAdminOwnedDir: %v", err)
+		}
+		// Calling again on the Admin-owned dir must succeed.
+		if err := EnsureAdminOwnedDir(dir, false); err != nil {
+			t.Fatalf("elevated EnsureAdminOwnedDir re-check: %v", err)
+		}
+	}
+
+	adminSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usersSID, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !isTrustedOwnerSID(adminSID, adminSID, systemSID) {
+		t.Error("adminSID should be trusted")
+	}
+	if !isTrustedOwnerSID(systemSID, adminSID, systemSID) {
+		t.Error("systemSID should be trusted")
+	}
+	if isTrustedOwnerSID(usersSID, adminSID, systemSID) {
+		t.Error("usersSID must NOT be trusted")
+	}
+	if isTrustedOwnerSID(nil, adminSID, systemSID) {
+		t.Error("nil SID must NOT be trusted")
+	}
+
+	// Test injected seam for elevated success, pre-existing untrusted owner, and mkdir error.
+	var calledUserRO bool
+	ops := adminDirOps{
+		checkAncestors: func(string) error { return nil },
+		isElevated:     func() bool { return true },
+		mkdir:          func(string) (bool, error) { return false, nil },
+		secureDir: func(_ string, existed, userRO bool) error {
+			if existed {
+				t.Error("expected existed=false")
+			}
+			calledUserRO = userRO
+			return nil
+		},
+	}
+	if err := ensureAdminOwnedDirWith(dir, true, ops); err != nil {
+		t.Fatalf("seam success failed: %v", err)
+	}
+	if !calledUserRO {
+		t.Error("expected userReadOnly=true forwarded")
+	}
+
+	// Pre-existing untrusted owner refused.
+	ops.mkdir = func(string) (bool, error) { return true, nil }
+	ops.secureDir = func(string, bool, bool) error { return ErrUntrustedOwner }
+	if err := ensureAdminOwnedDirWith(dir, false, ops); !errors.Is(err, ErrUntrustedOwner) {
+		t.Fatalf("got %v; want ErrUntrustedOwner", err)
+	}
+}
+
+func TestVerifyAdminOwnedFile_RejectsNonAdminUserFile(t *testing.T) {
+	t.Parallel()
+	f := filepath.Join(t.TempDir(), "user.backup")
+	if err := os.WriteFile(f, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := VerifyAdminOwnedFile(f)
+	if !IsElevated() {
+		if !errors.Is(err, ErrUntrustedOwner) {
+			t.Fatalf("VerifyAdminOwnedFile(user-owned file) = %v; want ErrUntrustedOwner", err)
+		}
+	} else if err != nil {
+		t.Fatalf("elevated VerifyAdminOwnedFile = %v; want nil", err)
+	}
+
+	// Directory rejected as non-file.
+	if err := VerifyAdminOwnedFile(t.TempDir()); err == nil {
+		t.Fatal("VerifyAdminOwnedFile must reject directories")
+	}
+}
+
+func TestCopyFileDACL_PreservesProtectedDACL(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.txt")
+	dst := filepath.Join(dir, "dst.txt")
+	if err := os.WriteFile(src, []byte("src"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("dst"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Apply a custom protected DACL to src (granting current user + BA + SY).
+	tok := windows.GetCurrentProcessToken()
+	tu, err := tok.GetTokenUser()
+	if err != nil {
+		t.Fatalf("GetTokenUser: %v", err)
+	}
+	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + tu.User.Sid.String() + ")"
+	if err := ApplyProtectedSDDL(src, sddl); err != nil {
+		t.Fatalf("ApplyProtectedSDDL(src): %v", err)
+	}
+	if err := CopyFileDACL(src, dst); err != nil {
+		t.Fatalf("CopyFileDACL: %v", err)
+	}
+
+	sd, err := windows.GetNamedSecurityInfo(dst, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo(dst): %v", err)
+	}
+	ctrl, _, err := sd.Control()
+	if err != nil {
+		t.Fatalf("sd.Control: %v", err)
+	}
+	if ctrl&windows.SE_DACL_PROTECTED == 0 {
+		t.Fatalf("dst DACL control = %#x; want SE_DACL_PROTECTED preserved", ctrl)
+	}
+
+	// Missing src returns ErrNotExist.
+	if err := CopyFileDACL(filepath.Join(dir, "missing"), dst); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CopyFileDACL(missing) = %v; want os.ErrNotExist", err)
+	}
+	if err := CopyFileDACL("", dst); err == nil {
+		t.Error("expected error for empty src")
+	}
+	if err := CopyFileDACL(src, ""); err == nil {
+		t.Error("expected error for empty dst")
+	}
+	if err := CopyFileDACL(src, filepath.Join(dir, "missing-dst")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("CopyFileDACL(missing dst) = %v; want ErrNotExist", err)
+	}
+	// Non-protected DACL copy path.
+	plainSrc := filepath.Join(dir, "plain-src.txt")
+	plainDst := filepath.Join(dir, "plain-dst.txt")
+	if err := os.WriteFile(plainSrc, []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plainDst, []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CopyFileDACL(plainSrc, plainDst); err != nil {
+		t.Fatalf("CopyFileDACL(plain): %v", err)
+	}
+}
+
+func TestMkdirTrackExisted_AndOpenDirHandle(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+
+	fresh := filepath.Join(base, "fresh")
+	existed, err := mkdirTrackExisted(fresh)
+	if err != nil || existed {
+		t.Fatalf("mkdirTrackExisted(fresh) = (%v, %v); want (false, nil)", existed, err)
+	}
+	existed, err = mkdirTrackExisted(fresh)
+	if err != nil || !existed {
+		t.Fatalf("mkdirTrackExisted(existing) = (%v, %v); want (true, nil)", existed, err)
+	}
+	nested := filepath.Join(base, "a", "b")
+	existed, err = mkdirTrackExisted(nested)
+	if err != nil || existed {
+		t.Fatalf("mkdirTrackExisted(nested) = (%v, %v); want (false, nil)", existed, err)
+	}
+	// If nested already exists under missing-probe path, verify it returns existed=true.
+	existed, err = mkdirTrackExisted(nested)
+	if err != nil || !existed {
+		t.Fatalf("mkdirTrackExisted(existing nested) = (%v, %v); want (true, nil)", existed, err)
+	}
+	// Raced parent creation via os.MkdirAll fallback must return existed=true if leaf existed.
+	parentOnly := filepath.Join(base, "p", "q")
+	if err := os.MkdirAll(filepath.Dir(parentOnly), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	existed, err = mkdirTrackExisted(parentOnly)
+	if err != nil || existed {
+		t.Fatalf("mkdirTrackExisted(parentOnly fresh) = (%v, %v); want (false, nil)", existed, err)
+	}
+	// Test injected mkdirTrackExistedWith racing scenario (parent missing on first Mkdir, leaf exists on retry).
+	calls := 0
+	existed, err = mkdirTrackExistedWith(nested, func(string, os.FileMode) error {
+		calls++
+		if calls == 1 {
+			return os.ErrNotExist
+		}
+		if calls == 2 {
+			// parent exists
+			return os.ErrExist
+		}
+		// leaf raced into existence
+		return os.ErrExist
+	})
+	if err != nil || !existed || calls != 3 {
+		t.Fatalf("raced mkdirTrackExistedWith = (%v, %v, calls=%d); want (true, nil, 3)", existed, err, calls)
+	}
+
+	regularFile := filepath.Join(base, "file.txt")
+	if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mkdirTrackExisted(filepath.Join(regularFile, "sub")); err == nil {
+		t.Error("expected error creating dir under regular file")
+	}
+
+	h, err := openDirHandleNoReparse(fresh, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
+	if err != nil {
+		t.Fatalf("openDirHandleNoReparse(dir): %v", err)
+	}
+	_ = windows.CloseHandle(h)
+
+	if _, err := openDirHandleNoReparse(regularFile, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES); err == nil {
+		t.Error("openDirHandleNoReparse must reject regular file")
+	}
+	if _, err := openDirHandleNoReparse(filepath.Join(base, "missing"), windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("openDirHandleNoReparse(missing) = %v; want ErrNotExist", err)
+	}
+}
+
+func TestSecureAdminDirHandle_AndApplySDDL_Errors(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	dir := filepath.Join(base, "target")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture exact OWNER+DACL+PROTECTED_DACL args via seam.
+	var gotInfo windows.SECURITY_INFORMATION
+	var gotOwner *windows.SID
+	var gotDACL *windows.ACL
+	stubSet := func(_ windows.Handle, _ windows.SE_OBJECT_TYPE, info windows.SECURITY_INFORMATION, owner, _ *windows.SID, dacl, _ *windows.ACL) error {
+		gotInfo = info
+		gotOwner = owner
+		gotDACL = dacl
+		return nil
+	}
+	if err := secureAdminDirHandleWith(dir, false, true, stubSet); err != nil {
+		t.Fatalf("secureAdminDirHandleWith(existed=false): %v", err)
+	}
+	wantInfo := windows.SECURITY_INFORMATION(windows.OWNER_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
+	if gotInfo != wantInfo {
+		t.Fatalf("secInfo = %#x; want %#x", gotInfo, wantInfo)
+	}
+	adminSID, _ := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if gotOwner == nil || !gotOwner.Equals(adminSID) {
+		t.Fatalf("owner = %v; want BUILTIN\\Administrators", gotOwner)
+	}
+	if gotDACL == nil {
+		t.Fatal("expected non-nil DACL")
+	}
+
+	// SetSecurityInfo error propagation.
+	boom := errors.New("set security failed")
+	failSet := func(windows.Handle, windows.SE_OBJECT_TYPE, windows.SECURITY_INFORMATION, *windows.SID, *windows.SID, *windows.ACL, *windows.ACL) error {
+		return boom
+	}
+	if err := secureAdminDirHandleWith(dir, false, false, failSet); !errors.Is(err, boom) {
+		t.Fatalf("expected boom error, got %v", err)
+	}
+
+	// Pre-existing non-admin dir fails owner verification on non-elevated runs.
+	if !IsElevated() {
+		if err := secureAdminDirHandleWith(dir, true, true, stubSet); !errors.Is(err, ErrUntrustedOwner) {
+			t.Fatalf("secureAdminDirHandleWith(existed=true) = %v; want ErrUntrustedOwner", err)
+		}
+	}
+
+	// Junction rejected by openDirHandleNoReparse + ApplyProtectedSDDL.
+	junc := filepath.Join(base, "junc")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junc, dir).CombinedOutput(); err == nil {
+		if _, err := openDirHandleNoReparse(junc, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES); !errors.Is(err, ErrReparsePoint) {
+			t.Errorf("openDirHandleNoReparse(junc) = %v; want ErrReparsePoint", err)
+		}
+		if err := ApplyProtectedSDDL(junc, adminUserROSDDL); !errors.Is(err, ErrReparsePoint) {
+			t.Errorf("ApplyProtectedSDDL(junc) = %v; want ErrReparsePoint", err)
+		}
+	} else {
+		t.Logf("skip junction sub-check: %v (%s)", err, string(out))
+	}
+
+	// Validation errors.
+	if err := ApplyProtectedSDDL("", adminUserROSDDL); err == nil {
+		t.Error("expected error for empty path")
+	}
+	if err := ApplyProtectedSDDL(dir, "INVALID_SDDL"); err == nil {
+		t.Error("expected error for invalid SDDL")
+	}
+	if _, err := IsReparsePoint(""); err == nil {
+		t.Error("expected error for empty IsReparsePoint path")
+	}
+	if err := VerifyAdminOwnedFile(""); err == nil {
+		t.Error("expected error for empty VerifyAdminOwnedFile path")
+	}
+	if err := ensureAdminOwnedDirWith("", true, adminDirOps{}); err == nil {
+		t.Error("expected error for empty ensureAdminOwnedDirWith path")
+	}
+	if err := ensureAdminOwnedDirWith(dir, true, adminDirOps{
+		checkAncestors: func(string) error { return ErrReparsePoint },
+	}); !errors.Is(err, ErrReparsePoint) {
+		t.Errorf("expected ErrReparsePoint, got %v", err)
+	}
+	if err := ensureAdminOwnedDirWith(dir, true, adminDirOps{
+		checkAncestors: func(string) error { return nil },
+		isElevated:     func() bool { return true },
+		mkdir:          func(string) (bool, error) { return false, boom },
+	}); !errors.Is(err, boom) {
+		t.Errorf("expected boom, got %v", err)
+	}
+}

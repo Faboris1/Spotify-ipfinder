@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const (
@@ -22,8 +25,8 @@ type statFunc func(string) (os.FileInfo, error)
 
 type cmdRunner func(ctx context.Context, name string, args ...string) error
 
-func resolveSystemDir(getSysDir func() (string, bool), systemRoot string) string {
-	if dir, ok := getSysDir(); ok && strings.TrimSpace(dir) != "" {
+func resolveSystemDir(getSysDir func() (string, error), systemRoot string) string {
+	if dir, err := getSysDir(); err == nil && strings.TrimSpace(dir) != "" {
 		return filepath.Clean(strings.TrimSpace(dir))
 	}
 	if strings.TrimSpace(systemRoot) == "" {
@@ -36,15 +39,8 @@ func taskkillPathFromDir(sysDir string) string {
 	return filepath.Join(sysDir, "taskkill.exe")
 }
 
-func taskkillPath(systemRoot string) string {
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
-	}
-	return taskkillPathFromDir(filepath.Join(systemRoot, "System32"))
-}
-
 // validateSpotifyExePath verifies that raw points to an absolute, non-UNC,
-// regular non-symlink .exe file.
+// regular non-symlink/non-reparse Spotify.exe file with clean ancestors.
 func validateSpotifyExePath(raw string, lstat statFunc) (string, bool) {
 	path := cleanExecutablePath(raw)
 	if path == "" || strings.IndexByte(path, 0) >= 0 {
@@ -53,7 +49,13 @@ func validateSpotifyExePath(raw string, lstat statFunc) (string, bool) {
 	if isUNCPath(path) || !filepath.IsAbs(path) {
 		return "", false
 	}
-	if !strings.EqualFold(filepath.Ext(path), ".exe") {
+	if !strings.EqualFold(filepath.Base(path), spotifyExeName) {
+		return "", false
+	}
+	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
+		return "", false
+	}
+	if rp, err := winutil.IsReparsePoint(path); err != nil || rp {
 		return "", false
 	}
 	info, err := lstat(path)
@@ -83,9 +85,21 @@ func findExecutableIn(appData, localAppData string, lstat statFunc) (string, boo
 	return "", false
 }
 
+func taskkillArgs(force bool, sessionID int) []string {
+	args := make([]string, 0, 5)
+	if force {
+		args = append(args, "/F")
+	}
+	if sessionID >= 0 {
+		args = append(args, "/FI", fmt.Sprintf("SESSION eq %d", sessionID))
+	}
+	return append(args, "/IM", spotifyExeName)
+}
+
 func stopWith(
 	ctx context.Context,
 	tkPath string,
+	sessionID int,
 	run cmdRunner,
 	isRunning func() bool,
 	graceTimeout time.Duration,
@@ -94,7 +108,7 @@ func stopWith(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_ = run(ctx, tkPath, "/IM", spotifyExeName)
+	_ = run(ctx, tkPath, taskkillArgs(false, sessionID)...)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -105,7 +119,7 @@ func stopWith(
 	if exited {
 		return nil
 	}
-	if err := run(ctx, tkPath, "/F", "/IM", spotifyExeName); err != nil && isRunning() {
+	if err := run(ctx, tkPath, taskkillArgs(true, sessionID)...); err != nil && isRunning() {
 		return fmt.Errorf("force stop Spotify: %w", err)
 	}
 	return nil
@@ -150,7 +164,7 @@ func restartWith(
 	}
 	exePath, ok := findFn()
 	if !ok {
-		return errors.New("не найден исполняемый файл Spotify.exe")
+		return errors.New(i18n.T("spotify.err.not_found"))
 	}
 	if err := stopFn(ctx); err != nil {
 		return err
@@ -191,11 +205,6 @@ func cleanExecutablePath(raw string) string {
 	path := strings.TrimSpace(raw)
 	path = strings.Trim(path, `"`)
 	return strings.TrimSpace(path)
-}
-
-func expandPercentVars(s string, getenv func(string) string) string {
-	out, _ := expandPercentVarsLimited(s, getenv, maxExpandedPathBytes)
-	return out
 }
 
 func expandPercentVarsLimited(s string, getenv func(string) string, maxBytes int) (string, bool) {

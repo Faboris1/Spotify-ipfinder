@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const (
@@ -41,20 +42,6 @@ func defaultHostsPath() string {
 		return windowsHostsPathFromDir(systemDir())
 	}
 	return "/etc/hosts"
-}
-
-func windowsHostsPath(systemRoot string) string {
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
-	}
-	return windowsHostsPathFromDir(filepath.Join(systemRoot, "System32"))
-}
-
-func ipconfigPath(systemRoot string) string {
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
-	}
-	return ipconfigPathFromDir(filepath.Join(systemRoot, "System32"))
 }
 
 // Update validates ip and passedDomains, backs up hostsPath, removes previous
@@ -87,7 +74,10 @@ func RemoveManagedWithResult(hostsPath, backupDir string, managedHosts []string)
 
 	body, hasBOM := stripBOM(string(raw))
 	eol := detectEOL(body)
-	kept, expected := stripManagedContent(body, managedHosts)
+	kept, expected, modified := stripManagedContent(body, managedHosts)
+	if !modified {
+		return false, nil
+	}
 	kept = trimTrailingBlankLines(kept)
 
 	if err := verifyPreserved(expected, kept); err != nil {
@@ -119,6 +109,14 @@ func RemoveManagedWithResult(hostsPath, backupDir string, managedHosts []string)
 // backupPath when hostsPath exists and is readable, and atomically overwrites
 // hostsPath with the backup contents.
 func Restore(hostsPath, backupPath string) error {
+	if err := winutil.CheckNoSymlinkAncestors(backupPath); err != nil {
+		return fmt.Errorf("validate backup path %s: %w", backupPath, err)
+	}
+	if winutil.IsElevated() && isProtectedBackupSubpath(backupPath) {
+		if err := winutil.VerifyAdminOwnedFile(backupPath); err != nil {
+			return fmt.Errorf("verify protected backup %s: %w", backupPath, err)
+		}
+	}
 	data, _, err := readRegularFileLimited(backupPath, maxHostsBytes)
 	if err != nil {
 		return fmt.Errorf("read backup %s: %w", backupPath, err)
@@ -145,6 +143,9 @@ func Restore(hostsPath, backupPath string) error {
 }
 
 func inspectRestoreTarget(hostsPath string) (os.FileMode, bool, error) {
+	if err := winutil.CheckNoSymlinkAncestors(hostsPath); err != nil {
+		return 0, false, fmt.Errorf("validate hosts path %s: %w", hostsPath, err)
+	}
 	info, err := os.Lstat(hostsPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -197,7 +198,7 @@ func flushDNSWith(ctx context.Context, exePath string, runner cmdRunner) error {
 	}
 	out, err := runner(ctx, exePath, "/flushdns")
 	if err != nil {
-		return fmt.Errorf("flush DNS (output: %s): %w", strings.TrimSpace(decodeOEM(out)), err)
+		return fmt.Errorf("flush DNS (output: %s): %w", strings.TrimSpace(winutil.DecodeOEM(out)), err)
 	}
 	return nil
 }
@@ -280,6 +281,9 @@ func readHostsFile(hostsPath string) ([]byte, os.FileMode, error) {
 }
 
 func readRegularFileLimited(path string, maxBytes int64) ([]byte, os.FileMode, error) {
+	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
+		return nil, 0, err
+	}
 	linfo, err := os.Lstat(path)
 	if err != nil {
 		return nil, 0, err
@@ -316,10 +320,27 @@ func readRegularFileLimited(path string, maxBytes int64) ([]byte, os.FileMode, e
 }
 
 func ensureBackups(backupDir string, raw []byte) error {
+	return ensureBackupsWith(backupDir, raw, winutil.IsElevated, isProtectedBackupSubpath, EnsureProtectedDir)
+}
+
+func ensureBackupsWith(
+	backupDir string,
+	raw []byte,
+	isElevated func() bool,
+	isProtected func(string) bool,
+	ensureDir func(string) error,
+) error {
 	if backupDir == "" {
 		return errors.New("backupDir must not be empty")
 	}
-	if err := os.MkdirAll(backupDir, 0700); err != nil {
+	if err := winutil.CheckNoSymlinkAncestors(backupDir); err != nil {
+		return fmt.Errorf("validate backup directory %s: %w", backupDir, err)
+	}
+	if isElevated != nil && isElevated() && isProtected != nil && isProtected(backupDir) {
+		if err := ensureDir(backupDir); err != nil {
+			return fmt.Errorf("secure backup directory %s: %w", backupDir, err)
+		}
+	} else if err := os.MkdirAll(backupDir, 0700); err != nil {
 		return fmt.Errorf("create backup directory %s: %w", backupDir, err)
 	}
 
@@ -337,10 +358,13 @@ func ensureBackups(backupDir string, raw []byte) error {
 
 // createOnceFile atomically creates path with data only if it does not already exist.
 func createOnceFile(path string, data []byte, perm os.FileMode) error {
+	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return nil
+			return verifyExistingOrigBackup(path)
 		}
 		return err
 	}
@@ -357,6 +381,25 @@ func createOnceFile(path string, data []byte, perm os.FileMode) error {
 	if err := f.Close(); err != nil {
 		_ = os.Remove(path)
 		return err
+	}
+	return nil
+}
+
+func verifyExistingOrigBackup(path string) error {
+	if rp, err := winutil.IsReparsePoint(path); err != nil {
+		return err
+	} else if rp {
+		return fmt.Errorf("%s: %w", path, winutil.ErrReparsePoint)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("existing backup %s is not a regular file", path)
+	}
+	if winutil.IsElevated() && isProtectedBackupSubpath(path) {
+		return winutil.VerifyAdminOwnedFile(path)
 	}
 	return nil
 }
@@ -446,7 +489,7 @@ func markManagedBlocks(lines []string) []bool {
 // zapret-spotify-ipfinder markers; unclosed BEGIN or orphan END marker lines
 // are removed individually without swallowing user entries below them) and strips
 // non-adblock host entries in managedHosts.
-func stripManagedContent(content string, managedHosts []string) (kept []string, expected []string) {
+func stripManagedContent(content string, managedHosts []string) (kept []string, expected []string, modified bool) {
 	content, _ = stripBOM(content)
 	managed := make(map[string]struct{}, len(managedHosts))
 	for _, h := range managedHosts {
@@ -460,9 +503,13 @@ func stripManagedContent(content string, managedHosts []string) (kept []string, 
 	expected = make([]string, 0, len(lines))
 	for i, line := range lines {
 		if drop[i] {
+			modified = true
 			continue
 		}
-		rewritten, keep := filterManagedLine(line, managed)
+		rewritten, keep, removed := filterManagedLine(line, managed)
+		if removed {
+			modified = true
+		}
 		if !keep {
 			continue
 		}
@@ -471,23 +518,23 @@ func stripManagedContent(content string, managedHosts []string) (kept []string, 
 			expected = append(expected, rewritten)
 		}
 	}
-	return kept, expected
+	return kept, expected, modified
 }
 
-func filterManagedLine(line string, managed map[string]struct{}) (string, bool) {
+func filterManagedLine(line string, managed map[string]struct{}) (string, bool, bool) {
 	if len(managed) == 0 {
-		return line, true
+		return line, true, false
 	}
 
 	active, comment, hasComment := strings.Cut(line, "#")
 	fields := strings.Fields(active)
 	if len(fields) < 2 {
-		return line, true
+		return line, true, false
 	}
 
 	ipToken := fields[0]
 	if isSinkholeIP(ipToken) {
-		return line, true
+		return line, true, false
 	}
 
 	remaining := make([]string, 0, len(fields)-1)
@@ -501,17 +548,17 @@ func filterManagedLine(line string, managed map[string]struct{}) (string, bool) 
 	}
 
 	if !removedAny {
-		return line, true
+		return line, true, false
 	}
 	if len(remaining) == 0 {
-		return "", false
+		return "", false, true
 	}
 
 	rebuilt := ipToken + " " + strings.Join(remaining, " ")
 	if hasComment {
 		rebuilt += " #" + comment
 	}
-	return rebuilt, true
+	return rebuilt, true, true
 }
 
 var (
@@ -575,6 +622,11 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 			cleanup()
 			return fmt.Errorf("chmod temp file %s: %w", tmpPath, err)
 		}
+	} else if hadTarget {
+		if err := winutil.CopyFileDACL(path, tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			cleanup()
+			return fmt.Errorf("preserve DACL for %s: %w", path, err)
+		}
 	}
 	if err := replaceWithRetry(tmpPath, path); err != nil {
 		cleanup()
@@ -604,6 +656,9 @@ func writeSyncClose(f *os.File, data []byte, tmpPath string) error {
 }
 
 func checkReplaceTarget(dst string) (os.FileMode, bool, error) {
+	if err := winutil.CheckNoSymlinkAncestors(dst); err != nil {
+		return 0, false, fmt.Errorf("validate target %s: %w", dst, err)
+	}
 	info, err := os.Lstat(dst)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

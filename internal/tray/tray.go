@@ -58,9 +58,10 @@ type Flyout interface {
 	Close()
 }
 
-// RunOptions configures optional native flyout integration for RunWithOptions.
+// RunOptions configures optional native flyout and power-resume hooks for RunWithOptions.
 type RunOptions struct {
 	FlyoutFactory func(ownerHwnd uintptr) Flyout
+	OnPowerResume func()
 	OpenOnStart   bool
 }
 
@@ -339,6 +340,15 @@ func buildHostsItems() []MenuItemSpec {
 	}
 }
 
+func isUpdateBusy(state string) bool {
+	switch state {
+	case "checking", "downloading", "verifying", "installing", "restarting":
+		return true
+	default:
+		return false
+	}
+}
+
 func buildSystemItems(s StateSnapshot) []MenuItemSpec {
 	items := []MenuItemSpec{
 		checkItem(CmdToggleAutostart, i18n.T("tray.toggle_autostart"), s.AutostartInstalled),
@@ -348,7 +358,15 @@ func buildSystemItems(s StateSnapshot) []MenuItemSpec {
 		items = append(items, actionItem(CmdElevate, i18n.T("tray.elevate")))
 	}
 	if tag := cleanOneLine(s.LatestReleaseTag); tag != "" {
-		items = append(items, actionItem(CmdInstallUpdate, i18n.Tf("tray.install_update", tag)))
+		if isUpdateBusy(s.UpdateState) {
+			items = append(items, MenuItemSpec{
+				ID:      CmdInstallUpdate,
+				Label:   i18n.Tf("tray.install_update_busy", tag),
+				Enabled: false,
+			})
+		} else {
+			items = append(items, actionItem(CmdInstallUpdate, i18n.Tf("tray.install_update", tag)))
+		}
 	} else {
 		items = append(items, actionItem(CmdCheckUpdate, i18n.T("tray.check_update")))
 	}

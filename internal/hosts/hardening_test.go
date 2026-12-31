@@ -12,13 +12,13 @@ import (
 
 func TestResolveSystemDirAndPaths(t *testing.T) {
 	t.Parallel()
-	if got := resolveSystemDir(func() (string, bool) { return `E:\Win\System32`, true }, `D:\Other`); got != `E:\Win\System32` {
+	if got := resolveSystemDir(func() (string, error) { return `E:\Win\System32`, nil }, `D:\Other`); got != `E:\Win\System32` {
 		t.Fatalf("got %q", got)
 	}
-	if got := resolveSystemDir(func() (string, bool) { return "", false }, `D:\Win`); got != filepath.Join(`D:\Win`, "System32") {
+	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, `D:\Win`); got != filepath.Join(`D:\Win`, "System32") {
 		t.Fatalf("fallback got %q", got)
 	}
-	if got := resolveSystemDir(func() (string, bool) { return "", false }, ""); got != filepath.Join(`C:\Windows`, "System32") {
+	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, ""); got != filepath.Join(`C:\Windows`, "System32") {
 		t.Fatalf("default fallback got %q", got)
 	}
 	if got := windowsHostsPathFromDir(`C:\Win\System32`); got != filepath.Join(`C:\Win\System32`, "drivers", "etc", "hosts") {
@@ -85,8 +85,8 @@ func TestAlreadyMatches_AndUpdate_SinkholeAboveBlockNoLoop(t *testing.T) {
 	}, "\n")
 	hp := writeTestHosts(t, content)
 	bk := filepath.Join(t.TempDir(), "bk")
-	if !AlreadyMatches(hp, testSpotifyIP, []string{"open.spotify.com", "api.spotify.com"}) {
-		t.Fatal("expected AlreadyMatches true when only untouchable sinkhole sits above matching block")
+	if !AlreadyMatchesManaged(hp, testSpotifyIP, []string{"open.spotify.com", "api.spotify.com"}, nil) {
+		t.Fatal("expected AlreadyMatchesManaged true when only untouchable sinkhole sits above matching block")
 	}
 	changed, err := UpdateWithOptions(hp, bk, testSpotifyIP, []string{"open.spotify.com", "api.spotify.com"}, []string{"open.spotify.com", "api.spotify.com"}, 5, false)
 	if err != nil || changed {
@@ -98,8 +98,8 @@ func TestAlreadyMatches_AndUpdate_SinkholeAboveBlockNoLoop(t *testing.T) {
 
 	// Non-sinkhole conflict outside block forces rewrite.
 	hp2 := writeTestHosts(t, "9.9.9.9 api.spotify.com\n"+content)
-	if AlreadyMatches(hp2, testSpotifyIP, []string{"open.spotify.com", "api.spotify.com"}) {
-		t.Fatal("expected AlreadyMatches false when non-sinkhole conflict exists outside block")
+	if AlreadyMatchesManaged(hp2, testSpotifyIP, []string{"open.spotify.com", "api.spotify.com"}, nil) {
+		t.Fatal("expected AlreadyMatchesManaged false when non-sinkhole conflict exists outside block")
 	}
 	changed, err = UpdateWithOptions(hp2, bk, testSpotifyIP, []string{"open.spotify.com", "api.spotify.com"}, []string{"open.spotify.com", "api.spotify.com"}, 5, false)
 	if err != nil || !changed {
@@ -116,29 +116,119 @@ func TestAlreadyMatches_MixedBlockReturnsFalse(t *testing.T) {
 		EndMarker,
 	}, "\n")
 	hp := writeTestHosts(t, content)
-	if AlreadyMatches(hp, testSpotifyIP, []string{"open.spotify.com", "api.spotify.com"}) {
+	if AlreadyMatchesManaged(hp, testSpotifyIP, []string{"open.spotify.com", "api.spotify.com"}, nil) {
 		t.Fatal("mixed managed block must not match")
 	}
 }
 
 func TestRemoveManagedWithResult_NoOpAndChange(t *testing.T) {
 	t.Parallel()
-	orig := "127.0.0.1 localhost\n"
-	hp := writeTestHosts(t, orig)
-	bk := filepath.Join(t.TempDir(), "bk")
-	changed, err := RemoveManagedWithResult(hp, bk, []string{"open.spotify.com"})
-	if err != nil || changed {
-		t.Fatalf("no-op RemoveManagedWithResult = (%v, %v); want (false, nil)", changed, err)
-	}
-	if _, err := os.Stat(bk); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("backup dir must not be created on no-op: %v", err)
+	for _, tc := range []struct {
+		name string
+		orig string
+	}{
+		{"clean with trailing newline", "127.0.0.1 localhost\n"},
+		{"clean without trailing newline", "127.0.0.1 localhost"},
+		{"clean with trailing blank lines", "127.0.0.1 localhost\n\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hp := writeTestHosts(t, tc.orig)
+			bk := filepath.Join(t.TempDir(), "bk")
+			changed, err := RemoveManagedWithResult(hp, bk, []string{"open.spotify.com"})
+			if err != nil || changed {
+				t.Fatalf("no-op RemoveManagedWithResult = (%v, %v); want (false, nil)", changed, err)
+			}
+			if _, err := os.Stat(bk); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("backup dir must not be created on no-op: %v", err)
+			}
+			got, _ := os.ReadFile(hp)
+			if string(got) != tc.orig {
+				t.Fatalf("clean hosts was rewritten: got %q; want %q", string(got), tc.orig)
+			}
+		})
 	}
 
 	withBlock := "127.0.0.1 localhost\n\n" + BeginMarker + "\n" + testSpotifyIP + " open.spotify.com\n" + EndMarker + "\n"
 	hp2 := writeTestHosts(t, withBlock)
-	changed, err = RemoveManagedWithResult(hp2, bk, []string{"open.spotify.com"})
+	bk2 := filepath.Join(t.TempDir(), "bk2")
+	changed, err := RemoveManagedWithResult(hp2, bk2, []string{"open.spotify.com"})
 	if err != nil || !changed {
 		t.Fatalf("RemoveManagedWithResult = (%v, %v); want (true, nil)", changed, err)
+	}
+}
+
+func TestUpdateWithOptions_PrunesStaleDomainsAndAdoptsUnmanaged(t *testing.T) {
+	t.Parallel()
+	// Extra stale domain inside managed block must trigger rewrite & prune (Core #3).
+	stale := strings.Join([]string{
+		"127.0.0.1 localhost",
+		BeginMarker,
+		testSpotifyIP + " open.spotify.com",
+		testSpotifyIP + " api.spotify.com",
+		testSpotifyIP + " misc.scdn.co",
+		EndMarker,
+		"",
+	}, "\n")
+	hp := writeTestHosts(t, stale)
+	bk := filepath.Join(t.TempDir(), "bk")
+	managed := []string{"open.spotify.com", "api.spotify.com", "misc.scdn.co"}
+	if AlreadyMatchesManaged(hp, testSpotifyIP, []string{"open.spotify.com", "api.spotify.com"}, managed) {
+		t.Fatal("AlreadyMatchesManaged must be false when block contains stale extra domain misc.scdn.co")
+	}
+	changed, err := UpdateWithOptions(hp, bk, testSpotifyIP, []string{"open.spotify.com", "api.spotify.com"}, managed, 5, false)
+	if err != nil || !changed {
+		t.Fatalf("UpdateWithOptions stale prune = (%v, %v); want (true, nil)", changed, err)
+	}
+	got, _ := os.ReadFile(hp)
+	if strings.Contains(string(got), "misc.scdn.co") {
+		t.Fatalf("stale misc.scdn.co was not pruned:\n%s", string(got))
+	}
+
+	// Unmanaged entries outside markers must be adopted into managed block (Core #3).
+	unmanaged := "127.0.0.1 localhost\n" + testSpotifyIP + " open.spotify.com\n"
+	hp2 := writeTestHosts(t, unmanaged)
+	bk2 := filepath.Join(t.TempDir(), "bk2")
+	if AlreadyMatchesManaged(hp2, testSpotifyIP, []string{"open.spotify.com"}, []string{"open.spotify.com"}) {
+		t.Fatal("AlreadyMatchesManaged must be false when no managed block exists")
+	}
+	changed, err = UpdateWithOptions(hp2, bk2, testSpotifyIP, []string{"open.spotify.com"}, []string{"open.spotify.com"}, 5, false)
+	if err != nil || !changed {
+		t.Fatalf("UpdateWithOptions adopt unmanaged = (%v, %v); want (true, nil)", changed, err)
+	}
+	st, err := ReadStatus(hp2, "")
+	if err != nil || !st.Active {
+		t.Fatalf("ReadStatus after adopt = (%+v, %v); want Active=true", st, err)
+	}
+}
+
+func TestReadStatus_DomainIPs(t *testing.T) {
+	t.Parallel()
+	const fallbackIP = "104.199.65.124"
+	hp := writeTestHosts(t, strings.Join([]string{
+		BeginMarker,
+		testSpotifyIP + " API.spotify.com open.spotify.com",
+		fallbackIP + " misc.scdn.co i.scdn.co",
+		EndMarker,
+		"",
+	}, "\n"))
+	st, err := ReadStatus(hp, "")
+	if err != nil {
+		t.Fatalf("ReadStatus: %v", err)
+	}
+	want := map[string]string{
+		"api.spotify.com":  testSpotifyIP,
+		"open.spotify.com": testSpotifyIP,
+		"misc.scdn.co":     fallbackIP,
+		"i.scdn.co":        fallbackIP,
+	}
+	if len(st.DomainIPs) != len(want) {
+		t.Fatalf("DomainIPs = %v; want %v", st.DomainIPs, want)
+	}
+	for k, v := range want {
+		if st.DomainIPs[k] != v {
+			t.Errorf("DomainIPs[%q] = %q; want %q", k, st.DomainIPs[k], v)
+		}
 	}
 }
 
@@ -239,4 +329,73 @@ func TestParseBackupSeq_AndOverflow(t *testing.T) {
 	if err := pruneRotatingBackups(filepath.Join(t.TempDir(), "missing"), 3); err != nil {
 		t.Fatalf("pruneRotatingBackups missing dir = %v; want nil", err)
 	}
+}
+
+func TestEnsureBackups_EnforcesProtectedDirWhenElevated(t *testing.T) {
+	t.Parallel()
+	raw := []byte("127.0.0.1 localhost\n")
+
+	t.Run("elevated protected subpath calls ensureDir before creating backups", func(t *testing.T) {
+		t.Parallel()
+		bk := filepath.Join(t.TempDir(), "prot")
+		var ensured bool
+		err := ensureBackupsWith(bk, raw,
+			func() bool { return true },
+			func(p string) bool { return p == bk },
+			func(p string) error {
+				ensured = p == bk
+				return os.MkdirAll(p, 0o700)
+			},
+		)
+		if err != nil {
+			t.Fatalf("ensureBackupsWith: %v", err)
+		}
+		if !ensured {
+			t.Fatal("expected ensureDir called for elevated protected backup dir")
+		}
+		for _, name := range []string{OrigBackupName, latestBackupName} {
+			if _, err := os.Stat(filepath.Join(bk, name)); err != nil {
+				t.Fatalf("expected %s created: %v", name, err)
+			}
+		}
+	})
+
+	t.Run("elevated protected subpath fails closed if ensureDir errors", func(t *testing.T) {
+		t.Parallel()
+		bk := filepath.Join(t.TempDir(), "prot-fail")
+		boom := errors.New("untrusted owner")
+		err := ensureBackupsWith(bk, raw,
+			func() bool { return true },
+			func(string) bool { return true },
+			func(string) error { return boom },
+		)
+		if !errors.Is(err, boom) {
+			t.Fatalf("got %v; want boom", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(bk, OrigBackupName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("must not create backup after ensureDir failure: %v", statErr)
+		}
+	})
+
+	t.Run("non-elevated or non-protected skips ensureDir", func(t *testing.T) {
+		t.Parallel()
+		bk := filepath.Join(t.TempDir(), "plain")
+		err := ensureBackupsWith(bk, raw,
+			func() bool { return false },
+			func(string) bool { return true },
+			func(string) error { t.Fatal("must not call ensureDir when not elevated"); return nil },
+		)
+		if err != nil {
+			t.Fatalf("non-elevated ensureBackupsWith: %v", err)
+		}
+		bk2 := filepath.Join(t.TempDir(), "plain2")
+		err = ensureBackupsWith(bk2, raw,
+			func() bool { return true },
+			func(string) bool { return false },
+			func(string) error { t.Fatal("must not call ensureDir for non-protected dir"); return nil },
+		)
+		if err != nil {
+			t.Fatalf("non-protected ensureBackupsWith: %v", err)
+		}
+	})
 }

@@ -5,59 +5,22 @@ package elevate
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
-	"unsafe"
-)
 
-var (
-	procGetNamedSecurityInfoW = advapi32.NewProc("GetNamedSecurityInfoW")
-	procConvertSDToStringSDW  = advapi32.NewProc("ConvertSecurityDescriptorToStringSecurityDescriptorW")
+	"golang.org/x/sys/windows"
 )
 
 func readDirDACLSDDL(t *testing.T, dir string) string {
 	t.Helper()
-	dirPtr, err := syscall.UTF16PtrFromString(dir)
+	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		t.Fatalf("UTF16PtrFromString(%q): %v", dir, err)
+		t.Fatalf("GetNamedSecurityInfo(%q): %v", dir, err)
 	}
-	var dacl, sd uintptr
-	ret, _, _ := procGetNamedSecurityInfoW.Call(
-		uintptr(unsafe.Pointer(dirPtr)),
-		seFileObject,
-		daclSecurityInformation,
-		0,
-		0,
-		uintptr(unsafe.Pointer(&dacl)),
-		0,
-		uintptr(unsafe.Pointer(&sd)),
-	)
-	if ret != 0 || sd == 0 {
-		t.Fatalf("GetNamedSecurityInfoW(%q): %v", dir, syscall.Errno(ret))
-	}
-	defer func() { _, _, _ = procLocalFree.Call(sd) }()
-
-	var strPtr *uint16
-	r1, _, callErr := procConvertSDToStringSDW.Call(
-		sd,
-		sddlRevision1,
-		daclSecurityInformation,
-		uintptr(unsafe.Pointer(&strPtr)),
-		0,
-	)
-	if r1 == 0 || strPtr == nil {
-		t.Fatalf("ConvertSecurityDescriptorToStringSecurityDescriptorW(%q): %v", dir, callErr)
-	}
-	defer func() { _, _, _ = procLocalFree.Call(uintptr(unsafe.Pointer(strPtr))) }()
-
-	sddl, ok := utf16PtrToBoundedString(strPtr, 4096)
-	if !ok {
-		t.Fatalf("SDDL for %q exceeded 4096 chars", dir)
-	}
-	return sddl
+	return sd.String()
 }
 
 func TestIsValidWindowsSID(t *testing.T) {
@@ -111,9 +74,6 @@ func TestBuildHelperDirSDDL(t *testing.T) {
 	if got != want {
 		t.Fatalf("buildHelperDirSDDL(%q) = %q; want %q", sid, got, want)
 	}
-	if strings.Contains(got, ";;;OW)") {
-		t.Fatalf("SDDL must not grant OWNER RIGHTS (OW): %q", got)
-	}
 	if _, err := buildHelperDirSDDL("S-1-5-21-1)(A;;GA;;;WD"); err == nil {
 		t.Fatal("expected error for SDDL injection attempt")
 	}
@@ -130,27 +90,6 @@ func TestCurrentUserSID(t *testing.T) {
 	}
 	if !isValidWindowsSID(sid) {
 		t.Fatalf("currentUserSID() = %q; not a valid SID", sid)
-	}
-}
-
-func TestUTF16PtrToBoundedString(t *testing.T) {
-	t.Parallel()
-	if _, ok := utf16PtrToBoundedString(nil, maxWindowsSIDLen); ok {
-		t.Fatal("expected failure for nil pointer")
-	}
-	encoded, err := syscall.UTF16FromString("S-1-5-18")
-	if err != nil {
-		t.Fatalf("UTF16FromString: %v", err)
-	}
-	if _, ok := utf16PtrToBoundedString(&encoded[0], -1); ok {
-		t.Fatal("expected failure for negative maxLen")
-	}
-	got, ok := utf16PtrToBoundedString(&encoded[0], maxWindowsSIDLen)
-	if !ok || got != "S-1-5-18" {
-		t.Fatalf("got (%q, %v); want (%q, true)", got, ok, "S-1-5-18")
-	}
-	if _, ok := utf16PtrToBoundedString(&encoded[0], 4); ok {
-		t.Fatal("expected bounded overflow failure for maxLen=4")
 	}
 }
 
@@ -192,13 +131,12 @@ func assertHelperDirSDDL(t *testing.T, dir, sid string) {
 			t.Errorf("DACL SDDL %q missing ACE %q", sddl, wantACE)
 		}
 	}
-	trustees := expectedSDDLTrustees(sid)
-	for _, tr := range trustees {
+	for _, tr := range expectedSDDLTrustees(sid) {
 		if strings.Contains(sddl, "(A;;FA;;;"+tr+")") && strings.Contains(sddl, "(A;OICIIO;GA;;;"+tr+")") {
 			return
 		}
 	}
-	t.Errorf("DACL SDDL %q missing FA+GA ACEs for user SID %q (accepted: %v)", sddl, sid, trustees)
+	t.Errorf("DACL SDDL %q missing FA+GA ACEs for user SID %q", sddl, sid)
 }
 
 func TestRestrictHelperDirAndRoundTrip(t *testing.T) {
@@ -231,12 +169,9 @@ func TestRestrictHelperDirAndRoundTrip(t *testing.T) {
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatalf("RemoveAll(%q): %v", dir, err)
 	}
-	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("dir still exists after RemoveAll: %v", err)
-	}
 }
 
-func TestRunHelperWithResult_WindowsCleanup(t *testing.T) {
+func TestRunHelperWithResult_WindowsCleanupAndJunctionRejection(t *testing.T) {
 	t.Parallel()
 	runtimeDir := t.TempDir()
 	var jobDir string
@@ -263,49 +198,33 @@ func TestRunHelperWithResult_WindowsCleanup(t *testing.T) {
 	if _, err := os.Stat(jobDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("temp job dir %q leaked: %v", jobDir, err)
 	}
-}
 
-func TestTokenUserAndApplySDDL_Errors(t *testing.T) {
-	t.Parallel()
-	if _, err := tokenUserSID(0); err == nil {
-		t.Error("expected error for invalid token handle")
+	// Junction ancestor must be rejected by ValidateHelperResultPath, WriteJSONAtomic, and ReadJSONBounded.
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := sidPtrToString(0); err == nil {
-		t.Error("expected error for nil SID pointer")
+	junc := filepath.Join(base, "junc")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junc, realDir).CombinedOutput(); err != nil {
+		t.Skipf("mklink /J unavailable: %v (%s)", err, string(out))
 	}
-	if err := applyProtectedSDDL(t.TempDir(), "D:P(A;;GA;;;INVALID)"); err == nil {
-		t.Error("expected error for invalid SDDL")
+	reqThroughJunc := filepath.Join(junc, "apply-request.json")
+	resThroughJunc := filepath.Join(junc, "apply-result.json")
+	if err := ValidateHelperResultPath(reqThroughJunc, resThroughJunc, "apply"); err == nil {
+		t.Error("ValidateHelperResultPath must reject junction ancestor")
 	}
-	if err := applyProtectedSDDL(filepath.Join(t.TempDir(), "missing"), "D:P(A;OICI;GA;;;SY)"); err == nil {
-		t.Error("expected error for missing directory")
+	if err := WriteJSONAtomic(resThroughJunc, ElevatedResult{OK: true}); err == nil {
+		t.Error("WriteJSONAtomic must reject junction ancestor")
 	}
-	if err := applyProtectedSDDL("bad\x00dir", "D:P(A;OICI;GA;;;SY)"); err == nil {
-		t.Error("expected error for NUL byte in dir")
+	if err := os.WriteFile(filepath.Join(realDir, "apply-request.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if err := applyProtectedSDDL(t.TempDir(), "bad\x00sddl"); err == nil {
-		t.Error("expected error for NUL byte in SDDL")
+	var dst map[string]any
+	if err := ReadJSONBounded(reqThroughJunc, DefaultMaxJSONBytes, &dst); err == nil {
+		t.Error("ReadJSONBounded must reject junction ancestor")
 	}
-	if err := applyProtectedSDDL(t.TempDir(), "S:(ML;;NW;;;LW)"); err == nil {
-		t.Error("expected error when DACL is absent")
-	}
-	// Exercise restrictHelperDir error propagation and isReparsePoint non-Win32 branch.
-	if err := restrictHelperDir(filepath.Join(t.TempDir(), "missing")); err == nil {
+	if err := restrictHelperDir(filepath.Join(base, "missing")); err == nil {
 		t.Error("expected restrictHelperDir error for missing directory")
 	}
-	info, err := os.Stat(t.TempDir())
-	if err != nil {
-		t.Fatalf("Stat temp dir: %v", err)
-	}
-	if isReparsePoint(info) {
-		t.Error("expected normal temp dir not to be a reparse point")
-	}
-	if isReparsePoint(nonWin32FileInfo{FileInfo: info}) {
-		t.Error("expected non-Win32 FileInfo not to be a reparse point")
-	}
 }
-
-type nonWin32FileInfo struct {
-	os.FileInfo
-}
-
-func (nonWin32FileInfo) Sys() any { return nil }

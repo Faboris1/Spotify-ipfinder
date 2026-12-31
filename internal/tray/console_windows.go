@@ -28,7 +28,11 @@ func LaunchTrayDetached(exePath string, args []string) error {
 		return fmt.Errorf("tray: empty executable path")
 	}
 	cmd := buildDetachedCmd(exePath, args)
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	_ = cmd.Process.Release()
+	return nil
 }
 
 func buildDetachedCmd(exePath string, args []string) *exec.Cmd {

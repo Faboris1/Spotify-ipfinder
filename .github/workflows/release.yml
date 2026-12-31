@@ -22,6 +22,10 @@ jobs:
   test-windows:
     runs-on: windows-latest
     timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      tag_commit: ${{ steps.meta.outputs.tag_commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -57,7 +61,9 @@ jobs:
             exit 1
           fi
           echo "Verified tag $TAG -> $TAG_COMMIT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "tag_commit=$TAG_COMMIT" >> "$GITHUB_OUTPUT"
 
       - name: Check formatting (gofmt)
         shell: bash
@@ -86,6 +92,7 @@ jobs:
             exit 1
           fi
           go mod verify
+          go mod tidy -diff
 
       - name: Run Windows unit tests with coverage (>=80% per package)
         shell: bash
@@ -147,7 +154,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: ${{ needs.test-windows.outputs.tag_commit }}
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -155,31 +162,30 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Resolve and verify release tag
+      - name: Verify pinned release commit
         id: meta
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ needs.test-windows.outputs.tag }}
+          VERSION: ${{ needs.test-windows.outputs.version }}
+          EXPECTED_COMMIT: ${{ needs.test-windows.outputs.tag_commit }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid release tag: $TAG" >&2
             exit 1
           fi
-          TAG_COMMIT="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
-          HEAD_COMMIT="$(git rev-parse HEAD)"
-          if [ "$HEAD_COMMIT" != "$TAG_COMMIT" ]; then
-            echo "Checked-out commit ($HEAD_COMMIT) does not match tag $TAG ($TAG_COMMIT)" >&2
+          if [[ ! "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid pinned commit SHA: $EXPECTED_COMMIT" >&2
             exit 1
           fi
-          echo "Verified tag $TAG -> $TAG_COMMIT"
+          HEAD_COMMIT="$(git rev-parse HEAD)"
+          if [ "$HEAD_COMMIT" != "$EXPECTED_COMMIT" ]; then
+            echo "Checked-out commit ($HEAD_COMMIT) does not match tested commit ($EXPECTED_COMMIT)" >&2
+            exit 1
+          fi
+          echo "Verified pinned commit for $TAG -> $HEAD_COMMIT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Run checks and tests
         run: |
@@ -202,12 +208,22 @@ jobs:
           echo "Built dist/Spotify-ipfinder.exe (sha256: $sha)"
           ls -la dist/
 
-      - name: Publish GitHub Release
+      - name: Create draft GitHub Release and upload binary
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ needs.test-windows.outputs.tag_commit }}
+          draft: true
           prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
           body_path: ${{ runner.temp }}/release-body.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: dist/Spotify-ipfinder.exe
+
+      - name: Publish GitHub Release atomically
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --repo "${GITHUB_REPOSITORY}" --draft=false

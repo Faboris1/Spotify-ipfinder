@@ -130,11 +130,13 @@ func paintSparkline(gp *gpGraphics, snap Snapshot, box Rect) {
 }
 
 func isUpdateBusy(state string) bool {
-	return state == "downloading" || state == "verifying" || state == "installing" || state == "restarting"
+	return state == "checking" || state == "downloading" || state == "verifying" || state == "installing" || state == "restarting"
 }
 
 func updateSubtitle(snap Snapshot) (string, uint32) {
 	switch snap.UpdateState {
+	case "checking":
+		return i18n.T("flyout.update.checking"), ColorTextSecondary
 	case "downloading":
 		return i18n.Tf("flyout.update.downloading", snap.UpdateProgress), ColorTextSecondary
 	case "verifying":
@@ -144,6 +146,10 @@ func updateSubtitle(snap Snapshot) (string, uint32) {
 	case "restarting":
 		return i18n.T("flyout.update.restarting"), ColorTextSecondary
 	case "error":
+		if msg := strings.TrimSpace(snap.UpdateError); msg != "" {
+			msg = strings.Join(strings.Fields(msg), " ")
+			return msg, ColorErrorRed
+		}
 		return i18n.T("flyout.update.err"), ColorErrorRed
 	default:
 		return i18n.T("flyout.update.subtitle"), ColorTextSecondary
@@ -202,6 +208,9 @@ func paintUpdateActionBtn(gp *gpGraphics, s *State, base Rect) {
 func paintPendingCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	alpha := s.Anim.PendingAlpha.Current
 	if alpha <= 0.01 {
+		if s.Anim.PendingAlpha.Active {
+			return
+		}
 		alpha = 1
 	}
 	prev := gp.alphaMul
@@ -277,7 +286,7 @@ func paintPrimaryCTA(gp *gpGraphics, s *State, lay Layout, dx float32) {
 
 func paintSecondaryButtons(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	paintQuickCheckBtn(gp, s, shiftRect(lay.QuickCheckBtn, dx, 0))
-	paintSecondaryPill(gp, s, ControlRestartSpotify, shiftRect(lay.RestartSpotifyBtn, dx, 0), i18n.T("flyout.btn.restart_spotify"), true)
+	paintSecondaryPill(gp, s, ControlRestartSpotify, shiftRect(lay.RestartSpotifyBtn, dx, 0), i18n.T("flyout.btn.restart_spotify"))
 }
 
 func quickCheckEQBars(t float64, reduced bool) [3]float64 {
@@ -347,7 +356,7 @@ func quickCheckStyle(s *State, hover, mix float64) (bg, border uint32, borderW f
 	}
 }
 
-func paintSecondaryPill(gp *gpGraphics, s *State, id ControlID, base Rect, label string, refreshIcon bool) {
+func paintSecondaryPill(gp *gpGraphics, s *State, id ControlID, base Rect, label string) {
 	r := scaleRectCenter(base, s.Anim.PressScale(id))
 	hover := s.Anim.HoverAlpha(id)
 	bg := LerpARGB(ColorBgElevated, ColorBgElevatedHover, hover)
@@ -355,11 +364,7 @@ func paintSecondaryPill(gp *gpGraphics, s *State, id ControlID, base Rect, label
 	tw := gp.measureTextWidth(label, FontSizeBody, 600)
 	startX := r.X + (r.W-(14+6+tw))/2
 	fg := LerpARGB(ColorTextSecondary, ColorTextPrimary, hover)
-	if refreshIcon {
-		drawIconRefresh(gp, startX+7, r.Y+r.H/2, 14, fg)
-	} else {
-		drawIconPulseBolt(gp, startX+7, r.Y+r.H/2, 14, fg)
-	}
+	drawIconRefresh(gp, startX+7, r.Y+r.H/2, 14, fg)
 	gp.drawText(label, Rect{startX + 20, r.Y, tw + 4, r.H}, FontSizeBody, 600, fg, gpStringAlignNear)
 	drawFocusIfFocused(gp, s, id, r, RadiusSecondaryPill, false)
 }

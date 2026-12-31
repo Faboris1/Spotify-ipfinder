@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -19,10 +18,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
+	"github.com/Faboris1/Spotify-ipfinder/internal/netutil"
 )
 
 const (
 	defaultRequestTimeout = 10 * time.Second
+	defaultDialAttempt    = 3 * time.Second
 	defaultConcurrency    = 4
 	maxResponseBodyBytes  = 5 << 20 // 5 MB
 	maxErrorDrainBytes    = 4 << 10 // 4 KB
@@ -32,9 +33,6 @@ const (
 )
 
 var spotifyZones = []string{"spotify.com", "scdn.co", "spotifycdn.com", "spotifycdn.net"}
-
-type lookupNetIPFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
-type dialNetworkFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 var defaultURLList = []string{
 	"https://raw.githubusercontent.com/ImMALWARE/dns.malw.link/master/hosts",
@@ -63,74 +61,14 @@ func newDefaultClient() *http.Client {
 		Timeout: defaultRequestTimeout,
 		Transport: &http.Transport{
 			Proxy:             http.ProxyFromEnvironment,
-			DialContext:       newSafeDialContext(net.DefaultResolver.LookupNetIP, dialer.DialContext),
+			DialContext:       netutil.NewSafeDialContext(net.DefaultResolver.LookupNetIP, dialer.DialContext, defaultDialAttempt),
 			DisableKeepAlives: true,
 			TLSClientConfig: &tls.Config{
 				MinVersion: tls.VersionTLS12,
 			},
 		},
-		CheckRedirect: checkSafeRedirect,
+		CheckRedirect: netutil.CheckRedirect(nil, maxRedirects),
 	}
-}
-
-func isPublicIP(addr netip.Addr) bool {
-	if addr.Is4In6() {
-		return false
-	}
-	if addr.Is4() {
-		return iputil.IsPublicIPv4(addr)
-	}
-	return addr.Is6() &&
-		addr.IsGlobalUnicast() &&
-		!addr.IsPrivate() &&
-		!addr.IsLoopback() &&
-		!addr.IsLinkLocalUnicast() &&
-		!addr.IsLinkLocalMulticast() &&
-		!addr.IsUnspecified()
-}
-
-func newSafeDialContext(lookup lookupNetIPFunc, dial dialNetworkFunc) dialNetworkFunc {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
-		}
-		targets, err := resolvePublicIPs(ctx, lookup, host)
-		if err != nil {
-			return nil, err
-		}
-		var lastErr error
-		for _, ip := range targets {
-			conn, dialErr := dial(ctx, network, net.JoinHostPort(ip.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
-	}
-}
-
-func resolvePublicIPs(ctx context.Context, lookup lookupNetIPFunc, host string) ([]netip.Addr, error) {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if !isPublicIP(ip) {
-			return nil, fmt.Errorf("refusing connection to non-public IP %s", ip)
-		}
-		return []netip.Addr{ip}, nil
-	}
-	addrs, err := lookup(ctx, "ip", host)
-	if err != nil {
-		return nil, err
-	}
-	if len(addrs) == 0 {
-		return nil, fmt.Errorf("no IP addresses resolved for %s", host)
-	}
-	for _, ip := range addrs {
-		if !isPublicIP(ip) {
-			return nil, fmt.Errorf("refusing connection to non-public IP %s for %s", ip, host)
-		}
-	}
-	return addrs, nil
 }
 
 func validateSourceURL(rawURL string) error {
@@ -150,23 +88,32 @@ func validateSourceURL(rawURL string) error {
 	return nil
 }
 
-func checkSafeRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= maxRedirects {
-		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+// redactURL strips query strings, fragments, and userinfo before logging/warning.
+func redactURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		if i := strings.IndexAny(rawURL, "?#"); i >= 0 {
+			return rawURL[:i]
+		}
+		return rawURL
 	}
-	if !strings.EqualFold(req.URL.Scheme, "https") {
-		return fmt.Errorf("refusing redirect to non-https scheme %s", req.URL.Scheme)
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	return u.String()
+}
+
+func sanitizeURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return &url.Error{
+			Op:  ue.Op,
+			URL: redactURL(ue.URL),
+			Err: ue.Err,
+		}
 	}
-	if req.URL.Hostname() == "" {
-		return errors.New("refusing redirect with empty host")
-	}
-	if req.URL.User != nil {
-		return errors.New("refusing redirect with userinfo")
-	}
-	if addr, err := netip.ParseAddr(req.URL.Hostname()); err == nil && !isPublicIP(addr) {
-		return fmt.Errorf("refusing redirect to non-public IP %s", addr)
-	}
-	return nil
+	return err
 }
 
 // FetchOnlineIPs fetches up to 32 URLs concurrently with a per-request timeout and 5 MB body cap.
@@ -230,22 +177,22 @@ func FetchOnlineIPs(ctx context.Context, urls []string, client *http.Client, con
 	}
 	wg.Wait()
 
-	ips, warnings = dedupePerURL(urls, perURLIPs, perURLWarn, perURLErr)
+	ips, warnings = dedupePerURL(ctx.Err() != nil, urls, perURLIPs, perURLWarn, perURLErr)
 	return ips, append(extraWarn, warnings...)
 }
 
-func dedupePerURL(urls []string, perURLIPs [][]string, perURLWarn []string, perURLErr []error) (ips, warnings []string) {
+func dedupePerURL(ctxDone bool, urls []string, perURLIPs [][]string, perURLWarn []string, perURLErr []error) (ips, warnings []string) {
 	seen := make(map[string]struct{})
 	var cancelErr error
 	for i := range urls {
 		if err := perURLErr[i]; err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if ctxDone && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 				if cancelErr == nil {
 					cancelErr = err
 				}
 				continue
 			}
-			warnings = append(warnings, sanitizeWarning(fmt.Sprintf("source %s: %v", urls[i], err)))
+			warnings = append(warnings, sanitizeWarning(fmt.Sprintf("source %s: %v", redactURL(urls[i]), err)))
 			continue
 		}
 		if perURLWarn[i] != "" {
@@ -289,7 +236,7 @@ func fetchOne(ctx context.Context, client *http.Client, rawURL string, strict bo
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("fetch: %w", err)
+		return nil, "", fmt.Errorf("fetch: %w", sanitizeURLError(err))
 	}
 	defer func() {
 		_ = resp.Body.Close()
@@ -307,7 +254,7 @@ func fetchOne(ctx context.Context, client *http.Client, rawURL string, strict bo
 	}
 	var warn string
 	if truncated {
-		warn = sanitizeWarning(fmt.Sprintf("source %s: response exceeded %d bytes and was truncated", rawURL, maxResponseBodyBytes))
+		warn = sanitizeWarning(fmt.Sprintf("source %s: response exceeded %d bytes and was truncated", redactURL(rawURL), maxResponseBodyBytes))
 	}
 	return ips, warn, nil
 }

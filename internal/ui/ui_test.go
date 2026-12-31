@@ -39,6 +39,9 @@ func TestStripANSIAndVisibleWidth(t *testing.T) {
 	if got := StripANSI("\x1b[2K\r\x1b[38;2;29;185;84m●\x1b[0m ok"); got != "\r● ok" {
 		t.Errorf("StripANSI = %q; want %q", got, "\r● ok")
 	}
+	if got := StripANSI("a\x1b]0;title\x07b\x1b]8;;https://e.x\x1b\\c\u009b31md\x1bXe"); got != "abcde" {
+		t.Errorf("StripANSI OSC/C1/2-byte = %q; want %q", got, "abcde")
+	}
 	if got := StripANSI("plain"); got != "plain" {
 		t.Errorf("StripANSI(plain) = %q; want %q", got, "plain")
 	}
@@ -125,7 +128,6 @@ func TestThemeColorCodes(t *testing.T) {
 		{"Red", color.Red("ok"), "38;2;241;94;108"},
 		{"boldGreen", color.boldGreen("[1]"), "38;2;29;185;84"},
 		{"AccentDot", color.AccentDot(), "38;2;29;185;84"},
-		{"MutedDot", color.MutedDot(), "38;2;121;130;136"},
 	}
 	for _, c := range checks {
 		if !strings.Contains(c.got, c.token) {
@@ -139,9 +141,6 @@ func TestThemeColorCodes(t *testing.T) {
 	}
 	if got := plain.Secondary("ok"); got != "ok" {
 		t.Errorf("plain Secondary = %q; want ok", got)
-	}
-	if got := plain.MutedDot(); got != "●" {
-		t.Errorf("plain MutedDot = %q; want ●", got)
 	}
 	if got := plain.Green(""); got != "" {
 		t.Errorf("plain Green empty = %q; want empty", got)
@@ -192,7 +191,6 @@ func TestPlainModeZeroEscapeBytes(t *testing.T) {
 	RenderSelectPrompt(&buf, plain, 12)
 	RenderSummary(&buf, plain, "Готово", "9.8s", []string{"IP: 104.199.65.1", "Доменов: 15"}, false)
 	RenderSummary(&buf, plain, "Сбой", "", []string{"Таймаут"}, true)
-	RenderFooter(&buf, plain, "Готово", "9.8s", []string{"Применено"})
 	RenderEmptyState(&buf, plain, "IP не найдены", []string{"Проверьте интернет", "Обновите список ips.txt"})
 	RenderPermissionNotice(&buf, plain, "запись в hosts")
 	RenderPermissionNotice(&buf, plain, "")
@@ -281,9 +279,9 @@ func TestFormatLatencyThresholds(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := formatLatency(color, tc.d, tc.failed)
+			got := color.renderFG(latencyColor(tc.d, tc.failed), false, formatLatencyPlain(tc.d, tc.failed))
 			if !strings.Contains(got, tc.token) {
-				t.Errorf("formatLatency(%v, %v) = %q; want ANSI token %q", tc.d, tc.failed, got, tc.token)
+				t.Errorf("latencyColor/format(%v, %v) = %q; want ANSI token %q", tc.d, tc.failed, got, tc.token)
 			}
 		})
 	}
@@ -459,9 +457,9 @@ func TestHeaderMenuStatusSummaryHelpers(t *testing.T) {
 			t.Errorf("RenderSelectPrompt = %q", got)
 		}
 		buf.Reset()
-		RenderStepWarn(&buf, color, "Внимание")
-		if !strings.Contains(StripANSI(buf.String()), "▲ Внимание") {
-			t.Errorf("RenderStepWarn = %q", StripANSI(buf.String()))
+		RenderStepWarn(&buf, color, "Внимание\x1b[31m\x1b]0;pwn\x07\r\n")
+		if got := StripANSI(buf.String()); !strings.Contains(got, "▲ Внимание") || strings.Contains(got, "pwn") || strings.ContainsRune(got, '\r') {
+			t.Errorf("RenderStepWarn = %q", got)
 		}
 		buf.Reset()
 		RenderStepOK(&buf, color, "Шаг", "ок", "0.5s")
@@ -469,21 +467,24 @@ func TestHeaderMenuStatusSummaryHelpers(t *testing.T) {
 			t.Errorf("RenderStepOK = %q", plain)
 		}
 		buf.Reset()
-		RenderStepErr(&buf, color, "Сбой")
-		if plain = StripANSI(buf.String()); !strings.Contains(plain, "❌ Сбой") || strings.Contains(plain, "\u2716") || strings.Contains(plain, "\ufe0f") {
+		RenderStepErr(&buf, color, "Сбой\x1b]0;evil\x07")
+		if plain = StripANSI(buf.String()); !strings.Contains(plain, "❌ Сбой") || strings.Contains(plain, "evil") || strings.Contains(plain, "\u2716") || strings.Contains(plain, "\ufe0f") {
 			t.Errorf("RenderStepErr = %q", plain)
+		}
+		buf.Reset()
+		RenderStepInfo(&buf, color, "Режим\x1b[31m", "деталь\x1b]0;x\x07")
+		if plain = buf.String(); strings.Contains(plain, "\x1b]0;x") || strings.Contains(plain, "0;x") {
+			t.Errorf("RenderStepInfo leaked OSC: %q", plain)
+		}
+		buf.Reset()
+		RenderSummary(&buf, color, "Титл\x1b]0;t\x07", "", []string{"Линия\x1b]0;l\x07"}, false)
+		if plain = StripANSI(buf.String()); strings.Contains(plain, "0;t") || strings.Contains(plain, "0;l") {
+			t.Errorf("RenderSummary leaked OSC: %q", plain)
 		}
 	})
 
-	t.Run("misc and status helpers", func(t *testing.T) {
-		if got := formatMisc(color, true); got != "✅" {
-			t.Errorf("formatMisc(true) = %q; want ✅", got)
-		}
-		if got := StripANSI(formatMisc(color, false)); got != "—" {
-			t.Errorf("formatMisc(false) = %q; want —", got)
-		}
-		got := formatStatus(color, 1, true)
-		if !strings.Contains(got, "38;2;179;179;179") || strings.Contains(got, "38;2;29;185;84") {
+	t.Run("statusColor and narrow boxTop", func(t *testing.T) {
+		if got := color.renderFG(statusColor(1, true), false, formatStatusPlain(1, true)); !strings.Contains(got, "38;2;179;179;179") || strings.Contains(got, "38;2;29;185;84") {
 			t.Errorf("row 2 working status should be Secondary, got %q", got)
 		}
 		var buf bytes.Buffer

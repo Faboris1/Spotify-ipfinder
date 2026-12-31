@@ -5,7 +5,6 @@ package elevate
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -45,9 +44,10 @@ func TestTimeoutMillis(t *testing.T) {
 func TestRunElevatedWaitWith(t *testing.T) {
 	t.Parallel()
 	okExe := func() (string, error) { return `C:\app\spotify-ipfinder.exe`, nil }
+	okSysDir := func() (string, error) { return `C:\Windows\System32`, nil }
 	ctx := context.Background()
 
-	t.Run("success returns exit code, uses exe dir, and closes handle", func(t *testing.T) {
+	t.Run("success returns exit code, uses system dir cwd, and closes handle", func(t *testing.T) {
 		t.Parallel()
 		closed := false
 		var gotVerb, gotParams, gotCwd string
@@ -60,11 +60,11 @@ func TestRunElevatedWaitWith(t *testing.T) {
 			exitCode:    func(h uintptr) (uint32, error) { return 7, nil },
 			closeHandle: func(h uintptr) { closed = h == 0x1234 },
 		}
-		code, err := runElevatedWaitWith(ctx, ops, "runas", okExe, []string{"--apply", `a b`}, 3*time.Second)
+		code, err := runElevatedWaitWith(ctx, ops, "runas", okExe, okSysDir, []string{"--apply", `a b`}, 3*time.Second)
 		if err != nil || code != 7 || !closed {
 			t.Fatalf("code=%d err=%v closed=%v", code, err, closed)
 		}
-		if gotVerb != "runas" || gotParams != `--apply "a b"` || gotCwd != filepath.Dir(`C:\app\spotify-ipfinder.exe`) {
+		if gotVerb != "runas" || gotParams != `--apply "a b"` || gotCwd != `C:\Windows\System32` {
 			t.Fatalf("verb=%q params=%q cwd=%q", gotVerb, gotParams, gotCwd)
 		}
 	})
@@ -74,12 +74,12 @@ func TestRunElevatedWaitWith(t *testing.T) {
 		ops := waitOps{
 			shellExecute: func(string, string, string, string) (uintptr, error) { return 0, ErrUACCancelled },
 		}
-		if _, err := runElevatedWaitWith(ctx, ops, "runas", okExe, nil, time.Second); !errors.Is(err, ErrUACCancelled) {
+		if _, err := runElevatedWaitWith(ctx, ops, "runas", okExe, okSysDir, nil, time.Second); !errors.Is(err, ErrUACCancelled) {
 			t.Fatalf("err = %v; want ErrUACCancelled", err)
 		}
 		canceled, cancel := context.WithCancel(context.Background())
 		cancel()
-		if _, err := runElevatedWaitWith(canceled, ops, "runas", okExe, nil, time.Second); !errors.Is(err, context.Canceled) {
+		if _, err := runElevatedWaitWith(canceled, ops, "runas", okExe, okSysDir, nil, time.Second); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled err = %v", err)
 		}
 	})
@@ -87,17 +87,20 @@ func TestRunElevatedWaitWith(t *testing.T) {
 	t.Run("handles validation, invalid handles, timeout, wait and exit errors", func(t *testing.T) {
 		t.Parallel()
 		noopClose := func(uintptr) {}
-		if _, err := runElevatedWaitWith(ctx, waitOps{}, "runas", okExe, []string{"bad\x00"}, time.Second); err == nil {
+		if _, err := runElevatedWaitWith(ctx, waitOps{}, "runas", okExe, okSysDir, []string{"bad\x00"}, time.Second); err == nil {
 			t.Error("expected NUL error")
 		}
-		if _, err := runElevatedWaitWith(ctx, waitOps{}, "runas", func() (string, error) { return "", errors.New("exe") }, nil, time.Second); err == nil {
+		if _, err := runElevatedWaitWith(ctx, waitOps{}, "runas", func() (string, error) { return "", errors.New("exe") }, okSysDir, nil, time.Second); err == nil {
 			t.Error("expected exe error")
+		}
+		if _, err := runElevatedWaitWith(ctx, waitOps{}, "runas", okExe, func() (string, error) { return "", errors.New("sysdir") }, nil, time.Second); err == nil {
+			t.Error("expected sysdir error")
 		}
 		for _, badHandle := range []uintptr{0, ^uintptr(0)} {
 			noHandle := waitOps{
 				shellExecute: func(string, string, string, string) (uintptr, error) { return badHandle, nil },
 			}
-			if _, err := runElevatedWaitWith(ctx, noHandle, "runas", okExe, nil, time.Second); !errors.Is(err, errElevatedNoProcessHandle) {
+			if _, err := runElevatedWaitWith(ctx, noHandle, "runas", okExe, okSysDir, nil, time.Second); !errors.Is(err, errElevatedNoProcessHandle) {
 				t.Errorf("bad handle %#x err = %v", badHandle, err)
 			}
 		}
@@ -106,7 +109,7 @@ func TestRunElevatedWaitWith(t *testing.T) {
 			wait:         func(uintptr, uint32) (uint32, error) { return waitTimeout, nil },
 			closeHandle:  noopClose,
 		}
-		if _, err := runElevatedWaitWith(ctx, timeoutOps, "runas", okExe, nil, 15*time.Millisecond); !errors.Is(err, ErrWaitTimeout) {
+		if _, err := runElevatedWaitWith(ctx, timeoutOps, "runas", okExe, okSysDir, nil, 15*time.Millisecond); !errors.Is(err, ErrWaitTimeout) {
 			t.Errorf("timeout err = %v", err)
 		}
 		waitErrOps := waitOps{
@@ -114,7 +117,7 @@ func TestRunElevatedWaitWith(t *testing.T) {
 			wait:         func(uintptr, uint32) (uint32, error) { return 0, errors.New("wait fail") },
 			closeHandle:  noopClose,
 		}
-		if _, err := runElevatedWaitWith(ctx, waitErrOps, "runas", okExe, nil, time.Second); err == nil || !strings.Contains(err.Error(), "wait fail") {
+		if _, err := runElevatedWaitWith(ctx, waitErrOps, "runas", okExe, okSysDir, nil, time.Second); err == nil || !strings.Contains(err.Error(), "wait fail") {
 			t.Errorf("wait err = %v", err)
 		}
 		badStatusOps := waitOps{
@@ -122,7 +125,7 @@ func TestRunElevatedWaitWith(t *testing.T) {
 			wait:         func(uintptr, uint32) (uint32, error) { return 0x80, nil },
 			closeHandle:  noopClose,
 		}
-		if _, err := runElevatedWaitWith(ctx, badStatusOps, "runas", okExe, nil, time.Second); err == nil || !strings.Contains(err.Error(), "0x80") {
+		if _, err := runElevatedWaitWith(ctx, badStatusOps, "runas", okExe, okSysDir, nil, time.Second); err == nil || !strings.Contains(err.Error(), "0x80") {
 			t.Errorf("bad status err = %v", err)
 		}
 		exitErrOps := waitOps{
@@ -131,7 +134,7 @@ func TestRunElevatedWaitWith(t *testing.T) {
 			exitCode:     func(uintptr) (uint32, error) { return 0, errors.New("exit fail") },
 			closeHandle:  noopClose,
 		}
-		if _, err := runElevatedWaitWith(ctx, exitErrOps, "runas", okExe, nil, time.Second); err == nil || !strings.Contains(err.Error(), "exit fail") {
+		if _, err := runElevatedWaitWith(ctx, exitErrOps, "runas", okExe, okSysDir, nil, time.Second); err == nil || !strings.Contains(err.Error(), "exit fail") {
 			t.Errorf("exit err = %v", err)
 		}
 	})
@@ -160,4 +163,12 @@ func TestWaitHelpers_InvalidHandle(t *testing.T) {
 		t.Error("expected getExitCodeProcess error on null handle")
 	}
 	closeProcessHandle(0)
+	if _, err := shellExecuteEx("run\x00as", "a", "b", "c"); err == nil {
+		t.Error("expected shellExecuteEx NUL encode error")
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := RunElevatedWaitCtx(canceled, nil, time.Second); !errors.Is(err, context.Canceled) {
+		t.Errorf("RunElevatedWaitCtx(canceled) = %v; want context.Canceled", err)
+	}
 }

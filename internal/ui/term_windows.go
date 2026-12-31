@@ -6,8 +6,9 @@ import (
 	"io"
 	"os"
 	"sync"
-	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -16,7 +17,7 @@ const (
 )
 
 var (
-	kernel32               = syscall.NewLazyDLL("kernel32.dll")
+	kernel32               = windows.NewLazySystemDLL("kernel32.dll")
 	procGetConsoleOutputCP = kernel32.NewProc("GetConsoleOutputCP")
 	procSetConsoleOutputCP = kernel32.NewProc("SetConsoleOutputCP")
 	procGetConsoleCP       = kernel32.NewProc("GetConsoleCP")

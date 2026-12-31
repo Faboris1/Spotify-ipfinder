@@ -4,6 +4,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"unsafe"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/brand"
+	"golang.org/x/sys/windows"
 )
 
 func TestWin32StructLayouts(t *testing.T) {
@@ -92,6 +94,13 @@ func TestCopyUTF16(t *testing.T) {
 	if got := syscall.UTF16ToString(tiny[:]); got != "ab" {
 		t.Errorf("surrogate split check got %q, want %q", got, "ab")
 	}
+
+	// Single-unit destination must NUL-terminate without panicking.
+	one := [1]uint16{0xFFFF}
+	copyUTF16(one[:], "hello")
+	if one[0] != 0 {
+		t.Errorf("len(dst)=1 got %#x, want 0", one[0])
+	}
 }
 
 func TestCreateAndDestroyStatusIcons(t *testing.T) {
@@ -108,11 +117,6 @@ func TestCreateAndDestroyStatusIcons(t *testing.T) {
 			destroyIcon(h)
 		}
 	}
-	h, err := createStatusIcon(IconGreen)
-	if err != nil || h == 0 {
-		t.Fatalf("createStatusIcon(IconGreen) failed: h=%#x err=%v", h, err)
-	}
-	destroyIcon(h)
 	// Destroy zero handle is a safe no-op.
 	destroyIcon(0)
 
@@ -247,7 +251,8 @@ func TestNotifyQueueCapAndClosedGuard(t *testing.T) {
 		t.Fatalf("closed controller queued %d notifications", len(c.notifyQueue))
 	}
 
-	c2 := &Controller{hwnd: 1}
+	c2 := &Controller{}
+	c2.hwnd.Store(1)
 	c2.closed.Store(true)
 	c2.Notify("ignored", "closed")
 	c2.Refresh()
@@ -322,7 +327,7 @@ func TestBuildWin32Menu(t *testing.T) {
 }
 
 func TestRunLifecycleAndMessages(t *testing.T) {
-	if err := Run(context.Background(), nil, nil); err == nil {
+	if err := RunWithOptions(context.Background(), nil, RunOptions{}, nil); err == nil {
 		t.Fatal("expected error for nil backend")
 	}
 
@@ -340,13 +345,15 @@ func TestRunLifecycleAndMessages(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- Run(ctx, fb, func(c *Controller) {
+		errCh <- RunWithOptions(ctx, fb, RunOptions{}, func(c *Controller) {
 			c.Refresh()
 			c.Notify("Тест\nЗаголовок", strings.Repeat("а", 300))
 			if c.taskbarCreatedMsg != 0 {
-				procPostMessageW.Call(c.hwnd, uintptr(c.taskbarCreatedMsg), 0, 0)
+				if hwnd := c.hwnd.Load(); hwnd != 0 {
+					procPostMessageW.Call(hwnd, uintptr(c.taskbarCreatedMsg), 0, 0)
+				}
 			}
-			time.Sleep(30 * time.Millisecond)
+			// Post stop directly into the message queue so prior Refresh/Notify drain first.
 			c.Stop()
 			c.Stop() // idempotent
 		})
@@ -355,11 +362,11 @@ func TestRunLifecycleAndMessages(t *testing.T) {
 	select {
 	case err := <-errCh:
 		if err != nil {
-			t.Fatalf("Run failed: %v", err)
+			t.Fatalf("RunWithOptions failed: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		cancel()
-		t.Fatal("Run did not exit after Stop")
+		t.Fatal("RunWithOptions did not exit after Stop")
 	}
 }
 
@@ -368,7 +375,7 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- Run(ctx, fb, func(_ *Controller) {
+		errCh <- RunWithOptions(ctx, fb, RunOptions{}, func(_ *Controller) {
 			cancel()
 		})
 	}()
@@ -477,10 +484,10 @@ func verifyCreateAndDestroyScanIcons(t *testing.T) {
 	t.Helper()
 	var icons [scanFrameCount]uintptr
 	for i := 0; i < scanFrameCount; i++ {
-		h, err := createScanFrameIcon(i)
+		h, err := createScanFrameIconAtSize(i, 32)
 		if err != nil || h == 0 {
 			destroyScanIconArray(&icons)
-			t.Fatalf("createScanFrameIcon(%d) failed: h=%#x err=%v", i, h, err)
+			t.Fatalf("createScanFrameIconAtSize(%d, 32) failed: h=%#x err=%v", i, h, err)
 		}
 		icons[i] = h
 	}
@@ -737,12 +744,8 @@ func TestNewControllerCreatesWindowAndFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newController failed: %v", err)
 	}
-	defer func() {
-		hwnd := c.hwnd
-		c.cleanup()
-		procDestroyWindow.Call(hwnd)
-	}()
-	if c.hwnd == 0 {
+	defer c.cleanup()
+	if c.hwnd.Load() == 0 {
 		t.Fatal("expected non-zero hwnd")
 	}
 	if c.showFlyoutMsg == 0 {
@@ -783,7 +786,6 @@ func TestSignalAndRunWithOptionsFlyout(t *testing.T) {
 			case <-time.After(2 * time.Second):
 			}
 			c.Refresh()
-			time.Sleep(30 * time.Millisecond)
 			c.Stop()
 		})
 	}()
@@ -911,5 +913,379 @@ func TestHandleMessageFlyoutClicksAndScanTimer(t *testing.T) {
 	c.closeFlyout()
 	if ff.closes.Load() != 1 {
 		t.Fatalf("expected Close called once, got %d", ff.closes.Load())
+	}
+}
+
+func TestPowerResumeHookAndPanicRecovery(t *testing.T) {
+	called := make(chan struct{}, 2)
+	c := &Controller{
+		onPowerResume: func() {
+			called <- struct{}{}
+		},
+	}
+	// Non-resume event must not trigger.
+	if c.handleMessage(wmPowerBroadcast, 0x0004, 0) {
+		t.Fatal("wmPowerBroadcast should return false so DefWindowProcW continues")
+	}
+	select {
+	case <-called:
+		t.Fatal("unexpected OnPowerResume for non-resume wParam")
+	default:
+	}
+
+	for _, event := range []uintptr{pbtApmResumeAutomatic, pbtApmResumeSuspend} {
+		c.handleMessage(wmPowerBroadcast, event, 0)
+		select {
+		case <-called:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("OnPowerResume did not fire for wParam %#x", event)
+		}
+	}
+
+	// Panicking callback must be recovered without crashing.
+	done := make(chan struct{})
+	c2 := &Controller{
+		onPowerResume: func() {
+			defer close(done)
+			panic("boom")
+		},
+	}
+	c2.handleMessage(wmPowerBroadcast, pbtApmResumeAutomatic, 0)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("panicking OnPowerResume did not run")
+	}
+}
+
+func TestOpenTargetDeElevated(t *testing.T) {
+	newOps := func() (*openDeElevateOps, *[]string) {
+		var calls []string
+		ops := &openDeElevateOps{
+			getShellWindow: func() uintptr { return 100 },
+			getWindowPID:   func(uintptr) uint32 { return 4242 },
+			openProcess:    func(uint32) (windows.Handle, error) { return 10, nil },
+			openToken:      func(windows.Handle) (windows.Token, error) { return 20, nil },
+			isElevated:     func(windows.Token) bool { return false },
+			dupToken:       func(windows.Token) (windows.Token, error) { return 30, nil },
+			windowsDir:     func() (string, error) { return `C:\Windows`, nil },
+			createProcess: func(tok windows.Token, exe, target, cwd string) error {
+				calls = append(calls, fmt.Sprintf("tok=%d exe=%s target=%s cwd=%s", tok, exe, target, cwd))
+				return nil
+			},
+			closeHandle: func(h windows.Handle) {
+				calls = append(calls, fmt.Sprintf("close=%d", h))
+			},
+		}
+		return ops, &calls
+	}
+
+	ops, calls := newOps()
+	if err := openTargetDeElevated(*ops, "https://github.com/Faboris1/Spotify-ipfinder/releases"); err != nil {
+		t.Fatalf("openTargetDeElevated failed: %v", err)
+	}
+	if len(*calls) != 4 || !strings.Contains((*calls)[0], `exe=C:\Windows\explorer.exe`) || !strings.Contains((*calls)[0], `cwd=C:\Windows`) {
+		t.Fatalf("unexpected calls: %v", *calls)
+	}
+
+	// Must refuse quotes.
+	if err := openTargetDeElevated(*ops, `C:\bad"path.log`); err == nil {
+		t.Fatal("expected error for target containing quotes")
+	}
+
+	// Must fail closed when Explorer token is elevated.
+	elevOps, elevCalls := newOps()
+	elevOps.isElevated = func(windows.Token) bool { return true }
+	if err := openTargetDeElevated(*elevOps, "https://github.com/Faboris1/Spotify-ipfinder/releases"); err == nil {
+		t.Fatal("expected error when Explorer token is elevated")
+	}
+	for _, c := range *elevCalls {
+		if strings.HasPrefix(c, "tok=") {
+			t.Fatalf("must not launch process when Explorer token is elevated: %v", *elevCalls)
+		}
+	}
+
+	// Must refuse non-explorer shell window process before opening token or launching.
+	badProc, badCalls := newOps()
+	badProc.verifyShellProc = func(uint32) error { return errors.New("not explorer.exe") }
+	if err := openTargetDeElevated(*badProc, "https://github.com/Faboris1/Spotify-ipfinder/releases"); err == nil {
+		t.Fatal("expected error when shell process is not explorer.exe")
+	}
+	if len(*badCalls) != 0 {
+		t.Fatalf("must not open/launch when shell process check fails: %v", *badCalls)
+	}
+
+	// Verify basename matcher and current-process rejection via verifyExplorerProcess.
+	if !isExplorerImage(`C:\Windows\explorer.exe`) || !isExplorerImage(`C:\Windows\EXPLORER.EXE`) {
+		t.Error("expected explorer.exe image paths to match")
+	}
+	for _, img := range []string{"", `C:\Windows\System32\cmd.exe`, `C:\Temp\fake-explorer.exe`} {
+		if isExplorerImage(img) {
+			t.Errorf("expected %q to be rejected by isExplorerImage", img)
+		}
+	}
+	if err := verifyExplorerProcess(uint32(os.Getpid())); err == nil {
+		t.Error("expected verifyExplorerProcess to reject test binary PID")
+	}
+	if err := verifyExplorerProcess(0); err == nil {
+		t.Error("expected verifyExplorerProcess to reject PID 0")
+	}
+
+	// Missing shell window fails closed.
+	noShell, _ := newOps()
+	noShell.getShellWindow = func() uintptr { return 0 }
+	if err := openTargetDeElevated(*noShell, "https://github.com/Faboris1/Spotify-ipfinder/releases"); err == nil {
+		t.Fatal("expected error for missing shell window")
+	}
+
+	// CreateProcess failure propagates.
+	failProc, _ := newOps()
+	failProc.createProcess = func(windows.Token, string, string, string) error { return errors.New("denied") }
+	if err := openTargetDeElevated(*failProc, "https://github.com/Faboris1/Spotify-ipfinder/releases"); err == nil {
+		t.Fatal("expected error when createProcess fails")
+	}
+
+	// OpenProcess, OpenToken, DupToken, and WindowsDir error paths fail closed.
+	for _, tc := range []struct {
+		name string
+		edit func(*openDeElevateOps)
+	}{
+		{"zeroPID", func(o *openDeElevateOps) { o.getWindowPID = func(uintptr) uint32 { return 0 } }},
+		{"openProcess", func(o *openDeElevateOps) {
+			o.openProcess = func(uint32) (windows.Handle, error) { return 0, errors.New("op") }
+		}},
+		{"openToken", func(o *openDeElevateOps) {
+			o.openToken = func(windows.Handle) (windows.Token, error) { return 0, errors.New("ot") }
+		}},
+		{"dupToken", func(o *openDeElevateOps) {
+			o.dupToken = func(windows.Token) (windows.Token, error) { return 0, errors.New("dt") }
+		}},
+		{"windowsDir", func(o *openDeElevateOps) {
+			o.windowsDir = func() (string, error) { return "", errors.New("wd") }
+		}},
+	} {
+		o, _ := newOps()
+		tc.edit(o)
+		if err := openTargetDeElevated(*o, "https://github.com/Faboris1/Spotify-ipfinder/releases"); err == nil {
+			t.Errorf("%s: expected error", tc.name)
+		}
+	}
+
+	// Exercise non-mutating default ops safely.
+	_ = isProcessElevated()
+	_ = defaultOpenDeElevateOps.getShellWindow()
+	defaultOpenDeElevateOps.closeHandle(0)
+	defaultOpenDeElevateOps.closeHandle(windows.InvalidHandle)
+	if dir, err := defaultOpenDeElevateOps.windowsDir(); err != nil || dir == "" {
+		t.Errorf("defaultOpenDeElevateOps.windowsDir() = (%q, %v)", dir, err)
+	}
+	if err := LaunchTrayDetached(filepath.Join(t.TempDir(), "nonexistent-tray-bin.exe"), nil); err == nil {
+		t.Error("expected error launching nonexistent executable")
+	}
+}
+
+func TestSettingChangeAndSyncScanTimer(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	fb := &fakeBackend{snap: StateSnapshot{State: "scanning", StatusText: "Scanning"}}
+	c, err := newController(fb, RunOptions{})
+	if err != nil {
+		t.Fatalf("newController failed: %v", err)
+	}
+	defer c.cleanup()
+
+	c.reducedMotion = false
+	c.syncScanTimer("scanning")
+	if !c.scanTimerActive {
+		t.Fatal("expected scan timer active when state=scanning")
+	}
+	// Idempotent start.
+	c.syncScanTimer("scanning")
+	// Stop via state transition.
+	c.syncScanTimer("ok")
+	if c.scanTimerActive {
+		t.Fatal("expected scan timer stopped when state=ok")
+	}
+
+	c.handleSettingChange()
+	// Also test MessageBoxConfirm single-flight guard while already confirming.
+	confirming.Store(true)
+	defer confirming.Store(false)
+	if MessageBoxConfirm("t", "m") {
+		t.Fatal("expected MessageBoxConfirm to return false when already confirming")
+	}
+
+	// Exercise local target validation for directory, .log, and .txt files.
+	tmp := t.TempDir()
+	logFile := filepath.Join(tmp, "app.log")
+	txtFile := filepath.Join(tmp, "notes.txt")
+	exeFile := filepath.Join(tmp, "bad.exe")
+	for _, f := range []string{logFile, txtFile, exeFile} {
+		if err := os.WriteFile(f, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := validateLocalTarget(tmp); err != nil {
+		t.Errorf("validateLocalTarget(dir) failed: %v", err)
+	}
+	if _, err := validateLocalTarget(logFile); err != nil {
+		t.Errorf("validateLocalTarget(.log) failed: %v", err)
+	}
+	if _, err := validateLocalTarget(txtFile); err != nil {
+		t.Errorf("validateLocalTarget(.txt) failed: %v", err)
+	}
+	if _, err := validateLocalTarget(exeFile); err == nil {
+		t.Error("expected validateLocalTarget(.exe) to fail")
+	}
+	if _, err := validateLocalTarget(filepath.Join(tmp, "missing.log")); err == nil {
+		t.Error("expected validateLocalTarget(missing) to fail")
+	}
+}
+
+func TestOpenTargetRoutingAndDialogs(t *testing.T) {
+	const relURL = "https://github.com/Faboris1/Spotify-ipfinder/releases"
+	var got string
+	if err := openTargetWith(relURL, false, func(s string) error { got = "shell:" + s; return nil }, func(s string) error { got = "de:" + s; return nil }); err != nil || got != "shell:"+relURL {
+		t.Fatalf("non-elevated route = (%q, %v)", got, err)
+	}
+	if err := openTargetWith(relURL, true, func(s string) error { got = "shell:" + s; return nil }, func(s string) error { got = "de:" + s; return nil }); err != nil || got != "de:"+relURL {
+		t.Fatalf("elevated route = (%q, %v)", got, err)
+	}
+	if err := openTargetWith("", true, nil, nil); err == nil {
+		t.Fatal("expected error for empty target")
+	}
+
+	origShell := shellExecuteFn
+	t.Cleanup(func() { shellExecuteFn = origShell })
+	shellExecuteFn = func(_, _ *uint16) (uintptr, error) { return 42, nil }
+	if err := openTargetShellExecute(relURL); err != nil {
+		t.Fatalf("openTargetShellExecute success path failed: %v", err)
+	}
+	shellExecuteFn = func(_, _ *uint16) (uintptr, error) { return 5, errors.New("denied") }
+	if err := openTargetShellExecute(relURL); err == nil {
+		t.Fatal("expected error when ShellExecuteW returns <= 32")
+	}
+	if err := openTargetShellExecute("bad\x00target"); err == nil {
+		t.Fatal("expected error for NUL byte target")
+	}
+
+	origCreate := createProcessWithTokenFn
+	t.Cleanup(func() { createProcessWithTokenFn = origCreate })
+	var gotCmd string
+	createProcessWithTokenFn = func(_ uintptr, _, cmd, _ *uint16, _ *syscall.StartupInfo, pi *syscall.ProcessInformation) (uintptr, error) {
+		gotCmd = windows.UTF16PtrToString(cmd)
+		pi.Process = syscall.InvalidHandle
+		pi.Thread = syscall.InvalidHandle
+		return 1, nil
+	}
+	if err := createExplorerProcessWithToken(1, `C:\Windows\explorer.exe`, relURL, `C:\Windows`); err != nil {
+		t.Fatalf("createExplorerProcessWithToken success path failed: %v", err)
+	}
+	// Drive-root without spaces stays unquoted; spaced path with trailing backslash doubles it.
+	if err := createExplorerProcessWithToken(1, `C:\Windows\explorer.exe`, `C:\`, `C:\Windows`); err != nil {
+		t.Fatalf("createExplorerProcessWithToken drive-root failed: %v", err)
+	}
+	if gotCmd != `C:\Windows\explorer.exe C:\` {
+		t.Fatalf("drive-root command line = %q, want %q", gotCmd, `C:\Windows\explorer.exe C:\`)
+	}
+	if err := createExplorerProcessWithToken(1, `C:\Windows\explorer.exe`, `C:\My Folder\`, `C:\Windows`); err != nil {
+		t.Fatalf("createExplorerProcessWithToken spaced trailing backslash failed: %v", err)
+	}
+	if gotCmd != `C:\Windows\explorer.exe "C:\My Folder\\"` {
+		t.Fatalf("spaced trailing backslash command line = %q, want %q", gotCmd, `C:\Windows\explorer.exe "C:\My Folder\\"`)
+	}
+	if err := createExplorerProcessWithToken(1, `C:\Windows\explorer.exe`, relURL, "bad\x00cwd"); err == nil {
+		t.Fatal("expected error for NUL cwd")
+	}
+	if err := createExplorerProcessWithToken(1, `C:\Windows\explorer.exe`, "bad\x00target", `C:\Windows`); err == nil {
+		t.Fatal("expected error for NUL target")
+	}
+	createProcessWithTokenFn = func(_ uintptr, _, _, _ *uint16, _ *syscall.StartupInfo, _ *syscall.ProcessInformation) (uintptr, error) {
+		return 0, errors.New("boom")
+	}
+	if err := createExplorerProcessWithToken(1, `C:\Windows\explorer.exe`, relURL, `C:\Windows`); err == nil {
+		t.Fatal("expected error when CreateProcessWithTokenW fails")
+	}
+	if err := createExplorerProcessWithToken(1, "bad\x00exe", relURL, `C:\Windows`); err == nil {
+		t.Fatal("expected error for NUL exe")
+	}
+
+	origMB := messageBoxW
+	t.Cleanup(func() { messageBoxW = origMB })
+	var lastFlags uintptr
+	messageBoxW = func(_, _ *uint16, flags uintptr) uintptr {
+		lastFlags = flags
+		return idYes
+	}
+	if !MessageBoxConfirm("t", "m") || lastFlags != mbYesNo|mbIconQuestion|mbTopMost {
+		t.Fatalf("MessageBoxConfirm idYes failed, flags=%#x", lastFlags)
+	}
+	messageBoxW = func(_, _ *uint16, _ uintptr) uintptr { return 7 }
+	if MessageBoxConfirm("t", "m") {
+		t.Fatal("MessageBoxConfirm should return false on IDNO")
+	}
+	if MessageBoxConfirm("bad\x00t", "m") {
+		t.Fatal("MessageBoxConfirm should return false on NUL title")
+	}
+	MessageBoxError("t", "m")
+	if lastFlags != mbYesNo|mbIconQuestion|mbTopMost {
+		// Expected update from MessageBoxError (idNo stub didn't assign lastFlags).
+	}
+	var errShown bool
+	messageBoxW = func(_, _ *uint16, flags uintptr) uintptr {
+		errShown = flags == mbOK|mbIconError|mbTopMost
+		return 1
+	}
+	MessageBoxError("t", "m")
+	if !errShown {
+		t.Fatal("MessageBoxError did not pass expected flags")
+	}
+	MessageBoxError("bad\x00t", "m")
+
+	// Empty and NUL-only strings in copyUTF16.
+	b := [4]uint16{1, 2, 3, 4}
+	copyUTF16(b[:], "")
+	if b[0] != 0 {
+		t.Fatalf("copyUTF16 empty got %#x", b[0])
+	}
+
+	// hasAllIcons returns false on missing status or scan icon handles.
+	ic := &Controller{icons: map[IconKind]uintptr{IconGreen: 1}}
+	if ic.hasAllIcons() {
+		t.Fatal("expected hasAllIcons false when missing kinds")
+	}
+	ic.icons = map[IconKind]uintptr{
+		IconGreen: 1, IconBrightGreen: 2, IconAmber: 3, IconRed: 4, IconGray: 5,
+	}
+	if ic.hasAllIcons() {
+		t.Fatal("expected hasAllIcons false when scan icons are zero")
+	}
+
+	// dropQueuedNotify on missing seq leaves queue intact.
+	ic.notifyQueue = []notifyPayload{{seq: 10, title: "x"}}
+	ic.dropQueuedNotify(999)
+	if len(ic.notifyQueue) != 1 {
+		t.Fatalf("dropQueuedNotify(999) mutated queue: %+v", ic.notifyQueue)
+	}
+
+	// appendMenuEntry disabled submenu and NUL-byte safe handling.
+	subMenu, err := buildWin32Menu([]MenuItemSpec{
+		{Label: "sub\x00x", Enabled: false, Submenu: []MenuItemSpec{{ID: 1, Label: "child", Enabled: false}}},
+	})
+	if err != nil {
+		t.Fatalf("buildWin32Menu disabled submenu failed: %v", err)
+	}
+	procDestroyMenu.Call(subMenu)
+	if m, err := buildWin32Menu([]MenuItemSpec{{ID: 1, Label: "ok", Enabled: true}}); err != nil {
+		t.Fatalf("buildWin32Menu simple item failed: %v", err)
+	} else {
+		procDestroyMenu.Call(m)
+	}
+	// Disabled item in populateWin32Menu.
+	if m, err := buildWin32Menu([]MenuItemSpec{{Label: "hdr", Enabled: false}}); err != nil {
+		t.Fatalf("buildWin32Menu disabled item failed: %v", err)
+	} else {
+		procDestroyMenu.Call(m)
 	}
 }

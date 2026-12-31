@@ -14,6 +14,8 @@ import (
 	"unsafe"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -21,7 +23,7 @@ const (
 	maxPath           = 260
 
 	processQueryLimitedInformation = 0x1000
-	tokenDuplicate                 = 0x0002
+	tokenDuplicateAndQuery         = windows.TOKEN_DUPLICATE | windows.TOKEN_QUERY
 	maximumAllowed                 = 0x02000000
 	securityImpersonation          = 2
 	tokenPrimary                   = 1
@@ -34,20 +36,19 @@ const (
 )
 
 var (
-	kernel32                     = syscall.NewLazyDLL("kernel32.dll")
+	kernel32                     = windows.NewLazySystemDLL("kernel32.dll")
 	procCreateToolhelp32Snapshot = kernel32.NewProc("CreateToolhelp32Snapshot")
 	procProcess32FirstW          = kernel32.NewProc("Process32FirstW")
 	procProcess32NextW           = kernel32.NewProc("Process32NextW")
 	procCloseHandle              = kernel32.NewProc("CloseHandle")
 	procOpenProcess              = kernel32.NewProc("OpenProcess")
 	procQueryFullProcessImage    = kernel32.NewProc("QueryFullProcessImageNameW")
-	procGetSystemDirectoryW      = kernel32.NewProc("GetSystemDirectoryW")
 
-	user32                       = syscall.NewLazyDLL("user32.dll")
+	user32                       = windows.NewLazySystemDLL("user32.dll")
 	procGetShellWindow           = user32.NewProc("GetShellWindow")
 	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
 
-	advapi32                    = syscall.NewLazyDLL("advapi32.dll")
+	advapi32                    = windows.NewLazySystemDLL("advapi32.dll")
 	procOpenProcessToken        = advapi32.NewProc("OpenProcessToken")
 	procDuplicateTokenEx        = advapi32.NewProc("DuplicateTokenEx")
 	procCreateProcessWithTokenW = advapi32.NewProc("CreateProcessWithTokenW")
@@ -68,35 +69,38 @@ type processEntry32W struct {
 	ExeFile         [maxPath]uint16
 }
 
-// IsRunning reports whether a Spotify.exe process is currently running.
+// IsRunning reports whether a Spotify.exe process is currently running in the
+// current Windows session.
 func IsRunning() bool {
 	_, ok := findProcessID(spotifyExeName)
 	return ok
 }
 
 func systemDir() string {
-	return resolveSystemDir(callGetSystemDirectoryW, os.Getenv("SystemRoot"))
+	return resolveSystemDir(winutil.SystemDirectory, os.Getenv("SystemRoot"))
 }
 
-func callGetSystemDirectoryW() (string, bool) {
-	buf := make([]uint16, maxPath)
-	n, _, _ := procGetSystemDirectoryW.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-	if n == 0 {
-		return "", false
+func currentSessionID() (int, bool) {
+	var sid uint32
+	if err := windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &sid); err != nil {
+		return -1, false
 	}
-	if int(n) >= len(buf) {
-		larger := make([]uint16, n+1)
-		n2, _, _ := procGetSystemDirectoryW.Call(uintptr(unsafe.Pointer(&larger[0])), uintptr(len(larger)))
-		if n2 == 0 || int(n2) >= len(larger) {
-			return "", false
-		}
-		return syscall.UTF16ToString(larger[:n2]), true
-	}
-	return syscall.UTF16ToString(buf[:n]), true
+	return int(sid), true
 }
 
-// findProcessID returns the ID of the first running process whose image name
-// equals name (case-insensitive).
+func sameSession(pid uint32, mySession int, hasMySession bool) bool {
+	if !hasMySession {
+		return true
+	}
+	var procSession uint32
+	if err := windows.ProcessIdToSessionId(pid, &procSession); err != nil {
+		return false
+	}
+	return int(procSession) == mySession
+}
+
+// findProcessID returns the ID of the first running process in the current
+// session whose image name equals name (case-insensitive).
 func findProcessID(name string) (uint32, bool) {
 	snap, _, _ := procCreateToolhelp32Snapshot.Call(th32csSnapProcess, 0)
 	if snap == 0 || snap == uintptr(syscall.InvalidHandle) {
@@ -104,12 +108,13 @@ func findProcessID(name string) (uint32, bool) {
 	}
 	defer func() { _, _, _ = procCloseHandle.Call(snap) }()
 
+	mySession, hasSession := currentSessionID()
 	var entry processEntry32W
 	entry.Size = uint32(unsafe.Sizeof(entry))
 
 	ret, _, _ := procProcess32FirstW.Call(snap, uintptr(unsafe.Pointer(&entry)))
 	for ret != 0 {
-		if strings.EqualFold(syscall.UTF16ToString(entry.ExeFile[:]), name) {
+		if strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), name) && sameSession(entry.ProcessID, mySession, hasSession) {
 			return entry.ProcessID, true
 		}
 		ret, _, _ = procProcess32NextW.Call(snap, uintptr(unsafe.Pointer(&entry)))
@@ -131,7 +136,7 @@ func processImagePath(pid uint32) (string, bool) {
 	if ret == 0 || size == 0 {
 		return "", false
 	}
-	return syscall.UTF16ToString(buf[:size]), true
+	return windows.UTF16ToString(buf[:size]), true
 }
 
 func runningExecutablePath() (string, bool) {
@@ -142,11 +147,8 @@ func runningExecutablePath() (string, bool) {
 	return processImagePath(pid)
 }
 
-// readRegistryString reads value name (empty = default value) of a REG_SZ or
-// REG_EXPAND_SZ value under root\subkey, bounded to maxRegStringBytes. It
-// expands %VAR% references only when the registry type is REG_EXPAND_SZ.
 func readRegistryString(root syscall.Handle, subkey, name string) (string, bool) {
-	subPtr, err := syscall.UTF16PtrFromString(subkey)
+	subPtr, err := windows.UTF16PtrFromString(subkey)
 	if err != nil {
 		return "", false
 	}
@@ -158,7 +160,7 @@ func readRegistryString(root syscall.Handle, subkey, name string) (string, bool)
 
 	var namePtr *uint16
 	if name != "" {
-		if namePtr, err = syscall.UTF16PtrFromString(name); err != nil {
+		if namePtr, err = windows.UTF16PtrFromString(name); err != nil {
 			return "", false
 		}
 	}
@@ -178,11 +180,8 @@ func readRegistryString(root syscall.Handle, subkey, name string) (string, bool)
 	if valType != firstType || (valType != regSZ && valType != regExpandSZ) || size > maxRegStringBytes {
 		return "", false
 	}
-	count := int(size / 2)
-	if count > len(buf) {
-		count = len(buf)
-	}
-	val := syscall.UTF16ToString(buf[:count])
+	count := min(int(size/2), len(buf))
+	val := windows.UTF16ToString(buf[:count])
 	if valType == regExpandSZ {
 		return expandPercentVarsLimited(val, os.Getenv, maxExpandedPathBytes)
 	}
@@ -197,19 +196,10 @@ func registryExecutablePathFrom(root syscall.Handle) (string, bool) {
 	return path, true
 }
 
-func registryExecutablePath() (string, bool) {
-	for _, root := range []syscall.Handle{syscall.HKEY_LOCAL_MACHINE, syscall.HKEY_CURRENT_USER} {
-		if path, ok := registryExecutablePathFrom(root); ok {
-			return path, true
-		}
-	}
-	return "", false
-}
-
 // FindExecutable locates Spotify.exe with priority:
 // (1) HKLM App Paths, (2) HKCU App Paths,
 // (3) %APPDATA%\Spotify\Spotify.exe / %LOCALAPPDATA%\Microsoft\WindowsApps\Spotify.exe,
-// (4) running Spotify.exe process image.
+// (4) running Spotify.exe process image in the current session.
 func FindExecutable() (string, bool) {
 	sources := []pathSource{
 		func() (string, bool) { return registryExecutablePathFrom(syscall.HKEY_LOCAL_MACHINE) },
@@ -222,15 +212,20 @@ func FindExecutable() (string, bool) {
 	return findExecutableFrom(sources, os.Lstat)
 }
 
-// Restart stops Spotify (gracefully with forced fallback) and starts it detached.
-// When running elevated, Restart launches Spotify de-elevated via Explorer's token.
+// Restart stops Spotify (gracefully with forced fallback, restricted to the
+// current Windows session) and starts it detached. When running elevated,
+// Restart launches Spotify de-elevated via Explorer's non-elevated token.
 func Restart(ctx context.Context) error {
 	return restartWith(ctx, defaultStopFunc, FindExecutable, defaultLaunchFunc)
 }
 
 func defaultStopFunc(ctx context.Context) error {
 	tkPath := taskkillPathFromDir(systemDir())
-	return stopWith(ctx, tkPath, defaultRunCmd, IsRunning, defaultGraceTimeout, defaultPollInterval)
+	sid, ok := currentSessionID()
+	if !ok {
+		return errors.New("resolve current Windows session ID")
+	}
+	return stopWith(ctx, tkPath, sid, defaultRunCmd, IsRunning, defaultGraceTimeout, defaultPollInterval)
 }
 
 func defaultRunCmd(ctx context.Context, name string, args ...string) error {
@@ -252,13 +247,15 @@ func defaultLaunchFunc(exePath string) error {
 }
 
 type deElevateOps struct {
-	getShellWindow func() uintptr
-	getWindowPID   func(hwnd uintptr) uint32
-	openProcess    func(pid uint32) (uintptr, error)
-	openToken      func(proc uintptr) (uintptr, error)
-	dupToken       func(token uintptr) (uintptr, error)
-	createProcess  func(token uintptr, exePath string) error
-	closeHandle    func(h uintptr)
+	getShellWindow  func() uintptr
+	getWindowPID    func(hwnd uintptr) uint32
+	verifyShellProc func(pid uint32) error
+	openProcess     func(pid uint32) (uintptr, error)
+	openToken       func(proc uintptr) (uintptr, error)
+	isTokenElevated func(token uintptr) (bool, error)
+	dupToken        func(token uintptr) (uintptr, error)
+	createProcess   func(token uintptr, exePath string) error
+	closeHandle     func(h uintptr)
 }
 
 var defaultDeElevateOps = deElevateOps{
@@ -271,9 +268,11 @@ var defaultDeElevateOps = deElevateOps{
 		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 		return pid
 	},
-	openProcess: openProcessLimited,
-	openToken:   openProcessTokenDuplicate,
-	dupToken:    duplicatePrimaryToken,
+	verifyShellProc: verifyExplorerProcess,
+	openProcess:     openProcessLimited,
+	openToken:       openProcessTokenDuplicate,
+	isTokenElevated: tokenIsElevated,
+	dupToken:        duplicatePrimaryToken,
 	createProcess: func(token uintptr, exePath string) error {
 		return createProcessWithToken(token, exePath)
 	},
@@ -282,6 +281,33 @@ var defaultDeElevateOps = deElevateOps{
 			_, _, _ = procCloseHandle.Call(h)
 		}
 	},
+}
+
+func verifyExplorerProcess(pid uint32) error {
+	img, ok := processImagePath(pid)
+	if !ok || !strings.EqualFold(filepath.Base(img), "explorer.exe") {
+		return fmt.Errorf("shell window process %d is not explorer.exe", pid)
+	}
+	return nil
+}
+
+func tokenIsElevated(token uintptr) (bool, error) {
+	var elevation uint32
+	var retLen uint32
+	err := windows.GetTokenInformation(
+		windows.Token(token),
+		windows.TokenElevation,
+		(*byte)(unsafe.Pointer(&elevation)),
+		uint32(unsafe.Sizeof(elevation)),
+		&retLen,
+	)
+	if err != nil {
+		return false, fmt.Errorf("GetTokenInformation(TokenElevation): %w", err)
+	}
+	if retLen < uint32(unsafe.Sizeof(elevation)) {
+		return false, errors.New("short TokenElevation result")
+	}
+	return elevation != 0, nil
 }
 
 func launchDeElevated(exePath string) error {
@@ -297,6 +323,11 @@ func launchDeElevatedWith(ops deElevateOps, exePath string) error {
 	if pid == 0 {
 		return errors.New("de-elevate Spotify launch: explorer process ID not found")
 	}
+	if ops.verifyShellProc != nil {
+		if err := ops.verifyShellProc(pid); err != nil {
+			return fmt.Errorf("de-elevate Spotify launch: %w", err)
+		}
+	}
 	hProc, err := ops.openProcess(pid)
 	if err != nil {
 		return fmt.Errorf("de-elevate Spotify launch: open explorer process: %w", err)
@@ -309,6 +340,9 @@ func launchDeElevatedWith(ops deElevateOps, exePath string) error {
 	}
 	defer ops.closeHandle(procToken)
 
+	if err := ensureNonElevatedToken(ops.isTokenElevated, procToken); err != nil {
+		return err
+	}
 	primaryToken, err := ops.dupToken(procToken)
 	if err != nil {
 		return fmt.Errorf("de-elevate Spotify launch: duplicate explorer token: %w", err)
@@ -317,6 +351,20 @@ func launchDeElevatedWith(ops deElevateOps, exePath string) error {
 
 	if err := ops.createProcess(primaryToken, exePath); err != nil {
 		return fmt.Errorf("de-elevate Spotify launch: create process: %w", err)
+	}
+	return nil
+}
+
+func ensureNonElevatedToken(check func(uintptr) (bool, error), token uintptr) error {
+	if check == nil {
+		return errors.New("de-elevate Spotify launch: token elevation verifier not configured")
+	}
+	elevated, err := check(token)
+	if err != nil {
+		return fmt.Errorf("de-elevate Spotify launch: verify explorer token: %w", err)
+	}
+	if elevated {
+		return errors.New("de-elevate Spotify launch: explorer token is elevated")
 	}
 	return nil
 }
@@ -331,7 +379,7 @@ func openProcessLimited(pid uint32) (uintptr, error) {
 
 func openProcessTokenDuplicate(proc uintptr) (uintptr, error) {
 	var token uintptr
-	r1, _, callErr := procOpenProcessToken.Call(proc, tokenDuplicate, uintptr(unsafe.Pointer(&token)))
+	r1, _, callErr := procOpenProcessToken.Call(proc, tokenDuplicateAndQuery, uintptr(unsafe.Pointer(&token)))
 	if r1 == 0 || token == 0 {
 		return 0, nonZeroErr(callErr, "OpenProcessToken failed")
 	}
@@ -355,15 +403,15 @@ func duplicatePrimaryToken(token uintptr) (uintptr, error) {
 }
 
 func createProcessWithToken(token uintptr, exePath string) error {
-	exePtr, err := syscall.UTF16PtrFromString(exePath)
+	exePtr, err := windows.UTF16PtrFromString(exePath)
 	if err != nil {
 		return fmt.Errorf("encode exe path: %w", err)
 	}
-	cmdPtr, err := syscall.UTF16PtrFromString(elevate.FormatArgs([]string{exePath}))
+	cmdPtr, err := windows.UTF16PtrFromString(elevate.FormatArgs([]string{exePath}))
 	if err != nil {
 		return fmt.Errorf("encode command line: %w", err)
 	}
-	cwdPtr, err := syscall.UTF16PtrFromString(filepath.Dir(exePath))
+	cwdPtr, err := windows.UTF16PtrFromString(filepath.Dir(exePath))
 	if err != nil {
 		return fmt.Errorf("encode working dir: %w", err)
 	}

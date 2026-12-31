@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -341,62 +339,24 @@ func TestFetchOnlineIPs(t *testing.T) {
 		}
 	})
 
-	t.Run("safeDialContext blocks non-public IPs and dials validated literals", func(t *testing.T) {
-		var dialed []string
-		stubDial := func(_ context.Context, _, addr string) (net.Conn, error) {
-			dialed = append(dialed, addr)
-			c1, c2 := net.Pipe()
-			_ = c2.Close()
-			return c1, nil
+	t.Run("per-request timeout keeps redacted URL when parent ctx is active", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return nil, context.DeadlineExceeded
+			}),
 		}
-
-		// Reject private IPv4 and non-global IPv6 literals.
-		for _, host := range []string{"127.0.0.1:443", "10.0.0.1:443", "[::1]:443", "[fc00::1]:443", "[fe80::1]:443", "[::ffff:8.8.8.8]:443"} {
-			dc := newSafeDialContext(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
-				t.Fatal("lookup must not be called for IP literal")
-				return nil, nil
-			}, stubDial)
-			if conn, err := dc(context.Background(), "tcp", host); err == nil {
-				_ = conn.Close()
-				t.Errorf("expected %s to be rejected", host)
-			}
+		ips, warnings := FetchOnlineIPs(context.Background(), []string{"https://example.test/list?token=secret#frag"}, client, 1)
+		if len(ips) != 0 {
+			t.Errorf("ips = %v; want empty", ips)
 		}
-
-		// Reject DNS response containing any non-public IP (prevents DNS rebinding/mixed records).
-		dcMixed := newSafeDialContext(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
-			return []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("127.0.0.1")}, nil
-		}, stubDial)
-		if conn, err := dcMixed(context.Background(), "tcp", "evil.example:443"); err == nil {
-			_ = conn.Close()
-			t.Error("expected mixed public+private DNS result to be rejected")
+		if len(warnings) != 1 {
+			t.Fatalf("warnings = %v; want 1 warning", warnings)
 		}
-
-		// Reject empty DNS result.
-		dcEmpty := newSafeDialContext(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
-			return nil, nil
-		}, stubDial)
-		if conn, err := dcEmpty(context.Background(), "tcp", "empty.example:443"); err == nil {
-			_ = conn.Close()
-			t.Error("expected empty DNS result to be rejected")
+		if !strings.Contains(warnings[0], "https://example.test/list") {
+			t.Errorf("warning = %q; want redacted URL", warnings[0])
 		}
-
-		// Dial validated public IPv4 literal directly instead of hostname.
-		dialed = nil
-		dcOK := newSafeDialContext(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
-			return []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946")}, nil
-		}, stubDial)
-		conn, err := dcOK(context.Background(), "tcp", "example.com:443")
-		if err != nil {
-			t.Fatalf("unexpected dial error: %v", err)
-		}
-		_ = conn.Close()
-		if !slices.Equal(dialed, []string{"93.184.216.34:443"}) {
-			t.Errorf("dialed = %v; want [93.184.216.34:443]", dialed)
-		}
-
-		// Invalid addr format.
-		if _, err := dcOK(context.Background(), "tcp", "no-port"); err == nil {
-			t.Error("expected invalid dial addr error")
+		if strings.Contains(warnings[0], "secret") || strings.Contains(warnings[0], "frag") {
+			t.Errorf("warning leaked query/fragment: %q", warnings[0])
 		}
 	})
 

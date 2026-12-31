@@ -3,8 +3,6 @@
 // keyboard navigation, and 400x548 logical layout geometry.
 package flyout
 
-import "math"
-
 // Spotify Encore Dark palette in GDI+ ARGB (0xAARRGGBB) format.
 const (
 	ColorBgCanvas        uint32 = 0xFF121212
@@ -64,11 +62,9 @@ const (
 	HeaderHeight           float32 = 56
 	TabBarHeight           float32 = 40
 	PersistentChromeHeight float32 = HeaderHeight + TabBarHeight
-	TabContentHeight       float32 = LogicalHeight - PersistentChromeHeight
 
 	TabIndicatorHeight float32 = 3
 	TabIndicatorMinW   float32 = 56
-	TabIndicatorPadX   float32 = 16
 
 	ServerHeaderHeight  float32 = 36
 	ServerListTop       float32 = PersistentChromeHeight + ServerHeaderHeight
@@ -76,7 +72,6 @@ const (
 	ServerListHeight    float32 = ServerListBottom - ServerListTop
 	ServerRowHeight     float32 = 48
 	ServerRowPillHeight float32 = 46
-	ServerRowGap        float32 = 2
 	ServerMaxNoScroll           = 8
 
 	ScrollbarWidth    float32 = 4
@@ -136,37 +131,4 @@ func PingColor(ms int) uint32 {
 		return ColorTextSecondary
 	}
 	return ColorWarnAmber
-}
-
-// ARGBToCOLORREF converts 0xAARRGGBB to Win32 COLORREF 0x00BBGGRR.
-func ARGBToCOLORREF(argb uint32) uint32 {
-	r := (argb >> 16) & 0xFF
-	g := (argb >> 8) & 0xFF
-	b := argb & 0xFF
-	return (b << 16) | (g << 8) | r
-}
-
-// RelativeLuminance computes the WCAG 2.2 relative luminance of an opaque ARGB color.
-func RelativeLuminance(argb uint32) float64 {
-	r := linearizeChannel(float64((argb>>16)&0xFF) / 255.0)
-	g := linearizeChannel(float64((argb>>8)&0xFF) / 255.0)
-	b := linearizeChannel(float64(argb&0xFF) / 255.0)
-	return 0.2126*r + 0.7152*g + 0.0722*b
-}
-
-func linearizeChannel(c float64) float64 {
-	if c <= 0.04045 {
-		return c / 12.92
-	}
-	return math.Pow((c+0.055)/1.055, 2.4)
-}
-
-// ContrastRatio returns the WCAG 2.2 contrast ratio (>= 1.0) between fg and bg.
-func ContrastRatio(fg, bg uint32) float64 {
-	l1 := RelativeLuminance(fg)
-	l2 := RelativeLuminance(bg)
-	if l1 < l2 {
-		l1, l2 = l2, l1
-	}
-	return (l1 + 0.05) / (l2 + 0.05)
 }

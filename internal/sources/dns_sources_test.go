@@ -11,7 +11,9 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func buildTestDNSResponse(rcode byte, ips []netip.Addr, includeNonA, useCompression bool) []byte {
@@ -43,32 +45,12 @@ func buildTestDNSResponse(rcode byte, ips []netip.Addr, includeNonA, useCompress
 	return resp
 }
 
-func TestDefaultDoHListsAreCopies(t *testing.T) {
-	smart := DefaultSmartDNSURLs()
-	if !slices.Equal(smart, []string{"https://dns.comss.one/dns-query", "https://dns.astracat.ru/dns-query"}) {
-		t.Fatalf("DefaultSmartDNSURLs = %v", smart)
+func TestRedactURL(t *testing.T) {
+	if got := redactURL("https://user:pass@example.com/path?token=abc#frag"); got != "https://example.com/path" {
+		t.Errorf("redactURL = %q; want https://example.com/path", got)
 	}
-	smart[0] = "x"
-	if DefaultSmartDNSURLs()[0] == "x" {
-		t.Error("mutating DefaultSmartDNSURLs affected default")
-	}
-
-	pools := DefaultDNSPoolHosts()
-	if !slices.Equal(pools, []string{"eu.geohide.ru", "us.geohide.ru", "geohide.ru"}) {
-		t.Fatalf("DefaultDNSPoolHosts = %v", pools)
-	}
-	pools[0] = "x"
-	if DefaultDNSPoolHosts()[0] == "x" {
-		t.Error("mutating DefaultDNSPoolHosts affected default")
-	}
-
-	direct := DefaultDirectDNSURLs()
-	if !slices.Equal(direct, []string{"https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"}) {
-		t.Fatalf("DefaultDirectDNSURLs = %v", direct)
-	}
-	direct[0] = "x"
-	if DefaultDirectDNSURLs()[0] == "x" {
-		t.Error("mutating DefaultDirectDNSURLs affected default")
+	if got := redactURL("://bad?token=abc"); got != "://bad" {
+		t.Errorf("redactURL(bad) = %q; want ://bad", got)
 	}
 }
 
@@ -223,8 +205,8 @@ func TestFetchSmartCandidates(t *testing.T) {
 	if !slices.Equal(ips, wantIPs) {
 		t.Fatalf("ips = %v; want %v", ips, wantIPs)
 	}
-	if len(warns) != 4 {
-		t.Fatalf("warns = %v; want 4 partial warnings (1 direct + 2 smart oversize + 1 pool)", warns)
+	if len(warns) != 5 {
+		t.Fatalf("warns = %v; want 5 partial warnings (2 direct + 2 smart oversize + 1 pool)", warns)
 	}
 
 	// Pre-canceled context exits immediately.
@@ -235,67 +217,117 @@ func TestFetchSmartCandidates(t *testing.T) {
 		t.Fatalf("canceled = (%v, %v)", gotIPs, gotWarns)
 	}
 
-	// Nil client (strict HTTPS-only) rejects http:// test endpoints without dialing.
+	// Nil client (strict HTTPS-only) rejects http:// test endpoints without dialing
+	// and falls back to mocked system DNS for baseline filtering.
 	directDNSURLs = []string{"http://example.invalid/resolve"}
 	smartDNSURLs = []string{"http://example.invalid/dns-query"}
 	dnsPoolHosts = nil
+	var fallbackHosts []string
+	var fallbackMu sync.Mutex
+	defaultLookup4 = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		fallbackMu.Lock()
+		fallbackHosts = append(fallbackHosts, host)
+		fallbackMu.Unlock()
+		return []netip.Addr{netip.MustParseAddr("35.186.224.25")}, nil
+	}
 	strictIPs, strictWarns := FetchSmartCandidates(context.Background(), nil)
-	if len(strictIPs) != 0 || len(strictWarns) != 3 {
+	if len(strictIPs) != 0 || len(strictWarns) != 4 {
 		t.Fatalf("strict = (%v, %v)", strictIPs, strictWarns)
+	}
+	fallbackMu.Lock()
+	gotFallback := slices.Clone(fallbackHosts)
+	fallbackMu.Unlock()
+	if !slices.Contains(gotFallback, spotifyAPIHost) || !slices.Contains(gotFallback, spotifyOpenHost) {
+		t.Fatalf("expected strict mode system baseline fallback for both hosts, got %v", gotFallback)
 	}
 }
 
-func TestFetchDirectCoverIPsAndJSONErrors(t *testing.T) {
+func TestFetchSmartCandidatesConcurrentAndBaselineOpenAndFallback(t *testing.T) {
+	origSmart := smartDNSURLs
+	origPool := dnsPoolHosts
 	origDirect := directDNSURLs
 	origLookup := defaultLookup4
 	t.Cleanup(func() {
+		smartDNSURLs = origSmart
+		dnsPoolHosts = origPool
 		directDNSURLs = origDirect
 		defaultLookup4 = origLookup
 	})
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(dohJSONResponse{
-			Status: 0,
-			Answer: []dohJSONAnswer{{Type: 1, Data: "104.199.65.124"}},
-		})
-	}))
-	defer srv.Close()
+	// Barrier proves baseline, smart, and pool stages run concurrently.
+	barrier := make(chan struct{})
+	var arrived sync.WaitGroup
+	arrived.Add(3)
+	go func() {
+		arrived.Wait()
+		close(barrier)
+	}()
 
-	badStatus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	directFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("name") == spotifyAPIHost {
+			arrived.Done()
+			<-barrier
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer directFail.Close()
+
+	smartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wire, _ := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+		if strings.Contains(string(wire), "api") {
+			arrived.Done()
+			<-barrier
+		}
+		// 35.186.224.25 is a real public IP returned by system fallback for open.spotify.com and must be excluded.
+		resp := buildTestDNSResponse(0, []netip.Addr{
+			netip.MustParseAddr("35.186.224.25"),
+			netip.MustParseAddr("185.233.200.11"),
+		}, false, true)
+		_, _ = w.Write(resp)
+	}))
+	defer smartSrv.Close()
+
+	directDNSURLs = []string{directFail.URL}
+	smartDNSURLs = []string{smartSrv.URL}
+	dnsPoolHosts = []string{"pool.test"}
+	defaultLookup4 = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		switch host {
+		case "pool.test":
+			arrived.Done()
+			<-barrier
+			return []netip.Addr{netip.MustParseAddr("45.129.180.6")}, nil
+		case spotifyOpenHost:
+			return []netip.Addr{netip.MustParseAddr("35.186.224.25")}, nil
+		default:
+			return nil, errors.New("no direct")
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ips, _ := FetchSmartCandidates(ctx, smartSrv.Client())
+	want := []string{"185.233.200.11", "45.129.180.6"}
+	if !slices.Equal(ips, want) {
+		t.Fatalf("ips = %v; want %v", ips, want)
+	}
+}
+
+func TestDoHJSONErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(dohJSONResponse{Status: 2})
 	}))
-	defer badStatus.Close()
+	defer srv.Close()
 
 	badJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("{not-json"))
 	}))
 	defer badJSON.Close()
 
-	directDNSURLs = []string{srv.URL, badStatus.URL, badJSON.URL}
-	defaultLookup4 = func(_ context.Context, _, _ string) ([]netip.Addr, error) {
-		return []netip.Addr{
-			netip.MustParseAddr("104.199.65.124"),
-			netip.MustParseAddr("185.199.108.133"),
-			netip.MustParseAddr("127.0.0.1"),
-		}, nil
+	if _, err := queryDoHJSON(context.Background(), srv.Client(), srv.URL, "api.spotify.com", false); err == nil {
+		t.Error("expected DNS status error")
 	}
-
-	got := FetchDirectCoverIPs(context.Background(), srv.Client(), "misc.scdn.co.")
-	want := []string{"104.199.65.124", "185.199.108.133"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("FetchDirectCoverIPs = %v; want %v", got, want)
-	}
-
-	if empty := FetchDirectCoverIPs(context.Background(), srv.Client(), ""); len(empty) != 0 {
-		t.Errorf("empty domain = %v", empty)
-	}
-	if bad := FetchDirectCoverIPs(context.Background(), srv.Client(), "a..b"); len(bad) != 0 {
-		t.Errorf("bad domain = %v", bad)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if c := FetchDirectCoverIPs(ctx, srv.Client(), "misc.scdn.co"); len(c) != 0 {
-		t.Errorf("canceled = %v", c)
+	if _, err := queryDoHJSON(context.Background(), badJSON.Client(), badJSON.URL, "api.spotify.com", false); err == nil {
+		t.Error("expected JSON parse error")
 	}
 	if _, err := queryDoHJSON(context.Background(), srv.Client(), "://bad", "misc.scdn.co", false); err == nil {
 		t.Error("expected invalid URL error")

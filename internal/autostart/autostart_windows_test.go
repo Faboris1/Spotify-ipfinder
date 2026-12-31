@@ -4,12 +4,15 @@ package autostart
 
 import (
 	"context"
+	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestWindowsPlatformAndHelpers(t *testing.T) {
+func TestWindowsPlatformAndKnownFolderProgramFiles(t *testing.T) {
 	if !platformSupported() {
 		t.Fatal("platformSupported() must be true on Windows")
 	}
@@ -17,36 +20,45 @@ func TestWindowsPlatformAndHelpers(t *testing.T) {
 	if sp == "" || !strings.HasSuffix(strings.ToLower(sp), "schtasks.exe") {
 		t.Fatalf("schtasksPath() = %q", sp)
 	}
-	t.Setenv("ProgramFiles", `D:\PF`)
-	if got := ProtectedExePath(); got != filepath.Join(`D:\PF`, "Spotify-ipfinder", "Spotify-ipfinder.exe") {
-		t.Fatalf("ProtectedExePath() = %q", got)
+	t.Setenv("ProgramFiles", `Z:\FakeProgramFiles`)
+	got := ProtectedExePath()
+	if got == "" || strings.HasPrefix(strings.ToLower(got), `z:\fake`) {
+		t.Fatalf("ProtectedExePath() trusted env override or empty: %q", got)
 	}
-	t.Setenv("ProgramFiles", "")
-	if got := ProtectedExePath(); got != filepath.Join(`C:\Program Files`, "Spotify-ipfinder", "Spotify-ipfinder.exe") {
-		t.Fatalf("ProtectedExePath() fallback = %q", got)
+	if !strings.HasSuffix(strings.ToLower(got), `\spotify-ipfinder\spotify-ipfinder.exe`) {
+		t.Fatalf("ProtectedExePath() unexpected suffix: %q", got)
 	}
-	// CP866 encoding of "Ошибка"
-	cp866 := []byte{0x8E, 0xE8, 0xA8, 0xA1, 0xAA, 0xA0}
-	if got := decodeWithCodePage(866, cp866); got != "Ошибка" {
-		t.Errorf("decodeWithCodePage(866) = %q; want Ошибка", got)
-	}
-	if got := decodeOEM(nil); got != "" {
-		t.Errorf("decodeOEM(nil) = %q", got)
-	}
-	if got := decodeOEM([]byte("ok")); got != "ok" {
-		t.Errorf("decodeOEM(ok) = %q", got)
-	}
-	if got := decodeWithCodePage(866, nil); got != "" {
-		t.Errorf("decodeWithCodePage(866, nil) = %q", got)
-	}
-	if got := decodeWithCodePage(0xFFFF, []byte{0xFF}); got == "" {
-		t.Error("expected fallback string for invalid code page")
-	}
-	if dir, ok := callGetSystemDirectoryW(); !ok || dir == "" {
-		t.Fatalf("callGetSystemDirectoryW = (%q, %v)", dir, ok)
+	if bad := protectedExePathFrom(func() (string, error) { return "", errors.New("fail") }); bad != "" {
+		t.Fatalf("protectedExePathFrom(err) = %q; want empty (fail closed)", bad)
 	}
 	if _, err := defaultRunner(context.Background(), filepath.Join(t.TempDir(), "missing.exe")); err == nil {
 		t.Error("expected error from missing exe")
+	}
+}
+
+func TestWindowsReparsePointRejection(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realExe := filepath.Join(realDir, "Spotify-ipfinder.exe")
+	if err := os.WriteFile(realExe, []byte("MZ"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	junc := filepath.Join(base, "junc")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junc, realDir).CombinedOutput(); err != nil {
+		t.Skipf("mklink /J unavailable: %v (%s)", err, string(out))
+	}
+	if _, err := validateExePath(filepath.Join(junc, "Spotify-ipfinder.exe")); err == nil {
+		t.Error("validateExePath must reject junction ancestor")
+	}
+	if err := copyFileAtomic(realExe, filepath.Join(junc, "dst.exe")); err == nil {
+		t.Error("copyFileAtomic must reject junction destination ancestor")
+	}
+	if err := copyFileAtomic(filepath.Join(junc, "Spotify-ipfinder.exe"), filepath.Join(base, "dst.exe")); err == nil {
+		t.Error("copyFileAtomic must reject junction source ancestor")
 	}
 }
 

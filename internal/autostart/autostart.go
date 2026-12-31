@@ -13,6 +13,7 @@ import (
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 // TaskName is the Windows Task Scheduler task name used for autostart.
@@ -32,12 +33,13 @@ type Runner func(ctx context.Context, name string, args ...string) ([]byte, erro
 // Manager manages the Windows Task Scheduler autostart entry with injectable
 // dependencies for testing.
 type Manager struct {
-	TaskName      string
-	Runner        Runner
-	IsAdmin       func() bool
-	ExePath       string
-	InstallTarget string
-	CopyFile      func(src, dst string) error
+	TaskName         string
+	Runner           Runner
+	IsAdmin          func() bool
+	ExePath          string
+	InstallTarget    string
+	ProtectedExePath func() string
+	CopyFile         func(src, dst string) error
 }
 
 // BuildTaskCommand formats the scheduled task action command line for exePath.
@@ -60,10 +62,18 @@ func (m *Manager) schtasks() string {
 }
 
 func (m *Manager) installTarget() string {
-	if strings.TrimSpace(m.InstallTarget) != "" {
-		return filepath.Clean(strings.TrimSpace(m.InstallTarget))
+	raw := m.InstallTarget
+	if strings.TrimSpace(raw) == "" {
+		if m.ProtectedExePath != nil {
+			raw = m.ProtectedExePath()
+		} else {
+			raw = ProtectedExePath()
+		}
 	}
-	return ProtectedExePath()
+	if raw = strings.TrimSpace(raw); raw != "" {
+		return filepath.Clean(raw)
+	}
+	return ""
 }
 
 func (m *Manager) isAdmin() bool {
@@ -88,7 +98,8 @@ func (m *Manager) copyExe(src, dst string) error {
 }
 
 // validateExePath verifies that exePath is an absolute, non-UNC, regular
-// non-symlink .exe path without dangerous characters.
+// non-symlink, non-reparse .exe path without dangerous characters or symlink
+// ancestors.
 func validateExePath(exePath string) (string, error) {
 	p := strings.TrimSpace(exePath)
 	if p == "" {
@@ -109,6 +120,9 @@ func validateExePath(exePath string) (string, error) {
 	if !strings.EqualFold(filepath.Ext(p), ".exe") {
 		return "", fmt.Errorf("executable path %q must end with .exe", p)
 	}
+	if err := winutil.CheckNoSymlinkAncestors(p); err != nil {
+		return "", fmt.Errorf("executable path %q: %w", p, err)
+	}
 	info, err := os.Lstat(p)
 	if err != nil {
 		return "", fmt.Errorf("lstat executable %q: %w", p, err)
@@ -123,7 +137,7 @@ func isTaskNotFound(out []byte, err error) bool {
 	if err == nil {
 		return false
 	}
-	text := strings.ToLower(string(out) + "\n" + decodeOEM(out) + "\n" + err.Error())
+	text := strings.ToLower(string(out) + "\n" + winutil.DecodeOEM(out) + "\n" + err.Error())
 	for _, marker := range []string{"cannot find", "не удается найти", "не найден"} {
 		if strings.Contains(text, marker) {
 			return true
@@ -161,7 +175,7 @@ func (m *Manager) queryInstalled(ctx context.Context) (bool, error) {
 	if isTaskNotFound(out, err) {
 		return false, nil
 	}
-	return false, fmt.Errorf("query autostart task (output: %s): %w", strings.TrimSpace(decodeOEM(out)), err)
+	return false, fmt.Errorf("query autostart task (output: %s): %w", strings.TrimSpace(winutil.DecodeOEM(out)), err)
 }
 
 // IsInstalled reports whether the autostart scheduled task exists.
@@ -190,27 +204,26 @@ func (m *Manager) createTask(ctx context.Context, srcExePath string) error {
 	if !m.isAdmin() {
 		return ErrRequiresAdmin
 	}
-	runPath := cleanSrc
 	target := m.installTarget()
-	if target != "" {
-		if !pathsEqual(cleanSrc, target) {
-			if err := m.copyExe(cleanSrc, target); err != nil {
-				return fmt.Errorf("install autostart executable to %s: %w", target, err)
-			}
-		}
-		runPath = target
+	if target == "" {
+		return errors.New("protected autostart install path unavailable")
 	}
-	cmd := BuildTaskCommand(runPath)
+	if !pathsEqual(cleanSrc, target) {
+		if err := m.copyExe(cleanSrc, target); err != nil {
+			return fmt.Errorf("install autostart executable to %s: %w", target, err)
+		}
+	}
+	cmd := BuildTaskCommand(target)
 	out, err := m.run(ctx, "/Create", "/F", "/TN", m.taskName(), "/TR", cmd, "/SC", "ONLOGON", "/RL", "HIGHEST")
 	if err != nil {
-		return fmt.Errorf("create autostart task (output: %s): %w", strings.TrimSpace(decodeOEM(out)), err)
+		return fmt.Errorf("create autostart task (output: %s): %w", strings.TrimSpace(winutil.DecodeOEM(out)), err)
 	}
 	return nil
 }
 
 // UninstallElevated deletes the autostart scheduled task (succeeding when
-// already absent) and removes the installed target binary when it is not the
-// currently running executable.
+// already absent) and removes the installed target binary (and any .old backup)
+// when it is not the currently running executable.
 func (m *Manager) UninstallElevated(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -227,52 +240,108 @@ func (m *Manager) deleteTask(ctx context.Context) error {
 	}
 	out, err := m.run(ctx, "/Delete", "/F", "/TN", m.taskName())
 	if err != nil && !isTaskNotFound(out, err) {
-		return fmt.Errorf("delete autostart task (output: %s): %w", strings.TrimSpace(decodeOEM(out)), err)
+		return fmt.Errorf("delete autostart task (output: %s): %w", strings.TrimSpace(winutil.DecodeOEM(out)), err)
 	}
 	target := m.installTarget()
 	if target != "" {
+		removeRegularFileBestEffort(target + ".old")
 		if self, selfErr := os.Executable(); selfErr != nil || !pathsEqual(target, self) {
-			if rmErr := os.Remove(target); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				return fmt.Errorf("remove installed autostart executable %s: %w", target, rmErr)
+			if err := removeRegularTarget(target); err != nil {
+				return fmt.Errorf("remove installed autostart executable %s: %w", target, err)
 			}
 		}
 	}
 	return nil
 }
 
+func removeRegularTarget(path string) error {
+	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
+		return err
+	}
+	if err := checkNonSymlinkTarget(path); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func removeRegularFileBestEffort(path string) {
+	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
+		return
+	}
+	if rp, err := winutil.IsReparsePoint(path); err != nil || rp {
+		return
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+		_ = os.Remove(path)
+	}
+}
+
 func copyFileAtomic(src, dst string) error {
-	dir := filepath.Dir(dst)
-	if prot := ProtectedExePath(); prot != "" && pathsEqual(dst, prot) {
-		if err := hosts.EnsureProtectedDir(dir); err != nil {
-			return err
-		}
-	} else if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("create install dir %s: %w", dir, err)
+	if err := winutil.CheckNoSymlinkAncestors(src); err != nil {
+		return fmt.Errorf("validate source %s: %w", src, err)
+	}
+	if err := prepareInstallDir(dst); err != nil {
+		return err
 	}
 	if err := checkNonSymlinkTarget(dst); err != nil {
 		return err
 	}
-	linfo, err := os.Lstat(src)
-	if err != nil {
-		return fmt.Errorf("lstat source %s: %w", src, err)
-	}
-	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-		return fmt.Errorf("refusing non-regular or symlink source %s", src)
-	}
-	in, err := os.Open(src)
+	in, err := openRegularSource(src)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
+	return writeAtomicCopy(in, dst)
+}
+
+func prepareInstallDir(dst string) error {
+	if err := winutil.CheckNoSymlinkAncestors(dst); err != nil {
+		return fmt.Errorf("validate destination %s: %w", dst, err)
+	}
+	dir := filepath.Dir(dst)
+	if prot := ProtectedExePath(); prot != "" && pathsEqual(dst, prot) {
+		return hosts.EnsureProtectedDir(dir)
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("create install dir %s: %w", dir, err)
+	}
+	return nil
+}
+
+func openRegularSource(src string) (*os.File, error) {
+	if rp, err := winutil.IsReparsePoint(src); err != nil {
+		return nil, fmt.Errorf("inspect source %s: %w", src, err)
+	} else if rp {
+		return nil, fmt.Errorf("refusing reparse source %s", src)
+	}
+	linfo, err := os.Lstat(src)
+	if err != nil {
+		return nil, fmt.Errorf("lstat source %s: %w", src, err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular or symlink source %s", src)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return nil, err
+	}
 	finfo, err := in.Stat()
 	if err != nil {
-		return err
+		_ = in.Close()
+		return nil, err
 	}
 	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
-		return fmt.Errorf("source %s changed or is not regular during open", src)
+		_ = in.Close()
+		return nil, fmt.Errorf("source %s changed or is not regular during open", src)
 	}
+	return in, nil
+}
 
-	tmp, err := os.CreateTemp(dir, ".autostart-*.tmp")
+func writeAtomicCopy(in io.Reader, dst string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".autostart-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -316,6 +385,13 @@ func copySyncClose(src io.Reader, dst *os.File) error {
 }
 
 func checkNonSymlinkTarget(dst string) error {
+	if rp, err := winutil.IsReparsePoint(dst); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else if rp {
+		return fmt.Errorf("refusing reparse target %s", dst)
+	}
 	info, err := os.Lstat(dst)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -338,21 +414,14 @@ func pathsEqual(a, b string) bool {
 	return ca == cb
 }
 
-func resolveSystemDir(getSysDir func() (string, bool), systemRoot string) string {
-	if dir, ok := getSysDir(); ok && strings.TrimSpace(dir) != "" {
+func resolveSystemDir(getSysDir func() (string, error), systemRoot string) string {
+	if dir, err := getSysDir(); err == nil && strings.TrimSpace(dir) != "" {
 		return filepath.Clean(strings.TrimSpace(dir))
 	}
 	if strings.TrimSpace(systemRoot) == "" {
 		systemRoot = `C:\Windows`
 	}
 	return filepath.Join(strings.TrimSpace(systemRoot), "System32")
-}
-
-func defaultWindowsSchtasks(systemRoot string) string {
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
-	}
-	return filepath.Join(systemRoot, "System32", "schtasks.exe")
 }
 
 // QueryInstalled reports whether the default autostart scheduled task exists.

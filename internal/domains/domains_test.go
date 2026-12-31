@@ -36,26 +36,25 @@ func TestDefaultDomains(t *testing.T) {
 		method   string
 		codes    []int
 		geoBlock bool
-		optional bool
 	}{
-		{"spotify.com", "/", http.MethodGet, []int{301, 302, 303, 307, 308}, false, false},
-		{"www.spotify.com", "/", http.MethodGet, []int{301, 302, 303, 307, 308}, false, false},
-		{"api.spotify.com", "/v1/me", http.MethodGet, []int{401}, false, false},
-		{"login5.spotify.com", "/", http.MethodGet, []int{404}, false, false},
-		{"encore.scdn.co", "/", http.MethodGet, []int{200, 403}, false, false},
-		{"gew1-spclient.spotify.com", "/metadata/4/track/3n3Ppam7vgaVa1iaRUc9Lp", http.MethodGet, []int{401}, false, false},
-		{"spclient.wg.spotify.com", "/metadata/4/track/3n3Ppam7vgaVa1iaRUc9Lp", http.MethodGet, []int{401}, false, false},
-		{"api-partner.spotify.com", "/pathfinder/v1/query", http.MethodGet, []int{401}, false, false},
-		{"aet.spotify.com", "/", http.MethodGet, []int{404}, false, false},
-		{"accounts.spotify.com", "/login", http.MethodGet, []int{200, 307}, true, false},
-		{"open.spotify.com", "/", http.MethodGet, []int{200}, true, false},
-		{"accounts.scdn.co", "/", http.MethodGet, []int{200, 403}, false, false},
-		{"gew1-dealer.spotify.com", "/", http.MethodGet, []int{401}, false, false},
-		{"www-growth.scdn.co", "/", http.MethodGet, []int{200, 403}, false, false},
-		{"scdn.co", "/", http.MethodGet, []int{200, 403}, false, true},
-		{"www.scdn.co", "/", http.MethodGet, []int{200, 403}, false, false},
-		{"i.scdn.co", "/image/ab67616d00001e02ff9ca10b55ce82ae553c8228", http.MethodHead, []int{200}, false, false},
-		{"misc.scdn.co", "/liked-songs/liked-songs-300.png", http.MethodHead, []int{200}, false, false},
+		{"spotify.com", "/", http.MethodGet, []int{301, 302, 303, 307, 308}, false},
+		{"www.spotify.com", "/", http.MethodGet, []int{301, 302, 303, 307, 308}, false},
+		{"api.spotify.com", "/v1/me", http.MethodGet, []int{401}, false},
+		{"login5.spotify.com", "/", http.MethodGet, []int{404}, false},
+		{"encore.scdn.co", "/", http.MethodGet, []int{200, 403}, false},
+		{"gew1-spclient.spotify.com", "/metadata/4/track/3n3Ppam7vgaVa1iaRUc9Lp", http.MethodGet, []int{401}, false},
+		{"spclient.wg.spotify.com", "/metadata/4/track/3n3Ppam7vgaVa1iaRUc9Lp", http.MethodGet, []int{401}, false},
+		{"api-partner.spotify.com", "/pathfinder/v1/query", http.MethodGet, []int{401}, false},
+		{"aet.spotify.com", "/", http.MethodGet, []int{404}, false},
+		{"accounts.spotify.com", "/login", http.MethodGet, []int{200, 307}, true},
+		{"open.spotify.com", "/", http.MethodGet, []int{200}, true},
+		{"accounts.scdn.co", "/", http.MethodGet, []int{200, 403}, false},
+		{"gew1-dealer.spotify.com", "/", http.MethodGet, []int{401}, false},
+		{"www-growth.scdn.co", "/", http.MethodGet, []int{200, 403}, false},
+		{"scdn.co", "/", http.MethodGet, []int{200, 403}, false},
+		{"www.scdn.co", "/", http.MethodGet, []int{200, 403}, false},
+		{"i.scdn.co", "/image/ab67616d00001e02ff9ca10b55ce82ae553c8228", http.MethodHead, []int{200}, false},
+		{"misc.scdn.co", "/liked-songs/liked-songs-300.png", http.MethodHead, []int{200}, false},
 	}
 
 	for _, tt := range expected {
@@ -75,9 +74,6 @@ func TestDefaultDomains(t *testing.T) {
 			}
 			if d.CheckGeoBlock != tt.geoBlock {
 				t.Errorf("CheckGeoBlock = %v; want %v", d.CheckGeoBlock, tt.geoBlock)
-			}
-			if d.Optional != tt.optional {
-				t.Errorf("Optional = %v; want %v", d.Optional, tt.optional)
 			}
 		})
 	}
@@ -219,7 +215,7 @@ func TestLightCheckDomains(t *testing.T) {
 	}
 	for i, w := range want {
 		g := got[i]
-		if g.Host != w.host || g.Path != w.path || g.Method != w.method || g.CheckGeoBlock != w.geo || g.Optional || !slices.Equal(g.ExpectedCodes, w.codes) {
+		if g.Host != w.host || g.Path != w.path || g.Method != w.method || g.CheckGeoBlock != w.geo || !slices.Equal(g.ExpectedCodes, w.codes) {
 			t.Errorf("[%d] = %+v; want %+v", i, g, w)
 		}
 	}

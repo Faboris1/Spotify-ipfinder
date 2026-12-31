@@ -1,6 +1,7 @@
 package spotify
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -36,6 +37,8 @@ func TestFindExecutableFrom(t *testing.T) {
 		}
 		notExe := filepath.Join(dir, "spotify.bat")
 		mustWriteRegular(t, notExe)
+		wrongNameExe := filepath.Join(dir, "evil.exe")
+		mustWriteRegular(t, wrongNameExe)
 
 		sources := []pathSource{
 			nil,
@@ -44,6 +47,7 @@ func TestFindExecutableFrom(t *testing.T) {
 			func() (string, bool) { return `\\evil-server\share\Spotify.exe`, true },
 			func() (string, bool) { return `relative\Spotify.exe`, true },
 			func() (string, bool) { return notExe, true },
+			func() (string, bool) { return wrongNameExe, true },
 			func() (string, bool) { return filepath.Join(dir, "missing.exe"), true },
 			func() (string, bool) { return filepath.Join(dir, "dirsrc.exe"), true },
 			func() (string, bool) { return `"` + reg + `"`, true },
@@ -59,18 +63,18 @@ func TestFindExecutableFrom(t *testing.T) {
 
 func TestResolveSystemDir(t *testing.T) {
 	t.Parallel()
-	if got := resolveSystemDir(func() (string, bool) { return `E:\Win\System32`, true }, `D:\Other`); got != `E:\Win\System32` {
+	if got := resolveSystemDir(func() (string, error) { return `E:\Win\System32`, nil }, `D:\Other`); got != `E:\Win\System32` {
 		t.Fatalf("got %q", got)
 	}
-	if got := resolveSystemDir(func() (string, bool) { return "", false }, `D:\Win`); got != filepath.Join(`D:\Win`, "System32") {
+	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, `D:\Win`); got != filepath.Join(`D:\Win`, "System32") {
 		t.Fatalf("fallback got %q", got)
 	}
-	if got := resolveSystemDir(func() (string, bool) { return "", false }, ""); got != filepath.Join(`C:\Windows`, "System32") {
+	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, ""); got != filepath.Join(`C:\Windows`, "System32") {
 		t.Fatalf("default fallback got %q", got)
 	}
 }
 
-func TestExpandPercentVars(t *testing.T) {
+func TestExpandPercentVarsLimited(t *testing.T) {
 	t.Parallel()
 	env := map[string]string{"APPDATA": `C:\Users\u\AppData\Roaming`, "X": "x", "BIG": "0123456789abcdef"}
 	getenv := func(k string) string { return env[k] }
@@ -84,8 +88,8 @@ func TestExpandPercentVars(t *testing.T) {
 		{`%%X%`, `%x`},
 	}
 	for _, tt := range tests {
-		if got := expandPercentVars(tt.in, getenv); got != tt.want {
-			t.Errorf("expandPercentVars(%q) = %q; want %q", tt.in, got, tt.want)
+		if got, ok := expandPercentVarsLimited(tt.in, getenv, maxExpandedPathBytes); !ok || got != tt.want {
+			t.Errorf("expandPercentVarsLimited(%q) = (%q, %v); want (%q, true)", tt.in, got, ok, tt.want)
 		}
 	}
 	if _, ok := expandPercentVarsLimited(`%BIG%%BIG%`, getenv, 20); ok {

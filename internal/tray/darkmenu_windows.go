@@ -6,6 +6,8 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -17,8 +19,8 @@ const (
 )
 
 var (
-	modUxtheme                 = syscall.NewLazyDLL("uxtheme.dll")
-	modNtdll                   = syscall.NewLazyDLL("ntdll.dll")
+	modUxtheme                 = windows.NewLazySystemDLL("uxtheme.dll")
+	modNtdll                   = windows.NewLazySystemDLL("ntdll.dll")
 	procRtlGetNtVersionNumbers = modNtdll.NewProc("RtlGetNtVersionNumbers")
 	procGetProcAddress         = modKernel32.NewProc("GetProcAddress")
 	procSystemParametersInf    = modUser32.NewProc("SystemParametersInfoW")

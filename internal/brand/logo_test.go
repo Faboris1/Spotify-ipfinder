@@ -5,12 +5,43 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"image"
+	"image/color"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func renderNRGBA(size int, status Status, scanPhase float64) *image.NRGBA {
+	if size <= 0 {
+		return nil
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	pal := paletteForStatus(status)
+	aa := 0.28 / float64(size)
+	for py := 0; py < size; py++ {
+		for px := 0; px < size; px++ {
+			img.SetNRGBA(px, py, toNRGBA(samplePixel4x4(px, py, size, aa, pal, scanPhase)))
+		}
+	}
+	return img
+}
+
+func toNRGBA(c linColor) color.NRGBA {
+	if c.a <= 1e-6 {
+		return color.NRGBA{}
+	}
+	a := clamp01(c.a)
+	return color.NRGBA{
+		R: uint8(math.Round(linToSrgb(c.r/a) * 255.0)),
+		G: uint8(math.Round(linToSrgb(c.g/a) * 255.0)),
+		B: uint8(math.Round(linToSrgb(c.b/a) * 255.0)),
+		A: uint8(math.Round(a * 255.0)),
+	}
+}
 
 var testSizes = []int{16, 20, 24, 28, 32, 42, 64}
 
@@ -19,9 +50,9 @@ func TestSafetyBounds(t *testing.T) {
 	for i := range dst {
 		dst[i] = 0xDEADBEEF
 	}
-	RenderPremulBGRA(dst, 0, StatusOK, -1)
-	RenderPremulBGRA(dst, -8, StatusOK, -1)
-	RenderPremulBGRA(dst[:10], 16, StatusOK, -1)
+	renderPremulBGRA(dst, 0, StatusOK, -1)
+	renderPremulBGRA(dst, -8, StatusOK, -1)
+	renderPremulBGRA(dst[:10], 16, StatusOK, -1)
 	for i, v := range dst {
 		if v != 0xDEADBEEF {
 			t.Fatalf("dst[%d] mutated on invalid input: got %#x", i, v)
@@ -33,10 +64,10 @@ func TestSafetyBounds(t *testing.T) {
 	if b := RenderPremulBGRABytes(-4, StatusOK, -1); b != nil {
 		t.Fatalf("expected nil bytes for negative size, got len %d", len(b))
 	}
-	if img := RenderNRGBA(0, StatusOK, -1); img != nil {
+	if img := renderNRGBA(0, StatusOK, -1); img != nil {
 		t.Fatalf("expected nil image for size 0")
 	}
-	if img := RenderNRGBA(-4, StatusOK, -1); img != nil {
+	if img := renderNRGBA(-4, StatusOK, -1); img != nil {
 		t.Fatalf("expected nil image for negative size")
 	}
 }
@@ -44,7 +75,7 @@ func TestSafetyBounds(t *testing.T) {
 func TestCornersPremulAndBytesMatch(t *testing.T) {
 	for _, size := range testSizes {
 		px := make([]uint32, size*size)
-		RenderPremulBGRA(px, size, StatusOK, -1)
+		renderPremulBGRA(px, size, StatusOK, -1)
 		if px[0] != 0 {
 			t.Fatalf("size %d: corner (0,0) expected 0, got %#08x", size, px[0])
 		}
@@ -88,7 +119,7 @@ func TestRenderStraightBGRA(t *testing.T) {
 	for _, size := range []int{16, 24, 32} {
 		px := make([]uint32, size*size)
 		RenderStraightBGRA(px, size, StatusOK, -1)
-		img := RenderNRGBA(size, StatusOK, -1)
+		img := renderNRGBA(size, StatusOK, -1)
 		if px[0] != 0 {
 			t.Fatalf("size %d: corner (0,0) expected 0, got %#08x", size, px[0])
 		}
@@ -108,7 +139,7 @@ func TestRenderStraightBGRA(t *testing.T) {
 
 func TestRenderNRGBA(t *testing.T) {
 	const size = 32
-	img := RenderNRGBA(size, StatusOK, -1)
+	img := renderNRGBA(size, StatusOK, -1)
 	if img == nil {
 		t.Fatal("expected non-nil NRGBA image")
 	}

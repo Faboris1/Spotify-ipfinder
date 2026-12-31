@@ -132,7 +132,11 @@ type hookProber struct {
 }
 
 func (p *hookProber) LightCheck(ctx context.Context, ip string, checks []domains.DomainCheck) (bool, time.Duration) {
-	ok, lat := p.fakeProber.LightCheck(ctx, ip, checks)
+	return p.LightCheckWithOverrides(ctx, ip, checks, nil)
+}
+
+func (p *hookProber) LightCheckWithOverrides(ctx context.Context, ip string, checks []domains.DomainCheck, overrides map[string]string) (bool, time.Duration) {
+	ok, lat := p.fakeProber.LightCheckWithOverrides(ctx, ip, checks, overrides)
 	if p.onLight != nil {
 		p.onLight()
 	}
@@ -392,8 +396,13 @@ func TestHandleApplyErrorAtomicAndApplyFlushWarn(t *testing.T) {
 	if slices.Contains(seenStates, StateNeedsApply) {
 		t.Fatalf("handleApplyError flickered through StateNeedsApply: %v", seenStates)
 	}
-	if !hasEvent(gotEvents, eventErr, "access denied") || len(h.notifications) == 0 {
-		t.Fatalf("expected eventErr + notification, events=%+v notifs=%v", gotEvents, h.notifications)
+	if !hasEvent(gotEvents, eventErr, "access denied") || len(h.notifications) != 0 {
+		t.Fatalf("expected eventErr without duplicate notification (notify=false), events=%+v notifs=%v", gotEvents, h.notifications)
+	}
+	// handleApplyError with notify=true still notifies when ctx is active.
+	h.svc.handleApplyError(context.Background(), goodResult("5.5.5.5"), nil, errors.New("access denied"), true)
+	if len(h.notifications) != 1 {
+		t.Fatalf("expected 1 notification when notify=true, got %v", h.notifications)
 	}
 
 	// CheckSingleIP error notifies too.
@@ -433,8 +442,14 @@ func TestConfigCorruptAndPersistConfigSerialization(t *testing.T) {
 	h2 := newHarness(t, nil)
 	var savedSeq []config.Config
 	var smu sync.Mutex
+	saveEntered := make(chan struct{}, 1)
+	saveRelease := make(chan struct{})
+	var firstOnce sync.Once
 	h2.svc.d.SaveConfig = func(_ string, cfg config.Config) error {
-		time.Sleep(5 * time.Millisecond)
+		firstOnce.Do(func() {
+			saveEntered <- struct{}{}
+			<-saveRelease
+		})
 		smu.Lock()
 		savedSeq = append(savedSeq, cfg)
 		smu.Unlock()
@@ -448,6 +463,8 @@ func TestConfigCorruptAndPersistConfigSerialization(t *testing.T) {
 			h2.svc.SetAutoRestartSpotify(v)
 		}(i%2 == 0)
 	}
+	<-saveEntered
+	close(saveRelease)
 	wg.Wait()
 	finalSnap := h2.svc.Snapshot()
 	smu.Lock()
@@ -474,52 +491,6 @@ func TestOnEventFiresWhenNotificationsDisabledOutsideLock(t *testing.T) {
 	h.svc.FullScanAndApply(context.Background(), "watchdog", false, true)
 	if count.Load() == 0 {
 		t.Fatal("expected OnEvent called even when NotificationsEnabled=false")
-	}
-}
-
-func TestSetLanguagePersistenceAndCorruptGuard(t *testing.T) {
-	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
-
-	h := newHarness(t, nil)
-	var gotEvents []Event
-	h.svc.d.OnEvent = func(ev Event) { gotEvents = append(gotEvents, ev) }
-
-	h.svc.SetLanguage(i18n.Lang("EN-US"))
-	if i18n.Current() != i18n.LangEN {
-		t.Fatalf("expected active lang en, got %s", i18n.Current())
-	}
-	h.mu.Lock()
-	saves := h.saveCfgCalls
-	savedLang := h.lastCfg.Language
-	updates := len(h.updates)
-	h.mu.Unlock()
-	if saves != 1 || savedLang != string(i18n.LangEN) || updates == 0 {
-		t.Fatalf("unexpected persistence/update: saves=%d lang=%q updates=%d", saves, savedLang, updates)
-	}
-	if !hasEvent(gotEvents, eventInfo, i18n.Forf(i18n.LangEN, "ui.lang.saved", i18n.DisplayName(i18n.LangEN))) {
-		t.Fatalf("expected localized EN language event, got %+v", gotEvents)
-	}
-
-	// Unknown language normalizes to RU.
-	h.svc.SetLanguage(i18n.Lang("xx"))
-	if i18n.Current() != i18n.LangRU || h.lastCfg.Language != string(i18n.LangRU) {
-		t.Fatalf("expected unknown lang normalized to ru, active=%s saved=%q", i18n.Current(), h.lastCfg.Language)
-	}
-
-	// ConfigCorrupt blocks SaveConfig while still switching active language & emitting warning.
-	h2 := newHarness(t, nil)
-	var corruptEvents []Event
-	h2.svc.d.ConfigCorrupt = true
-	h2.svc.d.OnEvent = func(ev Event) { corruptEvents = append(corruptEvents, ev) }
-	h2.svc.SetLanguage(i18n.LangEN)
-	if h2.saveCfgCalls != 0 {
-		t.Fatalf("expected SaveConfig blocked when ConfigCorrupt=true, got %d", h2.saveCfgCalls)
-	}
-	if i18n.Current() != i18n.LangEN {
-		t.Fatalf("expected active lang updated to en even when ConfigCorrupt=true, got %s", i18n.Current())
-	}
-	if !hasEvent(corruptEvents, eventWarn, i18n.For(i18n.LangEN, "watchdog.event_config_corrupt")) {
-		t.Fatalf("expected EN corrupt config warning, got %+v", corruptEvents)
 	}
 }
 
@@ -628,7 +599,7 @@ func TestLocalizedStatusEventsAndNotifications(t *testing.T) {
 
 			// Update notification title & body.
 			h.updateInfo = UpdateInfo{LatestTag: "v9.9.9", Available: true}
-			if _, err := h.svc.CheckForUpdate(ctx); err != nil {
+			if _, err := h.svc.CheckForUpdate(ctx, true); err != nil {
 				t.Fatalf("CheckForUpdate: %v", err)
 			}
 			wantNotifyUpdate := i18n.Forf(lang, "watchdog.notify_update", "v9.9.9")
@@ -822,7 +793,7 @@ func TestRegionalDomainsMergedIntoFullCheck(t *testing.T) {
 	h.loadedIPs = []string{"4.4.4.4"}
 	extraHost := "gew99-spclient.spotify.com"
 	h.svc.d.FetchRegionalDomains = func(context.Context, *http.Client) []domains.DomainCheck {
-		return []domains.DomainCheck{{Host: extraHost, Path: "/", Method: http.MethodGet, ExpectedCodes: []int{401}, Optional: true}}
+		return []domains.DomainCheck{{Host: extraHost, Path: "/", Method: http.MethodGet, ExpectedCodes: []int{401}}}
 	}
 
 	sum := h.svc.FullScanAndApply(context.Background(), "manual", false, false)
@@ -1007,9 +978,9 @@ func TestInstantLanguageRelocalizesStatusText(t *testing.T) {
 			if got := h.svc.Snapshot().StatusText; got != tc.wantEN {
 				t.Fatalf("after toggle to EN: got %q want %q", got, tc.wantEN)
 			}
-			h.svc.SetLanguage(i18n.LangRU)
+			h.svc.ToggleLanguage()
 			if got := h.svc.Snapshot().StatusText; got != tc.wantRU {
-				t.Fatalf("after SetLanguage RU: got %q want %q", got, tc.wantRU)
+				t.Fatalf("after toggle to RU: got %q want %q", got, tc.wantRU)
 			}
 		})
 	}

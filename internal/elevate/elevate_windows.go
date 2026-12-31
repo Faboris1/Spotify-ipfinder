@@ -9,73 +9,40 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
+	"golang.org/x/sys/windows"
 )
 
-const (
-	tokenQuery          = 0x0008
-	tokenElevationClass = 20
-	swShowNormal        = 1
-)
+const swShowNormal = 1
 
 var (
-	advapi32                = syscall.NewLazyDLL("advapi32.dll")
-	procOpenProcessToken    = advapi32.NewProc("OpenProcessToken")
-	procGetTokenInformation = advapi32.NewProc("GetTokenInformation")
-	kernel32                = syscall.NewLazyDLL("kernel32.dll")
-	procGetCurrentProcess   = kernel32.NewProc("GetCurrentProcess")
-	shell32                 = syscall.NewLazyDLL("shell32.dll")
-	procShellExecuteW       = shell32.NewProc("ShellExecuteW")
+	kernel32          = windows.NewLazySystemDLL("kernel32.dll")
+	shell32           = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteW = shell32.NewProc("ShellExecuteW")
 )
-
-type tokenElevation struct {
-	TokenIsElevated uint32
-}
 
 // IsAdmin reports whether the current process has an elevated administrator token.
 func IsAdmin() bool {
-	processHandle, _, _ := procGetCurrentProcess.Call()
-	var token syscall.Handle
-	r1, _, _ := procOpenProcessToken.Call(
-		processHandle,
-		uintptr(tokenQuery),
-		uintptr(unsafe.Pointer(&token)),
-	)
-	if r1 == 0 {
-		return false
-	}
-	defer func() { _ = syscall.CloseHandle(token) }()
-
-	var elevation tokenElevation
-	var returnLength uint32
-	r1, _, _ = procGetTokenInformation.Call(
-		uintptr(token),
-		uintptr(tokenElevationClass),
-		uintptr(unsafe.Pointer(&elevation)),
-		uintptr(unsafe.Sizeof(elevation)),
-		uintptr(unsafe.Pointer(&returnLength)),
-	)
-	if r1 == 0 || returnLength < uint32(unsafe.Sizeof(elevation)) {
-		return false
-	}
-	return elevation.TokenIsElevated != 0
+	return winutil.IsElevated()
 }
 
 type shellExecFunc func(verb, exe, params, cwd string) (uintptr, error)
 
 func encodeShellExecuteArgs(verb, exe, params, cwd string) (verbPtr, exePtr, paramsPtr, cwdPtr *uint16, err error) {
-	verbPtr, err = syscall.UTF16PtrFromString(verb)
+	verbPtr, err = windows.UTF16PtrFromString(verb)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("encode verb: %w", err)
 	}
-	exePtr, err = syscall.UTF16PtrFromString(exe)
+	exePtr, err = windows.UTF16PtrFromString(exe)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("encode executable path: %w", err)
 	}
-	paramsPtr, err = syscall.UTF16PtrFromString(params)
+	paramsPtr, err = windows.UTF16PtrFromString(params)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("encode parameters: %w", err)
 	}
-	cwdPtr, err = syscall.UTF16PtrFromString(cwd)
+	cwdPtr, err = windows.UTF16PtrFromString(cwd)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("encode working directory: %w", err)
 	}
@@ -100,7 +67,7 @@ func defaultShellExecute(verb, exe, params, cwd string) (uintptr, error) {
 }
 
 // RelaunchElevated starts a new copy of the current executable with UAC
-// elevation ("runas") using the current process arguments and working directory.
+// elevation ("runas") using the current process arguments and System32 CWD.
 func RelaunchElevated() error {
 	var args []string
 	if len(os.Args) > 1 {
@@ -110,10 +77,9 @@ func RelaunchElevated() error {
 }
 
 // RelaunchElevatedWithArgs starts a new copy of the current executable with UAC
-// elevation ("runas") using properly escaped arguments and the current working
-// directory.
+// elevation ("runas") using properly escaped arguments and System32 as CWD.
 func RelaunchElevatedWithArgs(args []string) error {
-	return relaunchWith(defaultShellExecute, os.Executable, os.Getwd, args)
+	return relaunchWith(defaultShellExecute, os.Executable, winutil.SystemDirectory, args)
 }
 
 func shellExecuteErrorMessage(code uintptr) string {
@@ -157,7 +123,7 @@ func formatShellExecuteError(code uintptr, callErr error) error {
 	return fmt.Errorf("ShellExecuteW runas failed (code %d: %s)", code, msg)
 }
 
-func relaunchWith(execFn shellExecFunc, exeFn func() (string, error), getwdFn func() (string, error), args []string) error {
+func relaunchWith(execFn shellExecFunc, exeFn func() (string, error), cwdFn func() (string, error), args []string) error {
 	if err := checkNoNUL(args); err != nil {
 		return err
 	}
@@ -165,7 +131,7 @@ func relaunchWith(execFn shellExecFunc, exeFn func() (string, error), getwdFn fu
 	if err != nil {
 		return fmt.Errorf("resolve executable path: %w", err)
 	}
-	cwd, err := getwdFn()
+	cwd, err := cwdFn()
 	if err != nil {
 		return fmt.Errorf("resolve working directory: %w", err)
 	}

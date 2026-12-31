@@ -1,6 +1,13 @@
 *.exe
 *.backup
 results.txt
+results.json
+config.json
+logs/
+backups/
+*.log
+*.tmp
+*.old
 coverage.out
 *.test
 dist/

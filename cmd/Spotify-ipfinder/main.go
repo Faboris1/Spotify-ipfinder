@@ -31,9 +31,10 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/ui"
 	"github.com/Faboris1/Spotify-ipfinder/internal/updater"
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
-var appVersion = "2.3.1"
+var appVersion = "2.3.2"
 
 var errEmptyState = errors.New("empty state")
 
@@ -107,6 +108,9 @@ type deps struct {
 	isStandalone         func() bool
 	isInputTTY           func() bool
 	isAdmin              func() bool
+	allowCustomHostsPath bool
+	protectedBackupDir   string
+	ensureProtectedDir   func(string) error
 	relaunchAdmin        func() error
 	relaunchWithArgs     func(args []string) error
 	runElevatedWait      func(args []string, timeout time.Duration) (int, error)
@@ -116,6 +120,9 @@ type deps struct {
 	restartSpotify       func(ctx context.Context) error
 	loadIPs              func(path string) ([]string, error)
 	fetchOnlineIPs       func(ctx context.Context, urls []string, client *http.Client, concurrency int) ([]string, []string)
+	fetchSmartCandidates func(ctx context.Context, client *http.Client) ([]string, []string)
+	fetchRegionalDomains func(ctx context.Context, client *http.Client) []domains.DomainCheck
+	prober               watchdog.Prober
 	checkStage1          stage1Func
 	fullCheck            fullCheckFunc
 	checkSingleIP        func(ctx context.Context, ip string, checks []domains.DomainCheck) (probe.IPResult, error)
@@ -173,6 +180,15 @@ func isReadOnlyMode(cfg config) bool {
 	return cfg.Check || cfg.Status || cfg.Doctor || cfg.DryRun || cfg.Version || cfg.Autostart != "" || cfg.Remove || cfg.Restore
 }
 
+func modeRejectsExtraCDN(cfg config) bool {
+	return cfg.Doctor || cfg.Remove || cfg.Restore || cfg.Version
+}
+
+func modeAllowsPrune(cfg config) bool {
+	return !cfg.Tray && !cfg.Watch && !cfg.Doctor && !cfg.Status && !cfg.Check &&
+		!cfg.Restore && !cfg.Remove && cfg.Pick == "" && cfg.Autostart == "" && !cfg.Version
+}
+
 func applyAppConfigDefaults(cfg config, explicit map[string]bool, appCfg appcfg.Config) config {
 	if !explicit["concurrency"] {
 		cfg.Concurrency = appCfg.Concurrency
@@ -180,24 +196,21 @@ func applyAppConfigDefaults(cfg config, explicit map[string]bool, appCfg appcfg.
 	if !explicit["timeout"] {
 		cfg.Timeout = time.Duration(appCfg.TimeoutSec) * time.Second
 	}
-	if !explicit["min-pass"] {
-		cfg.MinPass = appCfg.MinPassedDomains
-	}
-	if !explicit["extra-cdn"] {
+	if !explicit["extra-cdn"] && !modeRejectsExtraCDN(cfg) {
 		cfg.ExtraCDN = appCfg.ExtraCDN
 	}
-	if !explicit["prune"] {
+	if !explicit["prune"] && modeAllowsPrune(cfg) {
 		cfg.Prune = appCfg.PruneDead
+	}
+	if !explicit["min-pass"] {
+		maxPass := len(domains.DefaultDomains(cfg.ExtraCDN))
+		cfg.MinPass = min(max(appCfg.MinPassedDomains, 1), maxPass)
 	}
 	cfg.KeepBackups = appCfg.KeepBackups
 	if cfg.KeepBackups <= 0 {
 		cfg.KeepBackups = defaultKeepBackups
 	}
 	return cfg
-}
-
-func defaultDeps(cfg config) deps {
-	return defaultDepsWithConfig(cfg, appcfg.Default().Normalize(), resolveBaseDir(), nil)
 }
 
 func resolveActiveLang(cfg config, explicit map[string]bool, appCfg appcfg.Config) i18n.Lang {
@@ -360,30 +373,30 @@ func hasElevatedFlag(cfg config) bool {
 }
 
 func registerFlags(fs *flag.FlagSet, cfg *config) {
-	fs.BoolVar(&cfg.Apply, "apply", false, "найти и применить лучший IP (пропустить стартовое меню)")
-	fs.BoolVar(&cfg.Check, "check", false, "только проверка IP (без прав администратора и без записи на диск)")
-	fs.BoolVar(&cfg.Status, "status", false, "показать текущий статус hosts, бэкапа и Spotify (без прав администратора)")
-	fs.BoolVar(&cfg.Auto, "auto", false, "автоматически выбрать лучший рабочий IP без меню")
-	fs.BoolVar(&cfg.RestartSpotify, "restart-spotify", false, "автоматически перезапустить Spotify после обновления hosts")
-	fs.BoolVar(&cfg.ExtraCDN, "extra-cdn", false, "включить дополнительные CDN-домены Spotify (обложки)")
-	fs.BoolVar(&cfg.Prune, "prune", false, "удалить нерабочие IP из ips.txt (только если найдены рабочие)")
-	fs.BoolVar(&cfg.Restore, "restore", false, "восстановить hosts из hosts.orig.backup или удалить блок Spotify-ipfinder")
-	fs.BoolVar(&cfg.Tray, "tray", false, "запустить значок в системном трее с фоновым сторожем")
-	fs.BoolVar(&cfg.Silent, "silent", false, "запустить трей скрытно без открытия окна флайаута")
-	fs.BoolVar(&cfg.Watch, "watch", false, "запустить живую панель мониторинга watchdog")
-	fs.BoolVar(&cfg.Doctor, "doctor", false, "выполнить диагностику системы и сети (только чтение)")
-	fs.StringVar(&cfg.Pick, "pick", "", "проверить и применить конкретный публичный IPv4")
-	fs.BoolVar(&cfg.Remove, "remove", false, "удалить управляемые записи Spotify из hosts")
-	fs.BoolVar(&cfg.DryRun, "dry-run", false, "ничего не записывать на диск и не изменять hosts")
-	fs.StringVar(&cfg.DataDir, "data-dir", "", "каталог данных (config.json, ips.txt, backups, logs)")
-	fs.StringVar(&cfg.HostsPath, "hosts-path", "", "явный путь к файлу hosts")
-	fs.StringVar(&cfg.Autostart, "autostart", "", "управление автозапуском: install или uninstall")
-	fs.IntVar(&cfg.Concurrency, "concurrency", defaultConcurrency, "количество параллельных проверок (1..128)")
-	fs.DurationVar(&cfg.Timeout, "timeout", defaultTimeout, "таймаут одного запроса (> 0)")
-	fs.IntVar(&cfg.MinPass, "min-pass", defaultMinPass, "минимум прошедших доменов для статуса РАБОТАЕТ (>= 1)")
-	fs.BoolVar(&cfg.NoColor, "no-color", false, "отключить цвета и анимации в консоли")
-	fs.StringVar(&cfg.Lang, "lang", "", "язык интерфейса: ru или en")
-	fs.BoolVar(&cfg.Version, "version", false, "показать версию и выйти")
+	fs.BoolVar(&cfg.Apply, "apply", false, i18n.T("cli.flag.apply"))
+	fs.BoolVar(&cfg.Check, "check", false, i18n.T("cli.flag.check"))
+	fs.BoolVar(&cfg.Status, "status", false, i18n.T("cli.flag.status"))
+	fs.BoolVar(&cfg.Auto, "auto", false, i18n.T("cli.flag.auto"))
+	fs.BoolVar(&cfg.RestartSpotify, "restart-spotify", false, i18n.T("cli.flag.restart_spotify"))
+	fs.BoolVar(&cfg.ExtraCDN, "extra-cdn", false, i18n.T("cli.flag.extra_cdn"))
+	fs.BoolVar(&cfg.Prune, "prune", false, i18n.T("cli.flag.prune"))
+	fs.BoolVar(&cfg.Restore, "restore", false, i18n.T("cli.flag.restore"))
+	fs.BoolVar(&cfg.Tray, "tray", false, i18n.T("cli.flag.tray"))
+	fs.BoolVar(&cfg.Silent, "silent", false, i18n.T("cli.flag.silent"))
+	fs.BoolVar(&cfg.Watch, "watch", false, i18n.T("cli.flag.watch"))
+	fs.BoolVar(&cfg.Doctor, "doctor", false, i18n.T("cli.flag.doctor"))
+	fs.StringVar(&cfg.Pick, "pick", "", i18n.T("cli.flag.pick"))
+	fs.BoolVar(&cfg.Remove, "remove", false, i18n.T("cli.flag.remove"))
+	fs.BoolVar(&cfg.DryRun, "dry-run", false, i18n.T("cli.flag.dry_run"))
+	fs.StringVar(&cfg.DataDir, "data-dir", "", i18n.T("cli.flag.data_dir"))
+	fs.StringVar(&cfg.HostsPath, "hosts-path", "", i18n.T("cli.flag.hosts_path"))
+	fs.StringVar(&cfg.Autostart, "autostart", "", i18n.T("cli.flag.autostart"))
+	fs.IntVar(&cfg.Concurrency, "concurrency", defaultConcurrency, i18n.T("cli.flag.concurrency"))
+	fs.DurationVar(&cfg.Timeout, "timeout", defaultTimeout, i18n.T("cli.flag.timeout"))
+	fs.IntVar(&cfg.MinPass, "min-pass", defaultMinPass, i18n.T("cli.flag.min_pass"))
+	fs.BoolVar(&cfg.NoColor, "no-color", false, i18n.T("cli.flag.no_color"))
+	fs.StringVar(&cfg.Lang, "lang", "", i18n.T("cli.flag.lang"))
+	fs.BoolVar(&cfg.Version, "version", false, i18n.T("cli.flag.version"))
 	fs.StringVar(&cfg.ElevatedApply, "elevated-apply", "", "")
 	fs.StringVar(&cfg.ElevatedRemove, "elevated-remove", "", "")
 	fs.StringVar(&cfg.ElevatedRestore, "elevated-restore", "", "")
@@ -393,9 +406,42 @@ func registerFlags(fs *flag.FlagSet, cfg *config) {
 	fs.BoolVar(&cfg.FromElevationRestart, "from-elevation-restart", false, "")
 }
 
-func parseFlags(args []string, stderr io.Writer) (config, error) {
-	cfg, _, err := parseFlagsWithExplicit(args, stderr)
-	return cfg, err
+func extractFlagValue(args []string, name string) (string, bool) {
+	long := "--" + name
+	short := "-" + name
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return "", false
+		}
+		if a == long || a == short {
+			if i+1 < len(args) {
+				return args[i+1], true
+			}
+			return "", false
+		}
+		if val, ok := strings.CutPrefix(a, long+"="); ok {
+			return val, true
+		}
+		if val, ok := strings.CutPrefix(a, short+"="); ok {
+			return val, true
+		}
+	}
+	return "", false
+}
+
+func detectInitialLang(args []string, dataDir string) i18n.Lang {
+	if raw, ok := extractFlagValue(args, "lang"); ok {
+		if l, valid := i18n.Parse(raw); valid {
+			return l
+		}
+	}
+	if dataDir != "" {
+		if appCfg, err := appcfg.Load(filepath.Join(dataDir, configFileName), false); err == nil && appCfg.Language != "" {
+			return appCfg.EffectiveLang()
+		}
+	}
+	return i18n.LangRU
 }
 
 func parseFlagsRaw(args []string, stderr io.Writer) (config, map[string]bool, error) {
@@ -412,17 +458,6 @@ func parseFlagsRaw(args []string, stderr io.Writer) (config, map[string]bool, er
 	explicit := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	if err := validateConfigBasic(cfg); err != nil {
-		return config{}, nil, err
-	}
-	return cfg, explicit, nil
-}
-
-func parseFlagsWithExplicit(args []string, stderr io.Writer) (config, map[string]bool, error) {
-	cfg, explicit, err := parseFlagsRaw(args, stderr)
-	if err != nil {
-		return config{}, nil, err
-	}
-	if err := validateMinPass(cfg); err != nil {
 		return config{}, nil, err
 	}
 	return cfg, explicit, nil
@@ -455,11 +490,20 @@ func appendLangFlag(args []string, cfg config, explicit map[string]bool) []strin
 
 func buildForwardArgs(cfg config, explicit map[string]bool, actionFlag string) []string {
 	var args []string
+	mode := ""
 	if actionFlag != "" {
-		args = append(args, strings.Fields(actionFlag)...)
+		fields := strings.Fields(actionFlag)
+		if len(fields) > 0 {
+			mode = fields[0]
+		}
+		args = append(args, fields...)
 	}
-	args = appendBoolFlag(args, explicit, "extra-cdn", cfg.ExtraCDN)
-	args = appendBoolFlag(args, explicit, "prune", cfg.Prune)
+	if mode != "--restore" && mode != "--remove" && mode != "--doctor" && mode != "--version" {
+		args = appendBoolFlag(args, explicit, "extra-cdn", cfg.ExtraCDN)
+	}
+	if mode == "" || mode == "--apply" {
+		args = appendBoolFlag(args, explicit, "prune", cfg.Prune)
+	}
 	args = appendBoolFlag(args, explicit, "no-color", cfg.NoColor)
 	args = appendBoolFlag(args, explicit, "restart-spotify", cfg.RestartSpotify)
 	args = appendBoolFlag(args, explicit, "dry-run", cfg.DryRun)
@@ -533,13 +577,14 @@ func dispatchElevated(cfg config) (bool, int) {
 	return false, 0
 }
 
-func runWithConfig(ctx context.Context, cfg config, d deps) (int, bool) {
-	return runWithAppConfig(ctx, cfg, nil, appcfg.Default().Normalize(), d)
-}
-
 func runWithAppConfig(ctx context.Context, cfg config, explicit map[string]bool, appCfg appcfg.Config, d deps) (int, bool) {
 	if explicit["lang"] || appCfg.Language != "" {
 		i18n.Set(resolveActiveLang(cfg, explicit, appCfg))
+	}
+	if cfg.HostsPath != "" && !strings.EqualFold(filepath.Clean(cfg.HostsPath), filepath.Clean(hosts.DefaultHostsPath)) &&
+		!d.allowCustomHostsPath && d.isAdmin != nil && d.isAdmin() {
+		fmt.Fprint(d.stderr, i18n.Tf("cli.err.params", errors.New(i18n.T("cli.err.elevated_hosts_path"))))
+		return 2, true
 	}
 	start := d.now()
 	if cfg.NoColor {
@@ -604,19 +649,6 @@ func runConsoleMode(ctx context.Context, cfg config, explicit map[string]bool, a
 	return runApplyAction(ctx, cfg, start, d), false
 }
 
-func run(ctx context.Context, args []string, d deps) int {
-	cfg, explicit, err := parseFlagsWithExplicit(args, d.stderr)
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		fmt.Fprint(d.stderr, i18n.Tf("cli.err.params", err))
-		return 2
-	}
-	code, _ := runWithAppConfig(ctx, cfg, explicit, appcfg.Default().Normalize(), d)
-	return code
-}
-
 func shouldHideConsole(args []string) bool {
 	for _, a := range args {
 		if a == "--tray" || a == "-tray" || strings.HasPrefix(a, "--elevated-") || strings.HasPrefix(a, "-elevated-") {
@@ -626,8 +658,12 @@ func shouldHideConsole(args []string) bool {
 	return false
 }
 
+func shouldCleanupOldBinary(cfg config) bool {
+	return !isReadOnlyMode(cfg) && !cfg.Tray
+}
+
 func cleanupOldBinaryIfNeeded(cfg config) {
-	if cfg.DryRun || cfg.Version {
+	if !shouldCleanupOldBinary(cfg) {
 		return
 	}
 	if exe, exeErr := resolveExecutablePath(); exeErr == nil {
@@ -635,14 +671,10 @@ func cleanupOldBinaryIfNeeded(cfg config) {
 	}
 }
 
-func main() {
-	flyout.EnableDPIAwareness()
-	if shouldHideConsole(os.Args[1:]) {
-		tray.HideConsoleWindow()
-	}
-	restoreConsole := ui.InitConsole()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	cfg, explicit, err := parseFlagsRaw(os.Args[1:], os.Stderr)
+func parseCLIOrExit(args []string, stop func(), restoreConsole func()) (config, map[string]bool) {
+	explicitDataDir, _ := extractFlagValue(args, "data-dir")
+	i18n.Set(detectInitialLang(args, appcfg.ResolveDataDir(explicitDataDir, false)))
+	cfg, explicit, err := parseFlagsRaw(args, os.Stderr)
 	if err != nil {
 		stop()
 		restoreConsole()
@@ -652,21 +684,34 @@ func main() {
 		fmt.Fprint(os.Stderr, i18n.Tf("cli.err.params", err))
 		os.Exit(2)
 	}
+	return cfg, explicit
+}
+
+func main() {
+	_ = winutil.EnableSafeDLLSearch()
+	flyout.EnableDPIAwareness()
+	if shouldHideConsole(os.Args[1:]) {
+		tray.HideConsoleWindow()
+	}
+	restoreConsole := ui.InitConsole()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	cfg, explicit := parseCLIOrExit(os.Args[1:], stop, restoreConsole)
 	if handled, code := dispatchElevated(cfg); handled {
 		stop()
 		restoreConsole()
 		os.Exit(code)
 	}
 	cleanupOldBinaryIfNeeded(cfg)
-	allowCreate := !isReadOnlyMode(cfg) && hasActionFlag(cfg)
-	dataDir := appcfg.ResolveDataDir(cfg.DataDir, allowCreate)
+	allowFallback := !isReadOnlyMode(cfg)
+	allowCreate := allowFallback && hasActionFlag(cfg)
+	dataDir := appcfg.ResolveDataDir(cfg.DataDir, allowFallback)
 	appCfg, loadErr := appcfg.Load(filepath.Join(dataDir, configFileName), allowCreate)
 	i18n.Set(resolveActiveLang(cfg, explicit, appCfg))
 	if loadErr != nil {
 		fmt.Fprint(os.Stderr, i18n.Tf("cli.err.config_warn", loadErr))
 	}
 	cfg = applyAppConfigDefaults(cfg, explicit, appCfg)
-	if err := validateConfig(cfg); err != nil {
+	if err := validateMinPass(cfg); err != nil {
 		stop()
 		restoreConsole()
 		fmt.Fprint(os.Stderr, i18n.Tf("cli.err.params", err))
@@ -675,10 +720,10 @@ func main() {
 	d := defaultDepsWithConfig(cfg, appCfg, dataDir, loadErr)
 	d.explicitLang = explicit["lang"]
 	code, skipPause := runWithAppConfig(ctx, cfg, explicit, appCfg, d)
-	if !skipPause {
+	stop()
+	if !skipPause && ctx.Err() == nil {
 		maybePauseOnExit(d, cfg)
 	}
-	stop()
 	restoreConsole()
 	os.Exit(code)
 }

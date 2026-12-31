@@ -6,16 +6,18 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 var (
-	modGdiplus = syscall.NewLazyDLL("gdiplus.dll")
+	modGdiplus = windows.NewLazySystemDLL("gdiplus.dll")
 
 	procGdiplusStartup                = modGdiplus.NewProc("GdiplusStartup")
-	procGdiplusShutdown               = modGdiplus.NewProc("GdiplusShutdown")
 	procGdipCreateFromHDC             = modGdiplus.NewProc("GdipCreateFromHDC")
 	procGdipDeleteGraphics            = modGdiplus.NewProc("GdipDeleteGraphics")
 	procGdipSetSmoothingMode          = modGdiplus.NewProc("GdipSetSmoothingMode")
@@ -45,8 +47,6 @@ var (
 	procGdipDrawEllipse               = modGdiplus.NewProc("GdipDrawEllipse")
 	procGdipFillEllipse               = modGdiplus.NewProc("GdipFillEllipse")
 	procGdipDrawArc                   = modGdiplus.NewProc("GdipDrawArc")
-	procGdipDrawBezier                = modGdiplus.NewProc("GdipDrawBezier")
-	procGdipDrawPolygon               = modGdiplus.NewProc("GdipDrawPolygon")
 	procGdipFillPolygon               = modGdiplus.NewProc("GdipFillPolygon")
 	procGdipCreateFontFamilyFromName  = modGdiplus.NewProc("GdipCreateFontFamilyFromName")
 	procGdipGetGenericSansSerifFamily = modGdiplus.NewProc("GdipGetGenericFontFamilySansSerif")
@@ -85,7 +85,6 @@ const (
 	gpLineCapRound                  = 2
 	gpDashCapRound                  = 2
 	gpLineJoinRound                 = 2
-	gpDashStyleSolid                = 0
 	gpDashStyleDash                 = 1
 	gpFontStyleRegular              = 0
 	gpFontStyleBold                 = 1
@@ -618,7 +617,7 @@ func (gp *gpGraphics) drawTextInternal(text string, r Rect, size float32, weight
 		return
 	}
 	defer procGdipDeleteBrush.Call(b)
-	u16, err := syscall.UTF16FromString(text)
+	u16, err := syscall.UTF16FromString(strings.ReplaceAll(text, "\x00", ""))
 	if err != nil || len(u16) <= 1 {
 		return
 	}
@@ -638,7 +637,7 @@ func (gp *gpGraphics) measureTextWidth(text string, size float32, weight int) fl
 	if font == 0 || sf == 0 {
 		return 0
 	}
-	u16, err := syscall.UTF16FromString(text)
+	u16, err := syscall.UTF16FromString(strings.ReplaceAll(text, "\x00", ""))
 	if err != nil || len(u16) <= 1 {
 		return 0
 	}

@@ -16,9 +16,6 @@ func TestUnsupportedOnNonWindows(t *testing.T) {
 	if schtasksPath() != "" {
 		t.Error("schtasksPath() must be empty on non-Windows")
 	}
-	if got := decodeOEM([]byte("hi")); got != "hi" {
-		t.Errorf("decodeOEM = %q", got)
-	}
 	if _, err := defaultRunner(context.Background(), "schtasks"); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("defaultRunner = %v; want ErrUnsupported", err)
 	}

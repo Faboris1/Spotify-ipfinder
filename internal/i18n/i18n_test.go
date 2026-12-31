@@ -176,6 +176,7 @@ func TestV23UpdateAndQuickCheckKeys(t *testing.T) {
 		"flyout.update.title",
 		"flyout.update.subtitle",
 		"flyout.update.btn",
+		"flyout.update.checking",
 		"flyout.update.downloading",
 		"flyout.update.verifying",
 		"flyout.update.installing",
@@ -184,12 +185,12 @@ func TestV23UpdateAndQuickCheckKeys(t *testing.T) {
 		"flyout.hero.cover_fallback",
 		"tray.toggle_auto_update",
 		"tray.install_update",
+		"tray.install_update_busy",
 		"watchdog.event_quick_ok",
 		"watchdog.event_quick_fail",
 		"watchdog.event_cover_fallback",
 		"cli.tray.notify_update_installing",
 		"cli.tray.notify_update_install_e",
-		"cli.err.flag_elevated_update",
 	}
 	for _, k := range keys {
 		if _, ok := messagesRU[k]; !ok {

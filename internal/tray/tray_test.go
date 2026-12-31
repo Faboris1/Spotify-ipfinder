@@ -245,6 +245,25 @@ func TestBuildMenuSpecFull(t *testing.T) {
 	}
 }
 
+func TestBuildMenuSpecInstallUpdateBusyStates(t *testing.T) {
+	for _, st := range []string{"checking", "downloading", "verifying", "installing", "restarting"} {
+		menu := BuildMenuSpec(StateSnapshot{
+			LatestReleaseTag: "v2.4.0",
+			UpdateState:      st,
+		})
+		upd, ok := findItemByID(menu, CmdInstallUpdate)
+		if !ok {
+			t.Fatalf("state %q: CmdInstallUpdate missing", st)
+		}
+		if upd.Enabled {
+			t.Errorf("state %q: CmdInstallUpdate should be disabled while busy, got %+v", st, upd)
+		}
+		if !strings.Contains(upd.Label, "v2.4.0") {
+			t.Errorf("state %q: expected tag in busy label, got %q", st, upd.Label)
+		}
+	}
+}
+
 func TestBuildMenuSpecEmptyAndAdmin(t *testing.T) {
 	menu := BuildMenuSpec(StateSnapshot{
 		WatchdogEnabled: true,

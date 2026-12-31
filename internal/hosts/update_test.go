@@ -18,9 +18,10 @@ func writeTestHosts(t *testing.T, content string) string {
 	return p
 }
 
-func TestAlreadyMatches(t *testing.T) {
+func TestAlreadyMatchesManaged_Semantics(t *testing.T) {
 	t.Parallel()
 	domains := []string{"Spotify.com", "api.spotify.com"}
+	block := func(inner string) string { return BeginMarker + "\n" + inner + EndMarker + "\n" }
 	tests := []struct {
 		name    string
 		content string
@@ -29,25 +30,27 @@ func TestAlreadyMatches(t *testing.T) {
 		want    bool
 	}{
 		{"all match", "\xef\xbb\xbf127.0.0.1 localhost\r\n# BEGIN Spotify-ipfinder\r\n" + testSpotifyIP + " spotify.com API.spotify.com\r\n# END Spotify-ipfinder\r\n", testSpotifyIP, domains, true},
-		{"first occurrence wins", testSpotifyIP + " spotify.com\n1.2.3.4 spotify.com api.spotify.com\n", testSpotifyIP, domains, false},
-		{"first occurrence is sinkhole", "0.0.0.0 spotify.com\n" + testSpotifyIP + " spotify.com api.spotify.com\n", testSpotifyIP, domains, false},
-		{"missing domain", testSpotifyIP + " spotify.com\n", testSpotifyIP, domains, false},
-		{"comment ignored", "# " + testSpotifyIP + " spotify.com api.spotify.com\n", testSpotifyIP, domains, false},
-		{"bad line ignored", "garbage line here\nsingle\n" + testSpotifyIP + " spotify.com api.spotify.com # c\n", testSpotifyIP, domains, true},
-		{"mapped ipv6", "::ffff:" + testSpotifyIP + " spotify.com api.spotify.com\n", testSpotifyIP, domains, true},
-		{"bad ip", testSpotifyIP + " spotify.com\n", "nope", domains, false},
-		{"no domains", testSpotifyIP + " spotify.com\n", testSpotifyIP, nil, false},
+		{"unmanaged lines without block do not match", testSpotifyIP + " spotify.com api.spotify.com\n", testSpotifyIP, domains, false},
+		{"first occurrence wins", block(testSpotifyIP + " spotify.com\n1.2.3.4 spotify.com api.spotify.com\n"), testSpotifyIP, domains, false},
+		{"first occurrence is sinkhole outside matching block", "0.0.0.0 spotify.com\n" + block(testSpotifyIP+" spotify.com api.spotify.com\n"), testSpotifyIP, domains, true},
+		{"missing domain", block(testSpotifyIP + " spotify.com\n"), testSpotifyIP, domains, false},
+		{"extra stale domain in block", block(testSpotifyIP + " spotify.com api.spotify.com misc.scdn.co\n"), testSpotifyIP, domains, false},
+		{"comment ignored", block("# " + testSpotifyIP + " spotify.com api.spotify.com\n"), testSpotifyIP, domains, false},
+		{"bad line ignored", "garbage line here\nsingle\n" + block(testSpotifyIP+" spotify.com api.spotify.com # c\n"), testSpotifyIP, domains, true},
+		{"mapped ipv6", block("::ffff:" + testSpotifyIP + " spotify.com api.spotify.com\n"), testSpotifyIP, domains, true},
+		{"bad ip", block(testSpotifyIP + " spotify.com\n"), "nope", domains, false},
+		{"no domains", block(testSpotifyIP + " spotify.com\n"), testSpotifyIP, nil, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			p := writeTestHosts(t, tt.content)
-			if got := AlreadyMatches(p, tt.ip, tt.domains); got != tt.want {
-				t.Fatalf("AlreadyMatches = %v; want %v", got, tt.want)
+			if got := AlreadyMatchesManaged(p, tt.ip, tt.domains, nil); got != tt.want {
+				t.Fatalf("AlreadyMatchesManaged = %v; want %v", got, tt.want)
 			}
 		})
 	}
-	if AlreadyMatches(filepath.Join(t.TempDir(), "missing"), testSpotifyIP, domains) {
+	if AlreadyMatchesManaged(filepath.Join(t.TempDir(), "missing"), testSpotifyIP, domains, nil) {
 		t.Fatal("missing hosts must not match")
 	}
 }
@@ -91,7 +94,8 @@ func TestAlreadyMatchesManaged(t *testing.T) {
 
 func TestUpdateWithOptions_SkipsWhenAlreadyMatches(t *testing.T) {
 	t.Parallel()
-	hp := writeTestHosts(t, "127.0.0.1 localhost\n"+testSpotifyIP+" spotify.com\n")
+	orig := "127.0.0.1 localhost\n" + BeginMarker + "\n" + testSpotifyIP + " spotify.com\n" + EndMarker + "\n"
+	hp := writeTestHosts(t, orig)
 	backupDir := filepath.Join(t.TempDir(), "bk")
 	changed, err := UpdateWithOptions(hp, backupDir, testSpotifyIP, []string{"spotify.com"}, []string{"spotify.com"}, 5, false)
 	if err != nil || changed {
@@ -101,7 +105,7 @@ func TestUpdateWithOptions_SkipsWhenAlreadyMatches(t *testing.T) {
 		t.Fatalf("backup dir must not be created on no-op: %v", err)
 	}
 	data, _ := os.ReadFile(hp)
-	if string(data) != "127.0.0.1 localhost\n"+testSpotifyIP+" spotify.com\n" {
+	if string(data) != orig {
 		t.Fatalf("hosts modified: %q", data)
 	}
 }
@@ -167,9 +171,9 @@ func TestUpdateWithOptions_Errors(t *testing.T) {
 	}
 }
 
-func TestBuildUpdatedHosts_BOMOnlyFile(t *testing.T) {
+func TestBuildUpdatedHostsMap_BOMOnlyFile(t *testing.T) {
 	t.Parallel()
-	out, err := buildUpdatedHosts([]byte("\xef\xbb\xbf"), testSpotifyIP, []string{"a.com"}, nil)
+	out, err := buildUpdatedHostsMap([]byte("\xef\xbb\xbf"), testSpotifyIP, []string{"a.com"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

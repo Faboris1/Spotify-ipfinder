@@ -9,13 +9,17 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	appcfg "github.com/Faboris1/Spotify-ipfinder/internal/config"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
+	"github.com/Faboris1/Spotify-ipfinder/internal/updater"
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
 )
 
@@ -140,13 +144,32 @@ func TestRotatingLogSanitizesAndPreservesOnRenameFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	lg2.Printf("additional line that exceeds maxSize without losing original")
+	lg2.mu.Lock()
+	retryAfter := lg2.rotateRetryAfter
+	lg2.mu.Unlock()
+	if retryAfter.IsZero() {
+		t.Fatal("expected rotation retry backoff to be set after failed rotation")
+	}
+	lg2.Printf("second oversized line during backoff still appends without thrash")
 	lg2.Close()
 	after, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(after), "hello") || !strings.Contains(string(after), "additional line") {
+	if !strings.Contains(string(after), "hello") || !strings.Contains(string(after), "additional line") || !strings.Contains(string(after), "second oversized line") {
 		t.Fatalf("rename failure must preserve existing log and append, got %q", string(after))
+	}
+
+	// openTrayLogger reports open failure to stderr.
+	var errOut bytes.Buffer
+	badLogPath := filepath.Join(dir, "blocked-dir")
+	if err := os.MkdirAll(badLogPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	badLg, closeBad := openTrayLogger(config{}, badLogPath, nil, &errOut)
+	closeBad()
+	if badLg != nil || errOut.Len() == 0 {
+		t.Fatalf("expected nil logger and stderr message on open failure, lg=%v stderr=%q", badLg, errOut.String())
 	}
 
 	// Normal rotation moves current log to .1 and opens a fresh file with O_EXCL.
@@ -184,21 +207,199 @@ func TestTrayAdapterSpawnShutdownCheckUpdateAndConfigOverlay(t *testing.T) {
 
 	var opened string
 	d.openTarget = func(target string) error { opened = target; return nil }
+	var checkCalls atomic.Int32
 	d.checkUpdate = func(context.Context) (watchdog.UpdateInfo, error) {
+		checkCalls.Add(1)
 		return watchdog.UpdateInfo{LatestTag: "v9.9.9", ReleaseURL: "https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v9.9.9", Available: true}, nil
 	}
-	svc := newWatchdogService(cfg, appCfg, d, nil, nil, nil)
+	var svcNotifies atomic.Int32
+	svc := newWatchdogService(cfg, appCfg, d, nil, func(string, string) { svcNotifies.Add(1) }, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	a := &trayAdapter{ctx: ctx, cancel: cancel, cfg: cfg, appCfg: appCfg, svc: svc, d: d}
-	_, _ = svc.CheckForUpdate(ctx)
+	logPath := logFilePath(t.TempDir())
+	lg, err := openRotatingLog(logPath, maxLogBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lg.Close()
+	a := &trayAdapter{ctx: ctx, cancel: cancel, cfg: cfg, appCfg: appCfg, svc: svc, log: lg, d: d}
+	_, _ = svc.CheckForUpdate(ctx, false)
+	a.setUpdateStatus("error", 0, "stale failure")
 	a.CheckUpdate()
 	a.closeAndWait()
-	if opened != "https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v9.9.9" {
-		t.Fatalf("expected CheckUpdate to open release URL, got %q", opened)
+	if opened != "" {
+		t.Fatalf("CheckUpdate must not open browser fallback, opened %q", opened)
+	}
+	if checkCalls.Load() != 2 {
+		t.Fatalf("expected fresh CheckUpdate call (2 total), got %d", checkCalls.Load())
+	}
+	if svcNotifies.Load() != 0 {
+		t.Fatalf("manual CheckUpdate must pass notify=false to svc to avoid double-notify, got %d", svcNotifies.Load())
+	}
+	if st, _, errMsg := a.updateStatus(); st != "" || errMsg != "" {
+		t.Fatalf("expected prior update error cleared after CheckUpdate, got state=%q err=%q", st, errMsg)
 	}
 	if a.spawn(func() { t.Fatal("spawn after closeAndWait must not run") }) {
 		t.Fatal("spawn returned true after closeAndWait")
+	}
+
+	// Verify panic recovery in trayAdapter.spawn logs panic without crashing process.
+	ctxP, cancelP := context.WithCancel(context.Background())
+	defer cancelP()
+	ap := &trayAdapter{ctx: ctxP, cancel: cancelP, cfg: cfg, svc: svc, log: lg, d: d}
+	ap.spawn(func() { panic("boom-worker") })
+	ap.closeAndWait()
+	lg.Close()
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil || !strings.Contains(string(logBytes), "boom-worker") {
+		t.Fatalf("expected recovered panic logged, err=%v content=%q", err, string(logBytes))
+	}
+}
+
+func TestTrayRuntimeFixesQuitContextAutostartAndElevate(t *testing.T) {
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
+	i18n.Set(i18n.LangEN)
+
+	// Runtime #3: Quit() cancels parent trayCtx even before ctrl is set.
+	d, _, _ := newTestDeps(t)
+	trayCtx, cancel := context.WithCancel(context.Background())
+	appCfg := appcfg.Default().Normalize()
+	appCfg.AutoUpdateCheck = false
+	adapter, wd := initTrayAdapter(trayCtx, cancel, config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, nil, appCfg, "", nil, d)
+	if adapter.releaseChecker == nil {
+		t.Fatal("expected initTrayAdapter to wire ReleaseChecker when d.checkUpdate == nil")
+	}
+	adapter.Quit()
+	if trayCtx.Err() == nil {
+		t.Fatal("expected Quit() with nil ctrl to cancel parent trayCtx")
+	}
+	wd.Stop()
+	adapter.closeAndWait()
+
+	// Runtime #11: startup queryAutostart respects autostartBusy guard.
+	d2, _, _ := newTestDeps(t)
+	var queryCalls atomic.Int32
+	d2.autostartQuery = func(context.Context) (bool, error) {
+		queryCalls.Add(1)
+		return true, nil
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	a2, wd2 := initTrayAdapter(ctx2, cancel2, config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, nil, appCfg, "", nil, d2)
+	a2.autostartBusy.Store(true)
+	startTrayBackground(ctx2, a2, wd2, nil)
+	cancel2()
+	wd2.Stop()
+	a2.closeAndWait()
+	if queryCalls.Load() != 0 {
+		t.Fatalf("expected startup queryAutostart skipped while autostartBusy, got %d calls", queryCalls.Load())
+	}
+
+	// Runtime #20: Elevate logs error and ignores ErrUACCancelled without notifying.
+	d3, _, _ := newTestDeps(t)
+	d3.relaunchWithArgs = func([]string) error { return elevate.ErrUACCancelled }
+	logPath := logFilePath(t.TempDir())
+	lg, err := openRotatingLog(logPath, maxLogBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	defer cancel3()
+	svc3 := newWatchdogService(config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, appCfg, d3, nil, nil, nil)
+	a3 := &trayAdapter{ctx: ctx3, cancel: cancel3, cfg: config{Tray: true}, svc: svc3, log: lg, d: d3}
+	a3.Elevate()
+	a3.closeAndWait()
+	lg.Close()
+	data, _ := os.ReadFile(logPath)
+	if strings.Contains(string(data), "notify:") {
+		t.Fatalf("Elevate must not notify on ErrUACCancelled, log=%q", string(data))
+	}
+
+	// Manual CheckUpdate rate-limit message + checkUpdateBusy guard.
+	d4, _, _ := newTestDeps(t)
+	gate := make(chan struct{})
+	var mu sync.Mutex
+	var checkErr error = &updater.RateLimitError{StatusCode: 429, RetryAfter: 20 * time.Minute}
+	var calls atomic.Int32
+	d4.checkUpdate = func(context.Context) (watchdog.UpdateInfo, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			<-gate
+		}
+		mu.Lock()
+		e := checkErr
+		mu.Unlock()
+		return watchdog.UpdateInfo{}, e
+	}
+	logPath4 := logFilePath(t.TempDir())
+	lg4, _ := openRotatingLog(logPath4, maxLogBytes)
+	ctx4, cancel4 := context.WithCancel(context.Background())
+	defer cancel4()
+	svc4 := newWatchdogService(config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, appCfg, d4, nil, nil, nil)
+	a4 := &trayAdapter{ctx: ctx4, cancel: cancel4, cfg: config{DryRun: true}, svc: svc4, log: lg4, d: d4}
+	a4.CheckUpdate()
+	a4.CheckUpdate()
+	close(gate)
+	a4.closeAndWait()
+	if calls.Load() != 1 {
+		t.Fatalf("expected checkUpdateBusy to drop overlapping click, got %d calls", calls.Load())
+	}
+	wantMsg := i18n.T("cli.tray.notify_update_rate_limit")
+	var recordedErr bool
+	for _, ev := range a4.svc.Snapshot().Events {
+		if ev.Level == "err" && strings.Contains(ev.Message, wantMsg) {
+			recordedErr = true
+			break
+		}
+	}
+	if !recordedErr {
+		t.Fatalf("expected CheckUpdate error recorded in Activity events (want %q), got %+v", wantMsg, a4.svc.Snapshot().Events)
+	}
+	lg4.Close()
+	data4, _ := os.ReadFile(logPath4)
+	if !strings.Contains(string(data4), wantMsg) {
+		t.Fatalf("expected rate-limit notification in log, got %q", string(data4))
+	}
+	if got := formatUpdateCheckError(updater.ErrReleaseAssetPending); got != i18n.T("cli.tray.notify_update_pending") {
+		t.Fatalf("formatUpdateCheckError(pending) = %q, want %q", got, i18n.T("cli.tray.notify_update_pending"))
+	}
+
+	// Runtime #13: notify skipped on cancelled ctx; ScanNow & PickIP avoid duplicate notifications.
+	d5, _, _ := newTestDeps(t)
+	logPath5 := logFilePath(t.TempDir())
+	lg5, err := openRotatingLog(logPath5, maxLogBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx5, cancel5 := context.WithCancel(context.Background())
+	cancel5()
+	svc5 := newWatchdogService(config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, appCfg, d5, nil, nil, nil)
+	a5 := &trayAdapter{ctx: ctx5, cancel: cancel5, cfg: config{DryRun: true}, svc: svc5, log: lg5, d: d5}
+	a5.notify("title", "must-not-appear")
+	lg5.Close()
+	data5, _ := os.ReadFile(logPath5)
+	if strings.Contains(string(data5), "must-not-appear") {
+		t.Fatalf("notify must skip when ctx cancelled, log=%q", string(data5))
+	}
+
+	// defaultRunElevatedUpdate uses 3m timeout and --elevated-update flag.
+	d6, _, _ := newTestDeps(t)
+	var gotArgs []string
+	var gotTimeout time.Duration
+	d6.runElevatedWaitCtx = func(_ context.Context, args []string, timeout time.Duration) (int, error) {
+		gotArgs = slices.Clone(args)
+		gotTimeout = timeout
+		return 0, elevate.ErrUACCancelled
+	}
+	fn := defaultRunElevatedUpdate(d6)
+	_, err = fn(context.Background(), elevate.ElevatedUpdateRequest{
+		TargetExe:   `C:\Program Files\Spotify-ipfinder\Spotify-ipfinder.exe`,
+		ExpectedTag: "v2.4.0",
+		CurrentVer:  "v2.3.1",
+		Lang:        "en",
+	})
+	if !errors.Is(err, elevate.ErrUACCancelled) || gotTimeout != 3*time.Minute || !slices.Contains(gotArgs, "--elevated-update") {
+		t.Fatalf("defaultRunElevatedUpdate unexpected: err=%v timeout=%v args=%v", err, gotTimeout, gotArgs)
 	}
 }
 
@@ -259,9 +460,13 @@ func TestStrictPickStatusNoopAndMinPassPostConfig(t *testing.T) {
 		if err := validateMinPass(merged); err != nil {
 			t.Fatalf("expected valid min-pass 20 with config extra_cdn=true: %v", err)
 		}
-		bad := applyAppConfigDefaults(config{Apply: true}, map[string]bool{}, appcfg.Config{Concurrency: 32, TimeoutSec: 4, MinPassedDomains: 99, KeepBackups: 20})
-		if err := validateMinPass(bad); err == nil {
-			t.Fatal("expected min_passed_domains=99 to fail validateMinPass")
+		clamped := applyAppConfigDefaults(config{Apply: true}, map[string]bool{}, appcfg.Config{Concurrency: 32, TimeoutSec: 4, MinPassedDomains: 99, KeepBackups: 20})
+		if clamped.MinPass != 18 {
+			t.Fatalf("expected non-explicit min_passed_domains=99 clamped to 18, got %d", clamped.MinPass)
+		}
+		badExplicit := applyAppConfigDefaults(config{Apply: true, MinPass: 99}, map[string]bool{"min-pass": true}, appcfg.Config{Concurrency: 32, TimeoutSec: 4, MinPassedDomains: 9, KeepBackups: 20})
+		if err := validateMinPass(badExplicit); err == nil {
+			t.Fatal("expected explicit --min-pass=99 to fail validateMinPass")
 		}
 	})
 
@@ -301,7 +506,8 @@ func TestTrayHelpersAndElevatedDefaults(t *testing.T) {
 
 	dir := t.TempDir()
 	logPath := logFilePath(dir)
-	lg, closeLog := openTrayLogger(config{}, logPath, errors.New("bad cfg"))
+	var logErrBuf bytes.Buffer
+	lg, closeLog := openTrayLogger(config{}, logPath, errors.New("bad cfg"), &logErrBuf)
 	if lg == nil {
 		t.Fatal("expected logger")
 	}
@@ -321,15 +527,16 @@ func TestTrayHelpersAndElevatedDefaults(t *testing.T) {
 
 	appCfg := appcfg.Default().Normalize()
 	appCfg.AutoUpdateCheck = false
-	adapter, wd := initTrayAdapter(context.Background(), config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, nil, appCfg, logPath, nil, d)
-	startTrayBackground(adapter.ctx, adapter, wd, nil)
+	ctxBg, cancelBg := context.WithCancel(context.Background())
+	adapter, wd := initTrayAdapter(ctxBg, cancelBg, config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, nil, appCfg, logPath, nil, d)
+	startTrayBackground(ctxBg, adapter, wd, nil)
 	adapter.OpenDataDir()
 	adapter.OpenLog()
 	adapter.RestartSpotify()
 	adapter.RemoveHosts()
 	adapter.RestoreHosts()
 	adapter.setController(nil)
-	adapter.cancel()
+	cancelBg()
 	wd.Stop()
 	adapter.closeAndWait()
 	if !adapter.autostart.Load() {
@@ -361,5 +568,107 @@ func TestTrayHelpersAndElevatedDefaults(t *testing.T) {
 	badEd.ensureProtectedDir = func(string) error { return errors.New("acl fail") }
 	if _, err := prepareProtectedBackupDir(badEd); err == nil {
 		t.Fatal("expected ensureProtectedDir error")
+	}
+}
+
+func TestConfigDefaultsDoNotBrickCLIModes(t *testing.T) {
+	appCfg := appcfg.Default().Normalize()
+	appCfg.PruneDead = true
+	appCfg.ExtraCDN = true
+	appCfg.MinPassedDomains = 99
+
+	for _, args := range [][]string{
+		{"--tray"},
+		{"--watch"},
+		{"--doctor"},
+		{"--status"},
+		{"--check"},
+		{"--restore"},
+		{"--remove"},
+		{"--pick", "1.1.1.1"},
+		{"--autostart", "install"},
+		{"--version"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			cfg, explicit, err := parseFlagsRaw(args, &bytes.Buffer{})
+			if err != nil {
+				t.Fatalf("parseFlagsRaw(%v): %v", args, err)
+			}
+			merged := applyAppConfigDefaults(cfg, explicit, appCfg)
+			if err := validateConfig(merged); err != nil {
+				t.Fatalf("config defaults bricked %v: %v (merged=%+v)", args, err, merged)
+			}
+		})
+	}
+
+	// buildForwardArgs must drop incompatible flags for non-apply modes.
+	fullCfg := config{
+		ExtraCDN:    true,
+		Prune:       true,
+		Concurrency: defaultConcurrency,
+		Timeout:     defaultTimeout,
+		MinPass:     defaultMinPass,
+		DataDir:     `C:\data`,
+	}
+	if got := buildForwardArgs(fullCfg, nil, "--restore"); slices.Contains(got, "--prune") || slices.Contains(got, "--extra-cdn") {
+		t.Fatalf("restore forward args must omit --prune/--extra-cdn: %v", got)
+	}
+	if got := buildForwardArgs(fullCfg, nil, "--remove"); slices.Contains(got, "--prune") || slices.Contains(got, "--extra-cdn") {
+		t.Fatalf("remove forward args must omit --prune/--extra-cdn: %v", got)
+	}
+	if got := buildForwardArgs(fullCfg, nil, "--pick 1.1.1.1"); slices.Contains(got, "--prune") {
+		t.Fatalf("pick forward args must omit --prune: %v", got)
+	}
+	if got := buildForwardArgs(fullCfg, nil, "--tray"); slices.Contains(got, "--prune") {
+		t.Fatalf("tray forward args must omit --prune: %v", got)
+	}
+}
+
+func TestElevatedCustomHostsPathRejected(t *testing.T) {
+	d, _, stderr := newTestDeps(t)
+	d.isAdmin = func() bool { return true }
+	d.allowCustomHostsPath = false
+	cfg := config{Restore: true, HostsPath: filepath.Join(t.TempDir(), "evil-hosts"), Concurrency: defaultConcurrency, Timeout: defaultTimeout, MinPass: defaultMinPass}
+	code, _ := runWithAppConfig(context.Background(), cfg, nil, appcfg.Default().Normalize(), d)
+	if code != 2 || !strings.Contains(stderr.String(), "hosts-path") {
+		t.Fatalf("expected elevated custom --hosts-path rejection (code 2), got code=%d stderr=%q", code, stderr.String())
+	}
+}
+
+func TestPreResolveLangAndShouldCleanupOldBinary(t *testing.T) {
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
+	i18n.Set(i18n.LangRU)
+	if got := detectInitialLang([]string{"--lang", "en", "--help"}, t.TempDir()); got != i18n.LangEN {
+		t.Fatalf("detectInitialLang(--lang en) = %q; want en", got)
+	}
+	if got := detectInitialLang([]string{"--lang=en"}, t.TempDir()); got != i18n.LangEN {
+		t.Fatalf("detectInitialLang(--lang=en) = %q; want en", got)
+	}
+	dir := t.TempDir()
+	cfg := appcfg.Default().Normalize()
+	cfg.Language = "en"
+	if err := appcfg.Save(filepath.Join(dir, configFileName), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectInitialLang(nil, dir); got != i18n.LangEN {
+		t.Fatalf("detectInitialLang(saved en) = %q; want en", got)
+	}
+
+	for _, tc := range []struct {
+		name string
+		cfg  config
+		want bool
+	}{
+		{"check", config{Check: true}, false},
+		{"status", config{Status: true}, false},
+		{"doctor", config{Doctor: true}, false},
+		{"version", config{Version: true}, false},
+		{"dry-run", config{DryRun: true}, false},
+		{"tray", config{Tray: true}, false},
+		{"apply", config{Apply: true}, true},
+	} {
+		if got := shouldCleanupOldBinary(tc.cfg); got != tc.want {
+			t.Errorf("shouldCleanupOldBinary(%s) = %v; want %v", tc.name, got, tc.want)
+		}
 	}
 }

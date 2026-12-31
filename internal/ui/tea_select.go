@@ -15,6 +15,8 @@ type selectModel struct {
 	rows         []TableRow
 	totalDomains int
 	cursor       int
+	offset       int
+	height       int
 	selected     int
 	done         bool
 	cancelled    bool
@@ -31,7 +33,41 @@ func newSelectModel(t Theme, rows []TableRow, totalDomains int) selectModel {
 
 func (m selectModel) Init() tea.Cmd { return nil }
 
+func (m selectModel) maxVisibleRows() int {
+	if m.height <= 0 {
+		return len(m.rows)
+	}
+	// Reserve header, column line, separators, caption, and footer (~7 lines).
+	return max(3, m.height-7)
+}
+
+func (m *selectModel) clampOffset() {
+	vis := m.maxVisibleRows()
+	if vis <= 0 || len(m.rows) <= vis {
+		m.offset = 0
+		return
+	}
+	if m.cursor < m.offset {
+		m.offset = m.cursor
+	}
+	if m.cursor >= m.offset+vis {
+		m.offset = m.cursor - vis + 1
+	}
+	maxOff := len(m.rows) - vis
+	if m.offset > maxOff {
+		m.offset = maxOff
+	}
+	if m.offset < 0 {
+		m.offset = 0
+	}
+}
+
 func (m selectModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if ws, ok := msg.(tea.WindowSizeMsg); ok {
+		m.height = ws.Height
+		m.clampOffset()
+		return m, nil
+	}
 	km, ok := msg.(tea.KeyMsg)
 	if !ok {
 		return m, nil
@@ -41,11 +77,13 @@ func (m selectModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "up", "k":
 		if len(m.rows) > 0 {
 			m.cursor = (m.cursor - 1 + len(m.rows)) % len(m.rows)
+			m.clampOffset()
 		}
 		return m, nil
 	case "down", "j":
 		if len(m.rows) > 0 {
 			m.cursor = (m.cursor + 1) % len(m.rows)
+			m.clampOffset()
 		}
 		return m, nil
 	case "enter":
@@ -66,6 +104,7 @@ func (m selectModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if idx < len(m.rows) {
 			m.cursor = idx
 			m.selected = idx
+			m.clampOffset()
 			m.done = true
 			return m, tea.Quit
 		}
@@ -82,8 +121,16 @@ func (m selectModel) View() string {
 			sel = m.selected
 		}
 	}
+	rows := m.rows
+	if vis := m.maxVisibleRows(); vis > 0 && len(rows) > vis {
+		end := min(m.offset+vis, len(rows))
+		rows = rows[m.offset:end]
+		if sel >= 0 {
+			sel -= m.offset
+		}
+	}
 	var b strings.Builder
-	b.WriteString(FormatWorkingTable(m.theme, m.rows, m.totalDomains, sel))
+	b.WriteString(FormatWorkingTable(m.theme, rows, m.totalDomains, sel))
 	if !m.done && len(m.rows) > 0 {
 		maxKey := len(m.rows)
 		if maxKey > 9 {
@@ -101,12 +148,15 @@ func RunSelectIP(ctx context.Context, in io.Reader, out io.Writer, t Theme, rows
 	if len(rows) == 0 {
 		return 0, ErrCancelled
 	}
-	prog := tea.NewProgram(
-		newSelectModel(t, rows, totalDomains),
+	opts := []tea.ProgramOption{
 		tea.WithInput(in),
 		tea.WithOutput(out),
 		tea.WithContext(ctx),
-	)
+	}
+	if ctx != nil {
+		opts = append(opts, tea.WithoutSignalHandler())
+	}
+	prog := tea.NewProgram(newSelectModel(t, rows, totalDomains), opts...)
 	final, err := prog.Run()
 	if err != nil {
 		return 0, err

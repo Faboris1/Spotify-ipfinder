@@ -38,7 +38,7 @@ go install github.com/Faboris1/Spotify-ipfinder/cmd/Spotify-ipfinder@latest
 <summary>Build from source</summary>
 
 ```powershell
-go build -trimpath -ldflags="-s -w -X main.appVersion=2.3.1" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
+go build -trimpath -ldflags="-s -w -X main.appVersion=2.3.2" -o Spotify-ipfinder.exe ./cmd/Spotify-ipfinder
 go test ./...
 ```
 
@@ -61,7 +61,7 @@ Left-click the tray icon next to the clock to open or close the flyout panel (ar
 - **Auto-restart Spotify** bounces Spotify after a proxy IP change.
 - **Windows notifications** turns tray balloon notifications on or off.
 - **Autostart (no UAC)** registers a Windows Task Scheduler job (`/RL HIGHEST`) by copying the `.exe` to `%ProgramFiles%\Spotify-ipfinder\` and launching it with `--tray --silent` at logon.
-- **Auto-check updates** passively checks GitHub Releases for newer versions.
+- **Auto-check updates** periodically checks GitHub Releases (with ETag caching) for newer versions.
 
 Below the switches, **Remove hosts** clears only Spotify-ipfinder's entries, **Restore hosts** rolls back to `hosts.orig.backup`, and the bottom row opens the data folder, log file, manual update check, or quits the app.
 
@@ -136,7 +136,7 @@ Double-clicking opens the arrow-key menu. You can also run `--watch` for a live 
 | `--data-dir` | `""` | Custom directory for `config.json`, `ips.txt`, `backups/`, and logs |
 | `--hosts-path` | `""` | Custom path to the `hosts` file |
 | `--autostart` | `""` | Manage Task Scheduler autostart: `install` or `uninstall` |
-| `--concurrency` | `32` | Parallel probes (`>= 1`) |
+| `--concurrency` | `32` | Parallel probes (`1..128`) |
 | `--timeout` | `4s` | Per-request timeout (`> 0`) |
 | `--min-pass` | `9` | Minimum passed domains to count an IP as working (`>= 1`) |
 | `--no-color` | `false` | Disable ANSI colors and spinner animations (also respects `NO_COLOR`) |

@@ -9,19 +9,19 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
+	"github.com/Faboris1/Spotify-ipfinder/internal/netutil"
 )
 
 const (
 	defaultAPResolveURL = "https://apresolve.spotify.com/?type=dealer&type=dealer-g2&type=spclient"
 	apResolveTimeout    = 3 * time.Second
+	apResolveDialBudget = 2 * time.Second
 	maxAPResolveBytes   = 64 << 10 // 64 KB
 	maxRegionalHosts    = 8
 	maxRegionalHostLen  = 64
@@ -44,14 +44,6 @@ type apResolveResponse struct {
 	Dealer   []string `json:"dealer"`
 	DealerG2 []string `json:"dealer-g2"`
 	Spclient []string `json:"spclient"`
-}
-
-// resetRegionalCache clears the in-memory apresolve cache (used by tests).
-func resetRegionalCache() {
-	regionalMu.Lock()
-	regionalCache = nil
-	regionalExpiry = time.Time{}
-	regionalMu.Unlock()
 }
 
 // FetchRegionalDomains queries apresolve.spotify.com for dynamic regional
@@ -197,92 +189,21 @@ func regionalDomainCheck(host string) DomainCheck {
 		Path:          path,
 		Method:        http.MethodGet,
 		ExpectedCodes: []int{401},
-		Optional:      true,
 	}
 }
 
 func newSafeAPResolveClient() *http.Client {
-	dialer := &net.Dialer{Timeout: apResolveTimeout, KeepAlive: 30 * time.Second}
+	dialer := &net.Dialer{Timeout: apResolveDialBudget, KeepAlive: 30 * time.Second}
 	return &http.Client{
 		Timeout: apResolveTimeout,
 		Transport: &http.Transport{
 			Proxy:             http.ProxyFromEnvironment,
-			DialContext:       safeAPResolveDial(dialer.DialContext),
+			DialContext:       netutil.NewSafeDialContext(net.DefaultResolver.LookupNetIP, dialer.DialContext, apResolveDialBudget),
 			DisableKeepAlives: true,
 			TLSClientConfig: &tls.Config{
 				MinVersion: tls.VersionTLS12,
 			},
 		},
-		CheckRedirect: checkAPResolveRedirect,
+		CheckRedirect: netutil.CheckRedirect(nil, maxSafeRedirects),
 	}
-}
-
-func safeAPResolveDial(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-		addrs, err := resolveAPResolvePublicIPs(ctx, host)
-		if err != nil {
-			return nil, err
-		}
-		var lastErr error
-		for _, ip := range addrs {
-			conn, dialErr := dial(ctx, network, net.JoinHostPort(ip.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
-	}
-}
-
-func resolveAPResolvePublicIPs(ctx context.Context, host string) ([]netip.Addr, error) {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if !isPublicAddr(ip) {
-			return nil, fmt.Errorf("refusing non-public IP %s", ip)
-		}
-		return []netip.Addr{ip}, nil
-	}
-	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return nil, err
-	}
-	if len(addrs) == 0 {
-		return nil, fmt.Errorf("no IP addresses for %s", host)
-	}
-	for _, ip := range addrs {
-		if !isPublicAddr(ip) {
-			return nil, fmt.Errorf("refusing non-public IP %s for %s", ip, host)
-		}
-	}
-	return addrs, nil
-}
-
-func isPublicAddr(addr netip.Addr) bool {
-	if addr.Is4In6() {
-		return false
-	}
-	if addr.Is4() {
-		return iputil.IsPublicIPv4(addr)
-	}
-	return addr.Is6() && addr.IsGlobalUnicast() &&
-		!addr.IsPrivate() && !addr.IsLoopback() &&
-		!addr.IsLinkLocalUnicast() && !addr.IsLinkLocalMulticast() &&
-		!addr.IsUnspecified()
-}
-
-func checkAPResolveRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= maxSafeRedirects {
-		return fmt.Errorf("stopped after %d redirects", maxSafeRedirects)
-	}
-	if !strings.EqualFold(req.URL.Scheme, "https") || req.URL.Hostname() == "" || req.URL.User != nil {
-		return errors.New("refusing unsafe redirect")
-	}
-	if addr, err := netip.ParseAddr(req.URL.Hostname()); err == nil && !isPublicAddr(addr) {
-		return fmt.Errorf("refusing redirect to non-public IP %s", addr)
-	}
-	return nil
 }

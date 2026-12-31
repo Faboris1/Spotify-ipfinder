@@ -1,11 +1,8 @@
 package storage
 
 import (
-	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,9 +14,8 @@ import (
 )
 
 const (
-	maxIPsBytes  = 10 << 20
-	maxLineBytes = 64 << 10
-	utf8BOM      = "\xef\xbb\xbf"
+	maxIPsBytes = 10 << 20
+	utf8BOM     = "\xef\xbb\xbf"
 )
 
 // ResultEntry stores the probe outcome for a single candidate IP.
@@ -105,20 +101,6 @@ func openRegularFile(path, label string, limit int64) (*os.File, error) {
 	return f, nil
 }
 
-func readBoundedLine(r *bufio.Reader, maxLen int) (string, int, error) {
-	var buf bytes.Buffer
-	for {
-		chunk, err := r.ReadSlice('\n')
-		if buf.Len()+len(chunk) > maxLen {
-			return "", buf.Len() + len(chunk), fmt.Errorf("line exceeds maximum length of %d bytes", maxLen)
-		}
-		buf.Write(chunk)
-		if err != bufio.ErrBufferFull {
-			return buf.String(), buf.Len(), err
-		}
-	}
-}
-
 // LoadIPs reads public IPv4 addresses from path, stripping a leading UTF-8 BOM
 // and # comments, splitting on any whitespace, filtering non-public RFC ranges,
 // and deduplicating while preserving order. A missing file returns an empty
@@ -133,43 +115,12 @@ func LoadIPs(path string) ([]string, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	reader := bufio.NewReaderSize(io.LimitReader(f, maxIPsBytes+1), 4096)
-	seen := make(map[string]struct{})
-	ips := make([]string, 0)
-	totalBytes := int64(0)
-	firstLine := true
-
-	for {
-		line, n, readErr := readBoundedLine(reader, maxLineBytes)
-		totalBytes += int64(n)
-		if totalBytes > maxIPsBytes {
-			return nil, fmt.Errorf("read ips file %s: exceeds maximum allowed size (%d bytes)", path, maxIPsBytes)
-		}
-		if len(line) > 0 {
-			if firstLine {
-				line = strings.TrimPrefix(line, utf8BOM)
-				firstLine = false
-			}
-			if idx := strings.IndexByte(line, '#'); idx >= 0 {
-				line = line[:idx]
-			}
-			if fields := strings.Fields(line); len(fields) > 0 {
-				if ip, ok := parsePublicIPv4Token(fields[0]); ok {
-					if _, dup := seen[ip]; !dup {
-						seen[ip] = struct{}{}
-						ips = append(ips, ip)
-					}
-				}
-			}
-		} else if firstLine {
-			firstLine = false
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return nil, fmt.Errorf("read ips file %s: %w", path, readErr)
-		}
+	ips, err := iputil.ParseIPv4CandidatesErr(f)
+	if err != nil {
+		return nil, fmt.Errorf("read ips file %s: %w", path, err)
+	}
+	if ips == nil {
+		return []string{}, nil
 	}
 	return ips, nil
 }

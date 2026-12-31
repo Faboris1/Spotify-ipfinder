@@ -5,6 +5,8 @@ package spotify
 import (
 	"context"
 	"errors"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
 // IsRunning always returns false on non-Windows platforms.
@@ -22,5 +24,5 @@ func Restart(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return errors.New("перезапуск Spotify поддерживается только на Windows")
+	return errors.New(i18n.T("spotify.err.windows_only"))
 }

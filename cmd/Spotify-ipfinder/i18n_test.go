@@ -271,6 +271,7 @@ func TestTrayAdapterToggleLanguage(t *testing.T) {
 	a := &trayAdapter{ctx: ctx, cancel: cancel, cfg: cfg, explicit: map[string]bool{"lang": true}, svc: svc, d: d}
 
 	a.ToggleLanguage()
+	a.wg.Wait()
 	if i18n.Current() != i18n.LangEN {
 		t.Fatalf("expected EN after toggle, got %q", i18n.Current())
 	}
@@ -284,6 +285,7 @@ func TestTrayAdapterToggleLanguage(t *testing.T) {
 	defer cancel2()
 	a.ctx, a.cancel, a.closing = ctx2, cancel2, false
 	a.ToggleLanguage()
+	a.wg.Wait()
 	if i18n.Current() != i18n.LangRU {
 		t.Fatalf("expected RU after second toggle, got %q", i18n.Current())
 	}
@@ -298,6 +300,7 @@ func TestTrayAdapterToggleLanguage(t *testing.T) {
 	defer cancel3()
 	a2 := &trayAdapter{ctx: ctx3, cancel: cancel3, cfg: config{DryRun: true, Concurrency: defaultConcurrency, Timeout: defaultTimeout, MinPass: defaultMinPass}, svc: svc, d: d}
 	a2.ToggleLanguage()
+	a2.wg.Wait()
 	a2.Elevate()
 	a2.closeAndWait()
 	if !slices.Equal(forwarded, []string{"--tray", "--from-elevation-restart", "--dry-run", "--lang", "en"}) {

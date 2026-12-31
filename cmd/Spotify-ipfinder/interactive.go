@@ -190,7 +190,7 @@ func maybePickFirstRunLanguage(ctx context.Context, cfg *config, explicit map[st
 	}
 	chosen, err := picker(ctx, d.stdin, d.stdout, d.theme, appName, "v"+appVersion)
 	if err != nil {
-		if errors.Is(err, ui.ErrCancelled) {
+		if errors.Is(err, ui.ErrCancelled) || errors.Is(err, context.Canceled) {
 			return true, 0, true
 		}
 		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.menu.read_err", err))
@@ -243,7 +243,7 @@ func dispatchMenuChoice(ctx context.Context, cfg config, explicit map[string]boo
 				return true, c, false
 			}
 		}
-		return true, runApplyAction(ctx, next, nextDeps.now(), nextDeps), false
+		return true, runApplyAction(ctx, next, nextDeps.now(), nextDeps), ctx.Err() != nil
 	case "2":
 		next := cfg
 		next.Check = true
@@ -295,7 +295,7 @@ func runHomeMenuTUI(ctx context.Context, cfg config, explicit map[string]bool, a
 		info, _, _ := buildStatusInfo(d)
 		choice, err := d.runMenu(ctx, d.stdin, d.stdout, d.theme, appName, "v"+appVersion, formatHeaderStatus(info), homeMenuItems())
 		if err != nil {
-			if errors.Is(err, ui.ErrCancelled) {
+			if errors.Is(err, ui.ErrCancelled) || errors.Is(err, context.Canceled) {
 				return 0, true
 			}
 			ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.menu.read_err", err))
@@ -328,6 +328,9 @@ func runHomeMenuPlain(ctx context.Context, cfg config, explicit map[string]bool,
 		ui.RenderPrompt(d.stdout, d.theme, i18n.T("cli.menu.prompt"))
 		line, err := readLineCtx(ctx, br)
 		if err != nil && !errors.Is(err, io.EOF) {
+			if errors.Is(err, context.Canceled) {
+				return 1, true
+			}
 			ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.menu.read_err", err))
 			return 1, false
 		}

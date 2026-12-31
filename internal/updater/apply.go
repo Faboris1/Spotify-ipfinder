@@ -10,9 +10,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
-var renameFile = os.Rename
+var (
+	renameFile       = os.Rename
+	isReparsePoint   = winutil.IsReparsePoint
+	checkNoSymAncest = winutil.CheckNoSymlinkAncestors
+)
 
 // VerifyFileSHA256 verifies that path is a regular non-symlink file within
 // MaxDownloadBytes whose lowercase SHA-256 hex matches expectedHex.
@@ -126,8 +132,12 @@ func CleanupOldBinary(exePath string) {
 	if strings.TrimSpace(exePath) == "" {
 		return
 	}
-	if info, err := os.Lstat(exePath + ".old"); err == nil && info.Mode().IsRegular() {
-		_ = os.Remove(exePath + ".old")
+	oldPath := exePath + ".old"
+	if rp, err := isReparsePoint(oldPath); err != nil || rp {
+		return
+	}
+	if info, err := os.Lstat(oldPath); err == nil && info.Mode().IsRegular() {
+		_ = os.Remove(oldPath)
 	}
 }
 
@@ -155,6 +165,9 @@ func validateTargetExe(targetExe string) error {
 	if !filepath.IsAbs(targetExe) || !strings.EqualFold(filepath.Ext(targetExe), ".exe") {
 		return errors.New("target executable must be an absolute .exe path")
 	}
+	if err := checkNoSymAncest(targetExe); err != nil {
+		return fmt.Errorf("target executable path unsafe: %w", err)
+	}
 	info, err := os.Lstat(targetExe)
 	if err != nil {
 		return fmt.Errorf("stat target executable: %w", err)
@@ -166,6 +179,11 @@ func validateTargetExe(targetExe string) error {
 }
 
 func openRegularFileNoSymlink(filePath string) (*os.File, error) {
+	if rp, err := isReparsePoint(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect file: %w", err)
+	} else if rp {
+		return nil, errors.New("refusing non-regular or symlink file")
+	}
 	linfo, err := os.Lstat(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("stat file: %w", err)
@@ -189,6 +207,11 @@ func openRegularFileNoSymlink(filePath string) (*os.File, error) {
 }
 
 func removeRegularIfExists(filePath string) error {
+	if rp, err := isReparsePoint(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect backup binary: %w", err)
+	} else if rp {
+		return errors.New("refusing to remove non-regular or symlink backup binary")
+	}
 	info, err := os.Lstat(filePath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,6 +51,7 @@ func LoadResultsJSON(path string) (ResultsSnapshot, error) {
 		return ResultsSnapshot{}, fmt.Errorf("results file %s exceeds maximum allowed size (%d bytes)", path, maxResultsJSONBytes)
 	}
 
+	data = bytes.TrimPrefix(data, []byte(utf8BOM))
 	var snap ResultsSnapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return ResultsSnapshot{}, fmt.Errorf("parse results file %s: %w", path, err)

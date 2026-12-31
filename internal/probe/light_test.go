@@ -2,7 +2,9 @@ package probe
 
 import (
 	"context"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -96,12 +98,90 @@ func TestLightCheckSystemDNS(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	_, port := serverHostPort(t, srv)
-	p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv)})
-
 	checks := []domains.DomainCheck{{Host: "localhost", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200}}}
-	ok, lat := p.LightCheck(context.Background(), "", checks)
+
+	pAllowed := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
+	ok, lat := pAllowed.LightCheck(context.Background(), "", checks)
 	if !ok || lat <= 0 {
-		t.Errorf("LightCheck(ip=\"\") = (%v, %v); want (true, >0)", ok, lat)
+		t.Errorf("LightCheck(ip=\"\", AllowNonPublic=true) = (%v, %v); want (true, >0)", ok, lat)
+	}
+
+	pStrict := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv)})
+	if ok, _ := pStrict.LightCheck(context.Background(), "", checks); ok {
+		t.Error("LightCheck(ip=\"\", AllowNonPublic=false) = true; want false for loopback")
+	}
+	if ok, _ := pStrict.LightCheck(context.Background(), "", []domains.DomainCheck{{Host: "127.0.0.1", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200}}}); ok {
+		t.Error("LightCheck(ip=\"\", literal loopback) = true; want false")
+	}
+}
+
+func TestLightCheckWithOverrides(t *testing.T) {
+	primarySrv := newLocalTLSServerWithCert(t, lightHosts, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "misc.scdn.co" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		lightTestHandler(w, r)
+	})
+	primaryIP, primaryPort := serverHostPort(t, primarySrv)
+	pool := testCertPool(t, primarySrv)
+
+	p := New(Options{Port: primaryPort, Timeout: 2 * time.Second, RootCAs: pool, AllowNonPublic: true})
+	if ok, _ := p.LightCheckWithOverrides(context.Background(), primaryIP, domains.LightCheckDomains(), nil); ok {
+		t.Fatal("expected primary IP without override to fail misc.scdn.co")
+	}
+	if ok, _ := p.LightCheckWithOverrides(context.Background(), primaryIP, domains.LightCheckDomains(), map[string]string{"misc.scdn.co": ""}); ok {
+		t.Fatal("expected empty override to fall back to primary IP")
+	}
+
+	// Verify override actually directs misc.scdn.co to the override IP while other checks use primary.
+	ln, err := net.Listen("tcp4", "127.0.0.2:"+primaryPort)
+	if err == nil {
+		coverSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		coverSrv.Listener = ln
+		coverSrv.TLS = primarySrv.TLS
+		coverSrv.StartTLS()
+		t.Cleanup(coverSrv.Close)
+
+		ok, lat := p.LightCheckWithOverrides(context.Background(), primaryIP, domains.LightCheckDomains(), map[string]string{"misc.scdn.co": "127.0.0.2"})
+		if !ok || lat <= 0 {
+			t.Fatalf("LightCheckWithOverrides with cover override = (%v, %v); want (true, >0)", ok, lat)
+		}
+	} else {
+		checks := []domains.DomainCheck{{Host: "api.spotify.com", Path: "/v1/me", Method: http.MethodGet, ExpectedCodes: []int{401}}}
+		ok, lat := p.LightCheckWithOverrides(context.Background(), "198.51.100.1", checks, map[string]string{"api.spotify.com": primaryIP})
+		if !ok || lat <= 0 {
+			t.Fatalf("LightCheckWithOverrides single override = (%v, %v); want (true, >0)", ok, lat)
+		}
+	}
+
+	pStrict := New(Options{Port: primaryPort, Timeout: 2 * time.Second, RootCAs: pool})
+	if ok, _ := pStrict.LightCheckWithOverrides(context.Background(), "", []domains.DomainCheck{{Host: "misc.scdn.co", Path: "/", Method: http.MethodHead, ExpectedCodes: []int{200}}}, map[string]string{"MISC.SCDN.CO": "127.0.0.1"}); ok {
+		t.Fatal("expected non-public override to be rejected when AllowNonPublic is false")
+	}
+}
+
+func TestLookupOverrideIP(t *testing.T) {
+	ov := map[string]string{
+		"misc.scdn.co": "1.1.1.1",
+		"Empty.Host":   "   ",
+	}
+	if got := lookupOverrideIP(nil, "misc.scdn.co", "9.9.9.9"); got != "9.9.9.9" {
+		t.Errorf("nil map = %q; want 9.9.9.9", got)
+	}
+	if got := lookupOverrideIP(ov, "misc.scdn.co", "9.9.9.9"); got != "1.1.1.1" {
+		t.Errorf("exact match = %q; want 1.1.1.1", got)
+	}
+	if got := lookupOverrideIP(ov, "MISC.SCDN.CO", "9.9.9.9"); got != "1.1.1.1" {
+		t.Errorf("case-insensitive match = %q; want 1.1.1.1", got)
+	}
+	if got := lookupOverrideIP(ov, "empty.host", "9.9.9.9"); got != "9.9.9.9" {
+		t.Errorf("whitespace override = %q; want 9.9.9.9", got)
+	}
+	if got := lookupOverrideIP(ov, "api.spotify.com", "9.9.9.9"); got != "9.9.9.9" {
+		t.Errorf("missing host = %q; want 9.9.9.9", got)
 	}
 }
 

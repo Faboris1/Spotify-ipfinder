@@ -5,6 +5,36 @@ import (
 	"testing"
 )
 
+func argbToCOLORREF(argb uint32) uint32 {
+	r := (argb >> 16) & 0xFF
+	g := (argb >> 8) & 0xFF
+	b := argb & 0xFF
+	return (b << 16) | (g << 8) | r
+}
+
+func relativeLuminance(argb uint32) float64 {
+	r := linearizeChannel(float64((argb>>16)&0xFF) / 255.0)
+	g := linearizeChannel(float64((argb>>8)&0xFF) / 255.0)
+	b := linearizeChannel(float64(argb&0xFF) / 255.0)
+	return 0.2126*r + 0.7152*g + 0.0722*b
+}
+
+func linearizeChannel(c float64) float64 {
+	if c <= 0.04045 {
+		return c / 12.92
+	}
+	return math.Pow((c+0.055)/1.055, 2.4)
+}
+
+func ContrastRatio(fg, bg uint32) float64 {
+	l1 := relativeLuminance(fg)
+	l2 := relativeLuminance(bg)
+	if l1 < l2 {
+		l1, l2 = l2, l1
+	}
+	return (l1 + 0.05) / (l2 + 0.05)
+}
+
 func TestWCAGContrastPairs(t *testing.T) {
 	textPairs := []struct {
 		name string
@@ -101,10 +131,10 @@ func TestTokenHelpers(t *testing.T) {
 	if PingColor(201) != ColorWarnAmber {
 		t.Fatalf("expected slow ping color for >200ms")
 	}
-	if got := ARGBToCOLORREF(0xFF112233); got != 0x00332211 {
-		t.Fatalf("ARGBToCOLORREF = 0x%08X, want 0x00332211", got)
+	if got := argbToCOLORREF(0xFF112233); got != 0x00332211 {
+		t.Fatalf("argbToCOLORREF = 0x%08X, want 0x00332211", got)
 	}
-	if got := ARGBToCOLORREF(ColorBorderSubtle); got != ColorDWMBorderRef {
+	if got := argbToCOLORREF(ColorBorderSubtle); got != ColorDWMBorderRef {
 		t.Fatalf("border COLORREF mismatch: 0x%08X != 0x%08X", got, ColorDWMBorderRef)
 	}
 }

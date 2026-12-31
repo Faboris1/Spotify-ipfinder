@@ -8,10 +8,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
 
 	appcfg "github.com/Faboris1/Spotify-ipfinder/internal/config"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
@@ -68,7 +71,7 @@ func TestNewFlagsAndConflicts(t *testing.T) {
 	if !shouldHideConsole([]string{"--tray"}) || !shouldHideConsole([]string{"--elevated-apply", "x"}) || shouldHideConsole([]string{"--doctor"}) {
 		t.Fatal("shouldHideConsole mismatch")
 	}
-	cfg := applyAppConfigDefaults(config{Concurrency: 16}, map[string]bool{"concurrency": true}, appcfg.Config{Concurrency: 64, TimeoutSec: 7, MinPassedDomains: 12, ExtraCDN: true, PruneDead: true, KeepBackups: 15})
+	cfg := applyAppConfigDefaults(config{Apply: true, Concurrency: 16}, map[string]bool{"concurrency": true}, appcfg.Config{Concurrency: 64, TimeoutSec: 7, MinPassedDomains: 12, ExtraCDN: true, PruneDead: true, KeepBackups: 15})
 	if cfg.Concurrency != 16 || cfg.Timeout != 7*time.Second || cfg.MinPass != 12 || !cfg.ExtraCDN || !cfg.Prune || cfg.KeepBackups != 15 {
 		t.Fatalf("applyAppConfigDefaults mismatch: %+v", cfg)
 	}
@@ -371,12 +374,141 @@ func TestAttachElevatedHelpersDomainIPs(t *testing.T) {
 	if gotReq.DomainOverrides["misc.scdn.co"] != "8.8.8.8" {
 		t.Fatalf("expected cloned DomainOverrides in request, got %v", gotReq.DomainOverrides)
 	}
+	if gotReq.Lang == "" {
+		t.Fatalf("expected Lang populated in ElevatedApplyRequest, got %+v", gotReq)
+	}
 	if !strings.Contains(warned, "dns flush") {
 		t.Fatalf("expected warning surfaced, got %q", warned)
 	}
 	disableWatchdogWrites(&wd)
 	if wd.ElevatedApplyDomainIPs != nil {
 		t.Fatal("expected disableWatchdogWrites to clear ElevatedApplyDomainIPs")
+	}
+}
+
+func TestAttachElevatedHelpersRemoveAndRestore(t *testing.T) {
+	d, _, _ := newTestDeps(t)
+	var lastFlag string
+	d.runElevatedWaitCtx = func(_ context.Context, args []string, _ time.Duration) (int, error) {
+		resIdx := slices.Index(args, "--elevated-result")
+		if resIdx < 0 || resIdx+1 >= len(args) {
+			t.Fatalf("unexpected helper args: %v", args)
+		}
+		lastFlag = args[0]
+		if err := elevate.WriteJSONAtomic(args[resIdx+1], elevate.ElevatedResult{OK: true, Changed: true, Message: "warning: dns flush skipped"}); err != nil {
+			t.Fatalf("write result: %v", err)
+		}
+		return 0, nil
+	}
+	var wd watchdog.Deps
+	var warns []string
+	attachElevatedHelpers(&wd, d, appcfg.Default().Normalize(), func(msg string) { warns = append(warns, msg) })
+	if err := wd.ElevatedRemove(context.Background(), []string{"open.spotify.com"}); err != nil {
+		t.Fatalf("ElevatedRemove: %v", err)
+	}
+	if lastFlag != "--elevated-remove" {
+		t.Fatalf("expected --elevated-remove, got %q", lastFlag)
+	}
+	if err := wd.ElevatedRestore(context.Background()); err != nil {
+		t.Fatalf("ElevatedRestore: %v", err)
+	}
+	if lastFlag != "--elevated-restore" || len(warns) != 2 {
+		t.Fatalf("lastFlag=%q warns=%v", lastFlag, warns)
+	}
+}
+
+func TestValidateConfigAndDispatchElevatedAndWatchCancel(t *testing.T) {
+	if handled, code := dispatchElevated(config{}); handled || code != 0 {
+		t.Fatalf("dispatchElevated empty = (%v, %d)", handled, code)
+	}
+	if err := validateConfig(config{Concurrency: 4, Timeout: time.Second, MinPass: 9}); err != nil {
+		t.Fatalf("validateConfig valid: %v", err)
+	}
+	if err := validateConfig(config{Concurrency: 0, Timeout: time.Second, MinPass: 9}); err == nil {
+		t.Fatal("validateConfig expected error for concurrency=0")
+	}
+	if err := validateConfig(config{Concurrency: 4, Timeout: time.Second, MinPass: 99}); err == nil {
+		t.Fatal("validateConfig expected error for min-pass=99")
+	}
+
+	for _, sentinel := range []error{context.Canceled, tea.ErrProgramKilled} {
+		d, _, _ := newTestDeps(t)
+		d.runWatchUI = func(context.Context, io.Reader, io.Writer, ui.Theme, func() watchdog.Snapshot, func(string)) error {
+			return sentinel
+		}
+		if code := run(context.Background(), []string{"--watch", "--dry-run", "--no-color"}, d); code != 0 {
+			t.Fatalf("runWatch(%v) code=%d, want 0", sentinel, code)
+		}
+	}
+}
+
+func TestOverlayWatchdogConfigPreservesPruneDead(t *testing.T) {
+	appCfg := appcfg.Default().Normalize()
+	appCfg.PruneDead = true
+	got := overlayWatchdogConfig(config{Tray: true, Prune: false}, appCfg)
+	if !got.PruneDead {
+		t.Fatalf("overlayWatchdogConfig wiped appCfg.PruneDead when cfg.Prune=false: %+v", got)
+	}
+	appCfg.PruneDead = false
+	got2 := overlayWatchdogConfig(config{Apply: true, Prune: true}, appCfg)
+	if !got2.PruneDead {
+		t.Fatalf("overlayWatchdogConfig did not apply cfg.Prune=true: %+v", got2)
+	}
+}
+
+func TestElevatedCLIBackupDirPinned(t *testing.T) {
+	evilDir := t.TempDir()
+	protectedDir := t.TempDir()
+	evilBackup := filepath.Join(evilDir, hosts.OrigBackupName)
+	protBackup := filepath.Join(protectedDir, hosts.OrigBackupName)
+	if err := os.WriteFile(evilBackup, []byte("6.6.6.6 evil.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(protBackup, []byte("# clean\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d, _, _ := newTestDeps(t)
+	d.isAdmin = func() bool { return true }
+	d.allowCustomHostsPath = false
+	d.baseDir = evilDir
+	d.protectedBackupDir = protectedDir
+	var ensured, restoredFrom string
+	d.ensureProtectedDir = func(dir string) error { ensured = dir; return nil }
+	d.restoreHosts = func(_, backupPath string) error { restoredFrom = backupPath; return nil }
+
+	cfg := config{Restore: true, DataDir: evilDir, Concurrency: defaultConcurrency, Timeout: defaultTimeout, MinPass: defaultMinPass}
+	if code, _ := runWithAppConfig(context.Background(), cfg, nil, appcfg.Default().Normalize(), d); code != 0 {
+		t.Fatalf("elevated restore code=%d, want 0", code)
+	}
+	if ensured != protectedDir || restoredFrom != protBackup {
+		t.Fatalf("H4 breach: ensured=%q restoredFrom=%q; want %q / %q", ensured, restoredFrom, protectedDir, protBackup)
+	}
+
+	// Ensure failing ensureProtectedDir fails closed (exit 1, never falls back to evilDir).
+	d.ensureProtectedDir = func(string) error { return errors.New("untrusted owner") }
+	restoredFrom = ""
+	if code, _ := runWithAppConfig(context.Background(), cfg, nil, appcfg.Default().Normalize(), d); code != 1 || restoredFrom != "" {
+		t.Fatalf("expected fail-closed on ensureProtectedDir error: code=%d restoredFrom=%q", code, restoredFrom)
+	}
+
+	// Verify resolveCLIBackupDir pins apply/pick/remove too.
+	d.ensureProtectedDir = func(dir string) error { ensured = dir; return nil }
+	var pickedDir string
+	d.checkSingleIP = func(_ context.Context, ip string, checks []domains.DomainCheck) (probe.IPResult, error) {
+		return probe.IPResult{IP: ip, PassedDomains: []string{"open.spotify.com"}, PassedCount: 12, TotalDomains: len(checks)}, nil
+	}
+	d.updateHostsOpts = func(_, backupDir, _ string, _ []string, _ []string, _ int, _ bool) (bool, error) {
+		pickedDir = backupDir
+		return true, nil
+	}
+	if code := runPick(context.Background(), config{Pick: "1.1.1.1", MinPass: 9}, nil, appcfg.Default().Normalize(), time.Now(), d); code != 0 || pickedDir != protectedDir {
+		t.Fatalf("elevated pick: code=%d pickedDir=%q want %q", code, pickedDir, protectedDir)
+	}
+	var removedDir string
+	d.removeManaged = func(_, backupDir string, _ []string) error { removedDir = backupDir; return nil }
+	if _, err := removeManagedViaDeps(d, []string{"open.spotify.com"}); err != nil || removedDir != protectedDir {
+		t.Fatalf("elevated remove: err=%v removedDir=%q want %q", err, removedDir, protectedDir)
 	}
 }
 
@@ -400,6 +532,9 @@ func TestNewWatchdogServiceWiresUpdateHostsDomainIPs(t *testing.T) {
 	wd := buildWatchdogDeps(cfg, appCfg, d, nil, nil, nil)
 	if wd.UpdateHostsDomainIPs == nil {
 		t.Fatal("expected buildWatchdogDeps to wire UpdateHostsDomainIPs")
+	}
+	if wd.RequireProtectedBackupDir != (runtime.GOOS == "windows") {
+		t.Fatalf("buildWatchdogDeps().RequireProtectedBackupDir = %v; want %v", wd.RequireProtectedBackupDir, runtime.GOOS == "windows")
 	}
 	wd.Prober = fakeScanProber{}
 	wd.FetchOnlineIPs = func(context.Context, []string, *http.Client, int) ([]string, []string) {

@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -53,6 +54,39 @@ func defaultLookupIP6(ctx context.Context, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, "ip6", host)
 }
 
+func defaultActiveInterfaceAddrs() ([]net.Addr, error) {
+	return activeInterfaceAddrs(net.Interfaces, func(iface net.Interface) ([]net.Addr, error) {
+		return iface.Addrs()
+	})
+}
+
+func activeInterfaceAddrs(
+	listIfaces func() ([]net.Interface, error),
+	addrsOf func(net.Interface) ([]net.Addr, error),
+) ([]net.Addr, error) {
+	ifaces, err := listIfaces()
+	if err != nil {
+		return nil, err
+	}
+	var out []net.Addr
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := addrsOf(iface)
+		if err != nil {
+			continue
+		}
+		out = append(out, addrs...)
+	}
+	return out, nil
+}
+
+func isDNSNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
+}
+
 // CheckIPv6Leak checks whether the machine has a global non-ULA IPv6 address.
 // When present, it queries AAAA records for open.spotify.com and misc.scdn.co
 // with a 2s timeout per host. LeakWarning is set when HasGlobal, hostsActive,
@@ -67,12 +101,11 @@ func CheckIPv6Leak(
 		return IPv6Status{}
 	}
 	if listAddrs == nil {
-		listAddrs = net.InterfaceAddrs
+		listAddrs = defaultActiveInterfaceAddrs
 	}
 	if lookupIP6 == nil {
 		lookupIP6 = defaultLookupIP6
 	}
-
 	addrs, err := listAddrs()
 	if err != nil {
 		return IPv6Status{AddrErr: err.Error()}
@@ -80,7 +113,12 @@ func CheckIPv6Leak(
 	if !hasGlobalIPv6(addrs) {
 		return IPv6Status{}
 	}
+	status := collectIPv6Records(ctx, lookupIP6)
+	status.LeakWarning = status.HasGlobal && hostsActive && len(status.SpotifyRecords) > 0
+	return status
+}
 
+func collectIPv6Records(ctx context.Context, lookupIP6 func(context.Context, string) ([]netip.Addr, error)) IPv6Status {
 	status := IPv6Status{HasGlobal: true}
 	seen := make(map[string]struct{})
 	for _, host := range ipv6CheckHosts {
@@ -90,18 +128,18 @@ func CheckIPv6Leak(
 		}
 		records, lookupErr := lookupHostIPv6(ctx, host, lookupIP6)
 		if lookupErr != nil {
-			status.LookupErrs = append(status.LookupErrs, fmt.Sprintf("%s: %v", host, lookupErr))
+			if !isDNSNotFound(lookupErr) {
+				status.LookupErrs = append(status.LookupErrs, fmt.Sprintf("%s: %v", host, lookupErr))
+			}
 			continue
 		}
 		for _, rec := range records {
-			if _, dup := seen[rec]; dup {
-				continue
+			if _, dup := seen[rec]; !dup {
+				seen[rec] = struct{}{}
+				status.SpotifyRecords = append(status.SpotifyRecords, rec)
 			}
-			seen[rec] = struct{}{}
-			status.SpotifyRecords = append(status.SpotifyRecords, rec)
 		}
 	}
-	status.LeakWarning = status.HasGlobal && hostsActive && len(status.SpotifyRecords) > 0
 	return status
 }
 

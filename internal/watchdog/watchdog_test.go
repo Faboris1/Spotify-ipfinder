@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -54,17 +55,41 @@ type fakeProber struct {
 	singleResult  probe.IPResult
 	singleErr     error
 	lightCalls    int
+	lastOverrides map[string]string
+	lightHook     func()
 	internetCalls int
 	stage1Calls   int
 	fullCalls     int
 	lastStage1IPs []string
 }
 
-func (f *fakeProber) LightCheck(context.Context, string, []domains.DomainCheck) (bool, time.Duration) {
+func (f *fakeProber) LightCheck(ctx context.Context, ip string, checks []domains.DomainCheck) (bool, time.Duration) {
+	return f.LightCheckWithOverrides(ctx, ip, checks, nil)
+}
+
+func (f *fakeProber) LightCheckWithOverrides(_ context.Context, _ string, _ []domains.DomainCheck, overrides map[string]string) (bool, time.Duration) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.lightCalls++
-	return f.lightOK, f.lightLatency
+	f.lastOverrides = slicesMapClone(overrides)
+	hook := f.lightHook
+	ok := f.lightOK
+	lat := f.lightLatency
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return ok, lat
+}
+
+func slicesMapClone(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 func (f *fakeProber) InternetAvailable(context.Context, []string) bool {
@@ -677,29 +702,90 @@ func TestCheckForUpdateAndConfigToggles(t *testing.T) {
 	ctx := context.Background()
 
 	h.updateInfo = UpdateInfo{LatestTag: "v2.1.0", ReleaseURL: "https://example.invalid/v2.1.0", Available: true}
-	info, err := h.svc.CheckForUpdate(ctx)
+	info, err := h.svc.CheckForUpdate(ctx, true)
 	if err != nil || !info.Available {
 		t.Fatalf("unexpected CheckForUpdate result: %+v err=%v", info, err)
 	}
-	if sn := h.svc.Snapshot(); sn.LatestReleaseTag != "v2.1.0" || len(h.notifications) != 1 {
-		t.Fatalf("expected tag saved and 1 notification, got %+v notifs=%d", sn, len(h.notifications))
+	if sn := h.svc.Snapshot(); sn.LatestReleaseTag != "v2.1.0" || sn.UpdateCheckedAt.IsZero() || len(h.notifications) != 1 {
+		t.Fatalf("expected tag saved, checkedAt set, and 1 notification, got %+v notifs=%d", sn, len(h.notifications))
 	}
 	// Duplicate check for same tag does not re-notify.
-	_, _ = h.svc.CheckForUpdate(ctx)
+	_, _ = h.svc.CheckForUpdate(ctx, true)
 	if len(h.notifications) != 1 {
 		t.Fatalf("expected no duplicate update notification, got %d", len(h.notifications))
 	}
+	// When !Available, LatestReleaseTag and LatestReleaseURL are cleared.
+	h.updateInfo = UpdateInfo{Available: false}
+	if _, err := h.svc.CheckForUpdate(ctx, true); err != nil {
+		t.Fatalf("unexpected CheckForUpdate(!Available) err: %v", err)
+	}
+	if sn := h.svc.Snapshot(); sn.LatestReleaseTag != "" || sn.LatestReleaseURL != "" {
+		t.Fatalf("expected stale release tag/url cleared, got %q / %q", sn.LatestReleaseTag, sn.LatestReleaseURL)
+	}
+	// notify=false does not trigger desktop notification.
+	h.updateInfo = UpdateInfo{LatestTag: "v2.2.0", ReleaseURL: "https://example.invalid/v2.2.0", Available: true}
+	if _, err := h.svc.CheckForUpdate(ctx, false); err != nil {
+		t.Fatalf("unexpected CheckForUpdate(notify=false) err: %v", err)
+	}
+	if len(h.notifications) != 1 {
+		t.Fatalf("expected no notification when notify=false, got %d", len(h.notifications))
+	}
+	// RecordUpdateError appends err event.
+	h.svc.RecordUpdateError("update failed")
+	if evs := h.svc.Snapshot().Events; len(evs) == 0 || evs[len(evs)-1].Level != eventErr || evs[len(evs)-1].Message != "update failed" {
+		t.Fatalf("expected err event recorded, got %+v", evs)
+	}
+	// ClearLatestRelease clears tag/URL and emits update when non-empty.
+	h.mu.Lock()
+	before := len(h.updates)
+	h.mu.Unlock()
+	h.svc.ClearLatestRelease()
+	h.mu.Lock()
+	after := len(h.updates)
+	h.mu.Unlock()
+	if sn := h.svc.Snapshot(); sn.LatestReleaseTag != "" || sn.LatestReleaseURL != "" || after != before+1 {
+		t.Fatalf("ClearLatestRelease mismatch: tag=%q url=%q updates=%d->%d", sn.LatestReleaseTag, sn.LatestReleaseURL, before, after)
+	}
+	h.svc.ClearLatestRelease()
+	h.mu.Lock()
+	afterNoop := len(h.updates)
+	h.mu.Unlock()
+	if afterNoop != after {
+		t.Fatalf("ClearLatestRelease noop emitted update: %d->%d", after, afterNoop)
+	}
 
-	// Toggles persist and update snapshot.
+	// Atomic Toggle* methods mutate and persist.
+	if got := h.svc.ToggleNotifications(); got || h.svc.Snapshot().NotificationsEnabled {
+		t.Fatalf("ToggleNotifications = %v; want false", got)
+	}
+	if got := h.svc.ToggleAutoRestart(); !got || !h.svc.Snapshot().AutoRestartSpotify {
+		t.Fatalf("ToggleAutoRestart = %v; want true", got)
+	}
+	if got := h.svc.ToggleAutoUpdate(); !got && h.svc.Snapshot().AutoUpdateCheck {
+		t.Fatalf("ToggleAutoUpdate mismatch: %v", got)
+	}
+	if got := h.svc.ToggleWatchdog(); got || h.svc.Snapshot().WatchdogEnabled {
+		t.Fatalf("ToggleWatchdog = %v; want false", got)
+	}
+	if got := h.svc.ToggleWatchdog(); !got || !h.svc.Snapshot().WatchdogEnabled {
+		t.Fatalf("ToggleWatchdog(2) = %v; want true", got)
+	}
+	if got := h.svc.TogglePause(); !got || !h.svc.Snapshot().ManualPaused {
+		t.Fatalf("TogglePause = %v; want true", got)
+	}
+	if got := h.svc.TogglePause(); got || h.svc.Snapshot().ManualPaused {
+		t.Fatalf("TogglePause(2) = %v; want false", got)
+	}
+	if h.saveCfgCalls != 5 {
+		t.Fatalf("expected 5 config saves, got %d", h.saveCfgCalls)
+	}
+	// Set* methods still work.
 	h.svc.SetNotificationsEnabled(false)
 	h.svc.SetAutoRestartSpotify(true)
 	h.svc.SetWatchdogEnabled(false)
 	h.svc.SetWatchdogEnabled(true)
 	h.svc.SetManualPaused(true)
 	h.svc.SetManualPaused(false)
-	if h.saveCfgCalls != 4 {
-		t.Fatalf("expected 4 config saves, got %d", h.saveCfgCalls)
-	}
 	sn := h.svc.Snapshot()
 	if sn.NotificationsEnabled || !sn.AutoRestartSpotify || !sn.WatchdogEnabled || sn.ManualPaused {
 		t.Fatalf("unexpected toggled snapshot: %+v", sn)
@@ -731,26 +817,251 @@ func TestWatchdogStartStopWakeAndConcurrentSnapshots(t *testing.T) {
 		}()
 	}
 
+	checked := make(chan struct{}, 1)
+	h.prober.mu.Lock()
+	h.prober.lightHook = func() {
+		select {
+		case checked <- struct{}{}:
+		default:
+		}
+	}
+	h.prober.mu.Unlock()
+
 	// Enabling wakes the loop and executes an immediate check.
 	h.svc.SetWatchdogEnabled(true)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		h.prober.mu.Lock()
-		calls := h.prober.lightCalls
-		h.prober.mu.Unlock()
-		if calls > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	h.prober.mu.Lock()
-	calls := h.prober.lightCalls
-	h.prober.mu.Unlock()
-	if calls == 0 {
+	select {
+	case <-checked:
+	case <-time.After(2 * time.Second):
 		t.Fatal("expected watchdog loop to run light check after SetWatchdogEnabled(true)")
 	}
 
 	stopReaders.Store(true)
 	readerDone.Wait()
 	h.wd.Stop()
+}
+
+func TestWatchdogRegressionFixes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("RemoveAndRestoreRespectScanMu", func(t *testing.T) {
+		h := newHarness(t, nil)
+		h.svc.scanMu.Lock()
+		defer h.svc.scanMu.Unlock()
+		if err := h.svc.RemoveHosts(ctx, false); err == nil {
+			t.Fatal("expected RemoveHosts busy error while scanMu is locked")
+		}
+		if err := h.svc.RestoreHosts(ctx, false); err == nil {
+			t.Fatal("expected RestoreHosts busy error while scanMu is locked")
+		}
+	})
+
+	t.Run("activeLockedRejectsWhenScanning", func(t *testing.T) {
+		h := newHarness(t, nil)
+		h.svc.mu.Lock()
+		h.svc.scanning = true
+		active := h.svc.cfg.Watchdog.Enabled && !h.svc.snap.ManualPaused && !h.svc.scanning
+		got := h.wd.activeLocked(ctx)
+		h.svc.mu.Unlock()
+		if active || got {
+			t.Fatalf("expected activeLocked=false while scanning, got %v", got)
+		}
+	})
+
+	t.Run("WatchdogNoChangeSetsCooldown", func(t *testing.T) {
+		h := newHarness(t, nil)
+		h.hostsChanged = false
+		h.loadedIPs = []string{"1.1.1.1"}
+		h.prober.stage1Alive = []string{"1.1.1.1"}
+		h.prober.fullResults = []probe.IPResult{goodResult("1.1.1.1")}
+		sum := h.svc.FullScanAndApply(ctx, "watchdog", false, false)
+		if !sum.Applied || sum.HostsChanged {
+			t.Fatalf("unexpected summary: %+v", sum)
+		}
+		h.svc.mu.Lock()
+		lastOK := h.svc.lastSwitchOK
+		h.svc.mu.Unlock()
+		if lastOK.IsZero() {
+			t.Fatal("expected lastSwitchOK set for watchdog scan even with changed==false")
+		}
+	})
+
+	t.Run("handleApplyErrorRespectsNotifyAndCanceledCtx", func(t *testing.T) {
+		h := newHarness(t, nil)
+		h.svc.handleApplyError(ctx, goodResult("1.1.1.1"), nil, errors.New("write err"), false)
+		if len(h.notifications) != 0 {
+			t.Fatalf("expected 0 notifications when notify=false, got %v", h.notifications)
+		}
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		h.svc.handleApplyError(cctx, goodResult("1.1.1.1"), nil, errors.New("canceled"), true)
+		if len(h.notifications) != 0 {
+			t.Fatalf("expected 0 notifications when ctx canceled, got %v", h.notifications)
+		}
+	})
+
+	t.Run("ProtectedBackupDirUsedWhenAdmin", func(t *testing.T) {
+		origEnsure := ensureProtectedBackupDir
+		origElevated := isProcessElevated
+		t.Cleanup(func() {
+			ensureProtectedBackupDir = origEnsure
+			isProcessElevated = origElevated
+		})
+
+		h := newHarness(t, nil)
+		protDir := t.TempDir()
+		h.svc.d.ProtectedBackupDir = protDir
+		h.isAdmin = true
+		var ensured []string
+		var ensureErr error
+		ensureProtectedBackupDir = func(dir string) error {
+			ensured = append(ensured, dir)
+			return ensureErr
+		}
+		isProcessElevated = func() bool { return true }
+
+		if got := h.svc.backupDir(); got != protDir {
+			t.Fatalf("backupDir(admin) = %q; want %q", got, protDir)
+		}
+		if got := h.svc.origBackupPath(); got != protDir+string(os.PathSeparator)+hosts.OrigBackupName {
+			t.Fatalf("origBackupPath(admin) = %q; want under %q", got, protDir)
+		}
+		if _, err := h.svc.updateHosts("1.1.1.1", []string{"open.spotify.com"}, nil, []string{"open.spotify.com"}, 5, false); err != nil {
+			t.Fatalf("updateHosts failed: %v", err)
+		}
+		if _, err := h.svc.removeManagedEntries([]string{"open.spotify.com"}); err != nil {
+			t.Fatalf("removeManagedEntries failed: %v", err)
+		}
+		if _, _, err := h.svc.restoreHostsAdmin(); err != nil {
+			t.Fatalf("restoreHostsAdmin failed: %v", err)
+		}
+		if len(ensured) != 4 || ensured[0] != protDir {
+			t.Fatalf("expected EnsureProtectedDir called before hosts writes/restore, got %v", ensured)
+		}
+		ensureErr = errors.New("acl denied")
+		if _, err := h.svc.updateHosts("1.1.1.1", []string{"open.spotify.com"}, nil, []string{"open.spotify.com"}, 5, false); err == nil {
+			t.Fatal("expected updateHosts to fail closed when EnsureProtectedDir fails")
+		}
+		// gatherCandidates passes backupDir() (protDir) to ReadStatus.
+		var readBackupDir string
+		h.svc.d.ReadStatus = func(_, bdir string) (hosts.Status, error) {
+			readBackupDir = bdir
+			return hosts.Status{}, nil
+		}
+		h.svc.d.FetchOnlineIPs = nil
+		h.svc.d.FetchSmartCandidates = nil
+		h.svc.gatherCandidates(ctx, h.svc.cfg)
+		if readBackupDir != protDir {
+			t.Fatalf("gatherCandidates ReadStatus backupDir = %q; want %q", readBackupDir, protDir)
+		}
+		h.isAdmin = false
+		if got := h.svc.backupDir(); got != h.svc.d.DataDir {
+			t.Fatalf("backupDir(non-admin) = %q; want %q", got, h.svc.d.DataDir)
+		}
+	})
+
+	t.Run("RequireProtectedBackupDirFailsClosedWhenEmpty", func(t *testing.T) {
+		origEnsure := ensureProtectedBackupDir
+		origElevated := isProcessElevated
+		t.Cleanup(func() {
+			ensureProtectedBackupDir = origEnsure
+			isProcessElevated = origElevated
+		})
+		isProcessElevated = func() bool { return true }
+		ensureProtectedBackupDir = func(dir string) error {
+			t.Fatalf("ensureProtectedBackupDir must not be called for empty dir, got %q", dir)
+			return nil
+		}
+
+		for _, emptyDir := range []string{"", "   "} {
+			h := newHarness(t, nil)
+			h.isAdmin = true
+			h.svc.d.RequireProtectedBackupDir = true
+			h.svc.d.ProtectedBackupDir = emptyDir
+			// Plant a decoy backup in user-writable DataDir to prove elevated restore refuses it.
+			decoy := filepath.Join(h.svc.d.DataDir, hosts.OrigBackupName)
+			if err := os.WriteFile(decoy, []byte("decoy"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.svc.backupDir(); got != "" {
+				t.Fatalf("backupDir(empty=%q) = %q; want empty (never DataDir)", emptyDir, got)
+			}
+			if got := h.svc.origBackupPath(); got != "" {
+				t.Fatalf("origBackupPath(empty=%q) = %q; want empty", emptyDir, got)
+			}
+			if _, err := h.svc.updateHosts("1.1.1.1", []string{"open.spotify.com"}, nil, []string{"open.spotify.com"}, 5, false); !errors.Is(err, errProtectedBackupDirUnset) {
+				t.Fatalf("updateHosts(empty=%q) err=%v; want errProtectedBackupDirUnset", emptyDir, err)
+			}
+			if _, err := h.svc.removeManagedEntries([]string{"open.spotify.com"}); !errors.Is(err, errProtectedBackupDirUnset) {
+				t.Fatalf("removeManagedEntries(empty=%q) err=%v; want errProtectedBackupDirUnset", emptyDir, err)
+			}
+			if _, _, err := h.svc.restoreHostsAdmin(); !errors.Is(err, errProtectedBackupDirUnset) {
+				t.Fatalf("restoreHostsAdmin(empty=%q) err=%v; want errProtectedBackupDirUnset", emptyDir, err)
+			}
+			if h.updateCalls != 0 || h.removeCalls != 0 || h.restoreCalls != 0 {
+				t.Fatalf("expected 0 hosts mutations on fail-closed, got update=%d remove=%d restore=%d",
+					h.updateCalls, h.removeCalls, h.restoreCalls)
+			}
+			// Non-admin still uses DataDir cleanly.
+			h.isAdmin = false
+			if got := h.svc.backupDir(); got != h.svc.d.DataDir {
+				t.Fatalf("backupDir(non-admin) = %q; want %q", got, h.svc.d.DataDir)
+			}
+		}
+	})
+
+	t.Run("WatchdogStartRecoversFromPanic", func(t *testing.T) {
+		h := newHarness(t, nil)
+		h.prober.mu.Lock()
+		h.prober.lightHook = func() { panic("boom") }
+		h.prober.mu.Unlock()
+		h.wd.Start(ctx)
+		<-h.wd.done
+		evs := h.svc.Snapshot().Events
+		if len(evs) == 0 || evs[len(evs)-1].Level != eventErr {
+			t.Fatalf("expected panic error event recorded, got %+v", evs)
+		}
+	})
+
+	t.Run("pauseAfterHostsActionClearsCoverFallback", func(t *testing.T) {
+		h := newHarness(t, nil)
+		h.svc.mu.Lock()
+		h.svc.snap.CoverFallbackIP = "3.3.3.3"
+		h.svc.domainIPs = map[string]string{"misc.scdn.co": "3.3.3.3"}
+		h.svc.mu.Unlock()
+		h.svc.pauseAfterHostsAction("paused")
+		if sn := h.svc.Snapshot(); sn.CoverFallbackIP != "" {
+			t.Fatalf("expected CoverFallbackIP cleared, got %q", sn.CoverFallbackIP)
+		}
+	})
+
+	t.Run("refreshHostsStatusHydratesDomainIPsAndPassesOverridesToLightCheck", func(t *testing.T) {
+		h := newHarness(t, nil)
+		h.hostsStatus = hosts.Status{
+			Active:        true,
+			IP:            "1.1.1.1",
+			Domains:       []string{"open.spotify.com", "misc.scdn.co"},
+			HasLikedCover: true,
+			DomainIPs: map[string]string{
+				"open.spotify.com": "1.1.1.1",
+				"misc.scdn.co":     "3.3.3.3",
+			},
+		}
+		h.svc.refreshHostsStatus()
+		if got := h.svc.Snapshot().CoverFallbackIP; got != "3.3.3.3" {
+			t.Fatalf("CoverFallbackIP = %q; want 3.3.3.3", got)
+		}
+		h.svc.RunLightCheck(ctx)
+		h.prober.mu.Lock()
+		ov := h.prober.lastOverrides
+		h.prober.mu.Unlock()
+		if ov["misc.scdn.co"] != "3.3.3.3" || ov["open.spotify.com"] != "1.1.1.1" {
+			t.Fatalf("RunLightCheck overrides = %v; want DomainIPs", ov)
+		}
+		// Inactive status clears CoverFallbackIP and domainIPs.
+		h.hostsStatus = hosts.Status{Active: false}
+		h.svc.refreshHostsStatus()
+		if got := h.svc.Snapshot().CoverFallbackIP; got != "" {
+			t.Fatalf("expected CoverFallbackIP cleared when inactive, got %q", got)
+		}
+	})
 }

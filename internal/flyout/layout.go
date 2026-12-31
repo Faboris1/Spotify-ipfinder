@@ -22,12 +22,6 @@ func (r Rect) Contains(x, y float32) bool {
 	return x >= r.X && x < r.X+r.W && y >= r.Y && y < r.Y+r.H
 }
 
-// Scale multiplies all rectangle coordinates by s.
-func (r Rect) Scale(s float64) Rect {
-	sf := float32(s)
-	return Rect{X: r.X * sf, Y: r.Y * sf, W: r.W * sf, H: r.H * sf}
-}
-
 // Inset shrinks the rectangle symmetrically by dx horizontally and dy vertically.
 func (r Rect) Inset(dx, dy float32) Rect {
 	w := r.W - 2*dx

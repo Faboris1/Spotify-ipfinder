@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/netutil"
 )
 
 func sha256Hex(data []byte) string {
@@ -638,21 +640,21 @@ func TestSecurityHelpersAndSemver(t *testing.T) {
 	})
 
 	t.Run("ssrf dialer blocks non-public ips", func(t *testing.T) {
-		blocked := []string{"127.0.0.1", "10.0.0.1", "169.254.1.1", "192.168.1.1", "172.16.0.1", "::1", "::ffff:8.8.8.8", "fe80::1", "fc00::1"}
+		blocked := []string{"127.0.0.1", "10.0.0.1", "169.254.1.1", "192.168.1.1", "172.16.0.1", "::1", "::ffff:8.8.8.8", "fe80::1", "fc00::1", "64:ff9b::127.0.0.1", "2002:7f00:1::1", "2001:db8::1"}
 		for _, ipStr := range blocked {
 			ip := netip.MustParseAddr(ipStr)
-			if isPublicIP(ip) {
+			if netutil.IsPublicAddr(ip) {
 				t.Fatalf("expected %s to be non-public", ipStr)
 			}
 		}
 		for _, ipStr := range []string{"1.1.1.1", "140.82.121.3", "2606:4700:4700::1111"} {
 			ip := netip.MustParseAddr(ipStr)
-			if !isPublicIP(ip) {
+			if !netutil.IsPublicAddr(ip) {
 				t.Fatalf("expected %s to be public", ipStr)
 			}
 		}
 
-		dialer := newSafeDialContext(
+		dialer := netutil.NewSafeDialContext(
 			func(context.Context, string, string) ([]netip.Addr, error) {
 				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
 			},
@@ -660,6 +662,7 @@ func TestSecurityHelpersAndSemver(t *testing.T) {
 				t.Fatal("dial must not be called for private IP")
 				return nil, nil
 			},
+			0,
 		)
 		if _, err := dialer(context.Background(), "tcp", "github.com:443"); err == nil {
 			t.Fatal("expected dialer to reject private IP")
@@ -672,7 +675,7 @@ func TestSecurityHelpersAndSemver(t *testing.T) {
 		}
 
 		called := false
-		okDialer := newSafeDialContext(
+		okDialer := netutil.NewSafeDialContext(
 			func(context.Context, string, string) ([]netip.Addr, error) {
 				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
 			},
@@ -682,6 +685,7 @@ func TestSecurityHelpersAndSemver(t *testing.T) {
 				_ = c2.Close()
 				return c1, nil
 			},
+			0,
 		)
 		conn, err := okDialer(context.Background(), "tcp", "example.com:443")
 		if err != nil || !called {
@@ -689,25 +693,28 @@ func TestSecurityHelpersAndSemver(t *testing.T) {
 		}
 		_ = conn.Close()
 
-		emptyDialer := newSafeDialContext(
+		emptyDialer := netutil.NewSafeDialContext(
 			func(context.Context, string, string) ([]netip.Addr, error) { return nil, nil },
 			func(context.Context, string, string) (net.Conn, error) { return nil, nil },
+			0,
 		)
 		if _, err := emptyDialer(context.Background(), "tcp", "example.com:443"); err == nil {
 			t.Fatal("expected error for empty DNS result")
 		}
-		errDialer := newSafeDialContext(
+		errDialer := netutil.NewSafeDialContext(
 			func(context.Context, string, string) ([]netip.Addr, error) { return nil, errors.New("dns fail") },
 			func(context.Context, string, string) (net.Conn, error) { return nil, nil },
+			0,
 		)
 		if _, err := errDialer(context.Background(), "tcp", "example.com:443"); err == nil {
 			t.Fatal("expected DNS error")
 		}
-		failDialer := newSafeDialContext(
+		failDialer := netutil.NewSafeDialContext(
 			func(context.Context, string, string) ([]netip.Addr, error) {
 				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
 			},
 			func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("dial refused") },
+			0,
 		)
 		if _, err := failDialer(context.Background(), "tcp", "example.com:443"); err == nil {
 			t.Fatal("expected dial error")
@@ -720,25 +727,25 @@ func TestSecurityHelpersAndSemver(t *testing.T) {
 	})
 
 	t.Run("semver comparisons", func(t *testing.T) {
-		if compareSemver("v1.0.0-alpha.1", "v1.0.0-alpha.2") != -1 {
+		if CompareSemver("v1.0.0-alpha.1", "v1.0.0-alpha.2") != -1 {
 			t.Fatal("expected alpha.1 < alpha.2")
 		}
-		if compareSemver("v1.0.0-alpha", "v1.0.0-alpha.1") != -1 {
+		if CompareSemver("v1.0.0-alpha", "v1.0.0-alpha.1") != -1 {
 			t.Fatal("expected alpha < alpha.1")
 		}
-		if compareSemver("v1.0.0-1", "v1.0.0-alpha") != -1 {
+		if CompareSemver("v1.0.0-1", "v1.0.0-alpha") != -1 {
 			t.Fatal("expected numeric pre < alpha pre")
 		}
-		if compareSemver("v1.0.0-rc.1", "v1.0.0") != -1 {
+		if CompareSemver("v1.0.0-rc.1", "v1.0.0") != -1 {
 			t.Fatal("expected rc.1 < release")
 		}
-		if compareSemver("v1.0.0", "v1.0.0-rc.1") != 1 {
+		if CompareSemver("v1.0.0", "v1.0.0-rc.1") != 1 {
 			t.Fatal("expected release > rc.1")
 		}
-		if compareSemver("v1.0.0+build.1", "1.0.0+build.2") != 0 {
+		if CompareSemver("v1.0.0+build.1", "1.0.0+build.2") != 0 {
 			t.Fatal("expected build metadata ignored")
 		}
-		if compareSemver("v1.2.3", "v1.2.4") != -1 || compareSemver("v1.2.3", "v1.3.0") != -1 || compareSemver("v1.2.3", "v2.0.0") != -1 {
+		if CompareSemver("v1.2.3", "v1.2.4") != -1 || CompareSemver("v1.2.3", "v1.3.0") != -1 || CompareSemver("v1.2.3", "v2.0.0") != -1 {
 			t.Fatal("expected minor/patch/major ordering")
 		}
 		if _, ok := parseSemver("v1.2"); ok {

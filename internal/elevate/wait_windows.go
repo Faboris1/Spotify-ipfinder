@@ -7,10 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const (
@@ -49,8 +50,6 @@ type shellExecuteInfo struct {
 	hProcess     uintptr
 }
 
-// waitOps abstracts the Win32 calls used by RunElevatedWaitCtx so the control
-// flow can be tested without a UAC prompt.
 type waitOps struct {
 	shellExecute func(verb, exe, params, cwd string) (uintptr, error)
 	wait         func(h uintptr, ms uint32) (uint32, error)
@@ -65,8 +64,6 @@ var defaultWaitOps = waitOps{
 	closeHandle:  closeProcessHandle,
 }
 
-// mapShellExecuteExError converts Win32 ERROR_CANCELLED (UAC declined) into
-// ErrUACCancelled.
 func mapShellExecuteExError(err error) error {
 	var errno syscall.Errno
 	if errors.As(err, &errno) && errno == errorCancelled {
@@ -148,7 +145,7 @@ func RunElevatedWaitCtx(ctx context.Context, args []string, timeout time.Duratio
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return runElevatedWaitWith(ctx, defaultWaitOps, "runas", os.Executable, args, timeout)
+	return runElevatedWaitWith(ctx, defaultWaitOps, "runas", os.Executable, winutil.SystemDirectory, args, timeout)
 }
 
 func runElevatedWaitWith(
@@ -156,6 +153,7 @@ func runElevatedWaitWith(
 	ops waitOps,
 	verb string,
 	exeFn func() (string, error),
+	cwdFn func() (string, error),
 	args []string,
 	timeout time.Duration,
 ) (int, error) {
@@ -169,7 +167,10 @@ func runElevatedWaitWith(
 	if err != nil {
 		return -1, fmt.Errorf("resolve executable path: %w", err)
 	}
-	cwd := filepath.Dir(exe)
+	cwd, err := cwdFn()
+	if err != nil {
+		return -1, fmt.Errorf("resolve working directory: %w", err)
+	}
 	h, err := ops.shellExecute(verb, exe, FormatArgs(args), cwd)
 	if err != nil {
 		return -1, fmt.Errorf("ShellExecuteExW %s: %w", verb, err)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -71,18 +72,46 @@ func toTableRows(working []probe.IPResult, totalDomains, minPass int) []ui.Table
 	return rows
 }
 
-func removeManagedViaDeps(d deps, managed []string) (bool, error) {
-	if d.removeManagedResult != nil {
-		return d.removeManagedResult(d.hostsPath, d.baseDir, managed)
+func resolveCLIBackupDir(d deps) (string, error) {
+	if d.isAdmin == nil || !d.isAdmin() || d.allowCustomHostsPath {
+		return d.baseDir, nil
 	}
-	if err := d.removeManaged(d.hostsPath, d.baseDir, managed); err != nil {
+	protectedDir := d.protectedBackupDir
+	if protectedDir == "" {
+		protectedDir = hosts.ProtectedBackupDir()
+	}
+	if protectedDir == "" {
+		if runtime.GOOS == "windows" {
+			return "", errors.New(i18n.T("elev.err.backup_dir_unset"))
+		}
+		return d.baseDir, nil
+	}
+	ensureFn := d.ensureProtectedDir
+	if ensureFn == nil {
+		ensureFn = hosts.EnsureProtectedDir
+	}
+	if err := ensureFn(protectedDir); err != nil {
+		return "", fmt.Errorf(i18n.T("elev.err.backup_dir_prep"), err)
+	}
+	return protectedDir, nil
+}
+
+func removeManagedViaDeps(d deps, managed []string) (bool, error) {
+	backupDir, err := resolveCLIBackupDir(d)
+	if err != nil {
+		return false, err
+	}
+	if d.removeManagedResult != nil {
+		return d.removeManagedResult(d.hostsPath, backupDir, managed)
+	}
+	if err := d.removeManaged(d.hostsPath, backupDir, managed); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
 func checkOrigBackupExists(origBackup string, d deps) (bool, error) {
-	err := validateRegularIfExists(origBackup, "резервная копия")
+	err := validateRegularIfExists(origBackup, i18n.T("cli.label.backup"))
 	if err == nil {
 		return true, nil
 	}
@@ -97,7 +126,12 @@ func runRestore(ctx context.Context, cfg config, start time.Time, d deps) int {
 		ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.step.dry_run"), i18n.T("cli.dryrun.restore"))
 		return 0
 	}
-	origBackup := filepath.Join(d.baseDir, hosts.OrigBackupName)
+	backupDir, err := resolveCLIBackupDir(d)
+	if err != nil {
+		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.backup_check", hosts.OrigBackupName, err))
+		return 1
+	}
+	origBackup := filepath.Join(backupDir, hosts.OrigBackupName)
 	hasBackup, err := checkOrigBackupExists(origBackup, d)
 	if err != nil {
 		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.backup_check", hosts.OrigBackupName, err))
@@ -332,15 +366,19 @@ func saveWorkingIPs(ctx context.Context, cfg config, ipsPath string, localIPs []
 }
 
 func writeHostsChoice(cfg config, sel probe.IPResult, d deps) (bool, error) {
+	backupDir, err := resolveCLIBackupDir(d)
+	if err != nil {
+		return false, err
+	}
 	managed := domains.AllManagedHosts(cfg.ExtraCDN)
 	keep := cfg.KeepBackups
 	if keep <= 0 {
 		keep = defaultKeepBackups
 	}
 	if d.updateHostsOpts != nil {
-		return d.updateHostsOpts(d.hostsPath, d.baseDir, sel.IP, sel.PassedDomains, managed, keep, false)
+		return d.updateHostsOpts(d.hostsPath, backupDir, sel.IP, sel.PassedDomains, managed, keep, false)
 	}
-	return true, d.updateHosts(d.hostsPath, d.baseDir, sel.IP, sel.PassedDomains, managed)
+	return true, d.updateHosts(d.hostsPath, backupDir, sel.IP, sel.PassedDomains, managed)
 }
 
 func applySelection(ctx context.Context, cfg config, ipsPath string, localIPs []string, localLoadOK bool, working []probe.IPResult, totalDomains int, d deps) (probe.IPResult, bool, string, error) {

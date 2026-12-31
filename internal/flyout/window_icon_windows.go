@@ -121,7 +121,11 @@ func createBrandHICON(size int, status brand.Status) (uintptr, error) {
 }
 
 func (w *Window) applyWindowIcons(dpi int) {
-	if w == nil || w.hwnd == 0 {
+	if w == nil {
+		return
+	}
+	hwnd := w.hwnd.Load()
+	if hwnd == 0 {
 		return
 	}
 	if dpi <= 0 {
@@ -138,7 +142,7 @@ func (w *Window) applyWindowIcons(dpi int) {
 	if errSm == nil && newSm != 0 {
 		oldSm := w.hIconSm
 		w.hIconSm = newSm
-		procSendMessageW.Call(w.hwnd, wmSetIcon, iconSmall, newSm)
+		procSendMessageW.Call(hwnd, wmSetIcon, iconSmall, newSm)
 		if oldSm != 0 {
 			procDestroyIcon.Call(oldSm)
 		}
@@ -146,7 +150,7 @@ func (w *Window) applyWindowIcons(dpi int) {
 	if errBig == nil && newBig != 0 {
 		oldBig := w.hIconBig
 		w.hIconBig = newBig
-		procSendMessageW.Call(w.hwnd, wmSetIcon, iconBig, newBig)
+		procSendMessageW.Call(hwnd, wmSetIcon, iconBig, newBig)
 		if oldBig != 0 {
 			procDestroyIcon.Call(oldBig)
 		}

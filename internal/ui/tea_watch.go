@@ -168,16 +168,16 @@ func (m watchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m watchModel) handleKey(key string) (tea.Model, tea.Cmd) {
 	switch key {
-	case "q", "esc", "ctrl+c":
+	case "q", "Q", "esc", "ctrl+c":
 		m.quitting = true
 		return m, tea.Quit
-	case "r":
+	case "r", "R":
 		return m, m.dispatchAction("scan")
-	case "l":
+	case "l", "L":
 		return m, m.dispatchAction("light")
-	case "p":
+	case "p", "P":
 		return m, m.dispatchAction("pause")
-	case "s":
+	case "s", "S":
 		return m, m.dispatchAction("spotify")
 	}
 	return m, nil
@@ -215,12 +215,15 @@ func RunWatchDashboard(
 		_, err := io.WriteString(out, renderWatchCard(t, snapFn(), time.Now(), false))
 		return err
 	}
-	prog := tea.NewProgram(
-		newWatchModel(t, snapFn, onAction),
+	opts := []tea.ProgramOption{
 		tea.WithInput(in),
 		tea.WithOutput(out),
 		tea.WithContext(ctx),
-	)
+	}
+	if ctx != nil {
+		opts = append(opts, tea.WithoutSignalHandler())
+	}
+	prog := tea.NewProgram(newWatchModel(t, snapFn, onAction), opts...)
 	_, err := prog.Run()
 	return err
 }

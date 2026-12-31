@@ -2,14 +2,16 @@ package doctor
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,7 +19,17 @@ import (
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
+	"github.com/Faboris1/Spotify-ipfinder/internal/updater"
 )
+
+func releaseJSONWithAsset(tag, htmlURL string) string {
+	sum := sha256.Sum256([]byte("release-" + tag))
+	hexSum := hex.EncodeToString(sum[:])
+	return fmt.Sprintf(
+		`{"tag_name":%q,"html_url":%q,"assets":[{"name":"Spotify-ipfinder.exe","state":"uploaded","size":1024,"digest":"sha256:%s","browser_download_url":"https://github.com/Faboris1/Spotify-ipfinder/releases/download/%s/Spotify-ipfinder.exe"}]}`,
+		tag, htmlURL, hexSum, tag,
+	)
+}
 
 func TestCompareSemver(t *testing.T) {
 	tests := []struct {
@@ -82,7 +94,7 @@ func TestCheckLatestRelease(t *testing.T) {
 				t.Errorf("User-Agent = %q", got)
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"tag_name":"v2.0.0","html_url":"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0"}`))
+			_, _ = w.Write([]byte(releaseJSONWithAsset("v2.0.0", "https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0")))
 		}))
 		defer srv.Close()
 
@@ -133,24 +145,21 @@ func TestCheckLatestRelease(t *testing.T) {
 			"https://github.com/Faboris1/Spotify-ipfinder/releases/%2e%2e/%2e%2e/other/repo",
 			"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0/..",
 			"https://github.com/Faboris1/Spotify-ipfinder/releases%5c..%5cother",
-			"https://github.com/Faboris1/Spotify-ipfinder/",
+			"https://github.com/Faboris1/Spotify-ipfinder/releases\\tag\\v2.0.0",
 			"https:github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0",
 		}
 		for _, u := range badURLs {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte(`{"tag_name":"v2.0.0","html_url":` + `"` + strings.ReplaceAll(u, "\x1b", `\u001b`) + `"` + `}`))
+				_, _ = w.Write([]byte(releaseJSONWithAsset("v2.0.0", u)))
 			}))
 			if _, _, err := CheckLatestRelease(context.Background(), srv.Client(), srv.URL, "1.0.0"); err == nil {
 				t.Errorf("expected error for untrusted html_url %q", u)
 			}
 			srv.Close()
 		}
-		if err := validateReleaseHTMLURL(`https://github.com/Faboris1/Spotify-ipfinder/releases\tag\v2.0.0`); err == nil {
-			t.Error("expected error for backslash in release html_url")
-		}
 	})
 
-	t.Run("unparseable tag_name returns error and ANSI stripped", func(t *testing.T) {
+	t.Run("unparseable and control-char tag_name rejected", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(`{"tag_name":"not-semver","html_url":"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0"}`))
 		}))
@@ -165,59 +174,42 @@ func TestCheckLatestRelease(t *testing.T) {
 		}))
 		defer srvANSI.Close()
 
-		info, avail, err := CheckLatestRelease(context.Background(), srvANSI.Client(), srvANSI.URL, "2.0.0")
-		if err != nil || !avail || info.TagName != "v2.0.1" {
-			t.Fatalf("got info=%+v avail=%v err=%v; want clean v2.0.1", info, avail, err)
+		if _, _, err := CheckLatestRelease(context.Background(), srvANSI.Client(), srvANSI.URL, "2.0.0"); err == nil {
+			t.Fatal("expected control-char tag_name to be rejected")
 		}
 	})
 
-	t.Run("default client enforces https userinfo redirect and dial SSRF guards", func(t *testing.T) {
-		for _, bad := range []string{"http://api.github.com/x", "https://u:p@api.github.com/x", "https:///x"} {
+	t.Run("delegates pending asset and rate limit errors from updater", func(t *testing.T) {
+		srvPending := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"tag_name":"v2.0.0","html_url":"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.0.0","assets":[]}`))
+		}))
+		defer srvPending.Close()
+		if _, _, err := CheckLatestRelease(context.Background(), srvPending.Client(), srvPending.URL, "1.0.0"); !errors.Is(err, updater.ErrReleaseAssetPending) {
+			t.Fatalf("expected ErrReleaseAssetPending, got %v", err)
+		}
+
+		srvRL := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer srvRL.Close()
+		_, _, err := CheckLatestRelease(context.Background(), srvRL.Client(), srvRL.URL, "1.0.0")
+		var rlErr *updater.RateLimitError
+		if !errors.As(err, &rlErr) {
+			t.Fatalf("expected *updater.RateLimitError, got %T (%v)", err, err)
+		}
+	})
+
+	t.Run("default client pins api.github.com and rejects unsafe URLs", func(t *testing.T) {
+		for _, bad := range []string{
+			"http://api.github.com/x",
+			"https://u:p@api.github.com/x",
+			"https:///x",
+			"https://evil.example/repos/Faboris1/Spotify-ipfinder/releases/latest",
+		} {
 			if _, _, err := CheckLatestRelease(context.Background(), nil, bad, "1.0.0"); err == nil {
 				t.Errorf("expected error for apiURL %q with default client", bad)
 			}
-		}
-		c, tr := newDefaultUpdateClient()
-		defer tr.CloseIdleConnections()
-		prev, _ := http.NewRequest(http.MethodGet, "https://api.github.com/a", nil)
-		for _, redir := range []string{
-			"http://api.github.com/b",
-			"https://u@api.github.com/b",
-			"https:///b",
-			"https://127.0.0.1/b",
-			"https://[::1]/b",
-		} {
-			req, _ := http.NewRequest(http.MethodGet, redir, nil)
-			if err := c.CheckRedirect(req, []*http.Request{prev}); err == nil {
-				t.Errorf("expected redirect %q to be rejected", redir)
-			}
-		}
-		if err := c.CheckRedirect(prev, make([]*http.Request, maxUpdateRedirects)); err == nil {
-			t.Error("expected redirect count limit error")
-		}
-		var dialed []string
-		stubDial := func(_ context.Context, _, addr string) (net.Conn, error) {
-			dialed = append(dialed, addr)
-			c1, c2 := net.Pipe()
-			_ = c2.Close()
-			return c1, nil
-		}
-		dcMixed := newSafeDialContext(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
-			return []netip.Addr{netip.MustParseAddr("140.82.121.6"), netip.MustParseAddr("10.0.0.1")}, nil
-		}, stubDial)
-		if _, err := dcMixed(context.Background(), "tcp", "api.github.com:443"); err == nil {
-			t.Error("expected mixed public+private DNS result to be rejected")
-		}
-		dcOK := newSafeDialContext(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
-			return []netip.Addr{netip.MustParseAddr("140.82.121.6")}, nil
-		}, stubDial)
-		conn, err := dcOK(context.Background(), "tcp", "api.github.com:443")
-		if err != nil {
-			t.Fatalf("unexpected dial error: %v", err)
-		}
-		_ = conn.Close()
-		if !slices.Equal(dialed, []string{"140.82.121.6:443"}) {
-			t.Errorf("dialed = %v; want [140.82.121.6:443]", dialed)
 		}
 	})
 
@@ -243,9 +235,9 @@ func TestCheckLatestRelease(t *testing.T) {
 		}
 	})
 
-	t.Run("oversized body capped at 64KB", func(t *testing.T) {
+	t.Run("oversized body capped at 128KB", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte(strings.Repeat("a", maxReleaseBodyBytes+1)))
+			_, _ = w.Write([]byte(strings.Repeat("a", (128<<10)+1)))
 		}))
 		defer srv.Close()
 
@@ -372,6 +364,40 @@ func TestCheckIPv6Leak(t *testing.T) {
 		}
 	})
 
+	t.Run("DNSError IsNotFound ignored as healthy no-AAAA", func(t *testing.T) {
+		st := CheckIPv6Leak(
+			context.Background(),
+			true,
+			func() ([]net.Addr, error) { return []net.Addr{globalAddr}, nil },
+			func(_ context.Context, host string) ([]netip.Addr, error) {
+				return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+			},
+		)
+		if !st.HasGlobal || st.LeakWarning || len(st.SpotifyRecords) != 0 || len(st.LookupErrs) != 0 {
+			t.Fatalf("expected clean no-AAAA status without LookupErrs, got %+v", st)
+		}
+	})
+
+	t.Run("activeInterfaceAddrs filters out DOWN interfaces", func(t *testing.T) {
+		upIface := net.Interface{Name: "eth0", Flags: net.FlagUp}
+		downIface := net.Interface{Name: "eth1", Flags: 0}
+		addrs, err := activeInterfaceAddrs(
+			func() ([]net.Interface, error) { return []net.Interface{downIface, upIface}, nil },
+			func(iface net.Interface) ([]net.Addr, error) {
+				if iface.Name == "eth1" {
+					return []net.Addr{globalAddr}, nil
+				}
+				return []net.Addr{ipv4Net}, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("activeInterfaceAddrs failed: %v", err)
+		}
+		if hasGlobalIPv6(addrs) {
+			t.Fatalf("DOWN interface IPv6 address must be excluded, got %v", addrs)
+		}
+	})
+
 	t.Run("cancelled context returns zero status", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -469,14 +495,29 @@ func TestRunDoctorAllInjectedAndConcurrent(t *testing.T) {
 func TestRunDoctorReadOnlyAndDefaults(t *testing.T) {
 	dir := t.TempDir()
 	hostsFile := filepath.Join(dir, "missing-hosts")
-	missingDir := filepath.Join(dir, "does-not-exist")
+	missingChildDir := filepath.Join(dir, "does-not-exist")
+	missingNestedDir := filepath.Join(dir, "no-parent", "does-not-exist")
+	regularFile := filepath.Join(dir, "not-a-dir.txt")
+	if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	if checkDirWritable("") {
 		t.Fatal("empty dir must not be writable")
 	}
-	if checkDirWritable(missingDir) {
-		t.Fatal("missing dir must not be writable")
+	if !checkDirWritable(missingChildDir) {
+		t.Fatal("non-existent DataDir with writable parent should report writable")
 	}
+	if _, err := os.Stat(missingChildDir); !os.IsNotExist(err) {
+		t.Fatalf("checkDirWritable must not create missing DataDir, stat err=%v", err)
+	}
+	if checkDirWritable(missingNestedDir) {
+		t.Fatal("non-existent DataDir with missing parent must not be writable")
+	}
+	if checkDirWritable(regularFile) {
+		t.Fatal("regular file path must not be writable dir")
+	}
+	_ = os.Remove(regularFile)
 	if !checkDirWritable(dir) {
 		t.Fatal("temp dir should be writable")
 	}
@@ -542,6 +583,44 @@ func TestRunDoctorReadOnlyAndDefaults(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("doctor.Run left files behind in DataDir: %v", entries)
+	}
+}
+
+func TestRunDoctorPassesDomainIPOverrides(t *testing.T) {
+	dir := t.TempDir()
+	var gotIP string
+	var gotOverrides map[string]string
+	wantOverrides := map[string]string{
+		"open.spotify.com": "198.51.100.10",
+		"misc.scdn.co":     "203.0.113.20",
+	}
+	rep := Run(context.Background(), Deps{
+		HostsPath: filepath.Join(dir, "hosts"),
+		DataDir:   dir,
+		ReadStatus: func(hp, _ string) (hosts.Status, error) {
+			return hosts.Status{
+				Active:    true,
+				IP:        "198.51.100.10",
+				DomainIPs: wantOverrides,
+				HostsPath: hp,
+			}, nil
+		},
+		FindConflicts: func(string, []string) ([]hosts.Conflict, error) { return nil, nil },
+		LightCheckWithOverrides: func(_ context.Context, ip string, _ []domains.DomainCheck, overrides map[string]string) (bool, time.Duration) {
+			gotIP = ip
+			gotOverrides = overrides
+			return true, 25 * time.Millisecond
+		},
+		CheckIPv6:          func(context.Context, bool) IPv6Status { return IPv6Status{} },
+		CheckUpdate:        func(context.Context, string) (ReleaseInfo, bool, error) { return ReleaseInfo{}, false, nil },
+		IsAdmin:            func() bool { return false },
+		AutostartInstalled: func(context.Context) bool { return false },
+		SpotifyRunning:     func() bool { return false },
+		FindSpotify:        func() (string, bool) { return "", false },
+		LoadIPs:            func(string) ([]string, error) { return nil, nil },
+	})
+	if !rep.LiveOK || gotIP != "198.51.100.10" || gotOverrides["misc.scdn.co"] != "203.0.113.20" {
+		t.Fatalf("expected DomainIPs overrides passed to LightCheckWithOverrides: liveOK=%v ip=%q overrides=%v", rep.LiveOK, gotIP, gotOverrides)
 	}
 }
 

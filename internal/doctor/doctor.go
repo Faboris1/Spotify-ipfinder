@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -52,22 +53,23 @@ type Report struct {
 // Deps supplies injectable probes and paths for Run. Any nil field falls back
 // to the default production implementation.
 type Deps struct {
-	HostsPath          string
-	DataDir            string
-	CurrentVersion     string
-	ReadStatus         func(hostsPath, backupDir string) (hosts.Status, error)
-	FindConflicts      func(hostsPath string, managedHosts []string) ([]hosts.Conflict, error)
-	LightCheck         func(ctx context.Context, ip string, checks []domains.DomainCheck) (bool, time.Duration)
-	CheckIPv6          func(ctx context.Context, hostsActive bool) IPv6Status
-	IsAdmin            func() bool
-	AutostartInstalled func(ctx context.Context) bool
-	AutostartQuery     func(ctx context.Context) (bool, error)
-	SpotifyRunning     func() bool
-	FindSpotify        func() (string, bool)
-	IsDirWritable      func(dir string) bool
-	LoadIPs            func(path string) ([]string, error)
-	CheckUpdate        func(ctx context.Context, currentVersion string) (ReleaseInfo, bool, error)
-	ManagedHosts       func() []string
+	HostsPath               string
+	DataDir                 string
+	CurrentVersion          string
+	ReadStatus              func(hostsPath, backupDir string) (hosts.Status, error)
+	FindConflicts           func(hostsPath string, managedHosts []string) ([]hosts.Conflict, error)
+	LightCheck              func(ctx context.Context, ip string, checks []domains.DomainCheck) (bool, time.Duration)
+	LightCheckWithOverrides func(ctx context.Context, ip string, checks []domains.DomainCheck, overrides map[string]string) (bool, time.Duration)
+	CheckIPv6               func(ctx context.Context, hostsActive bool) IPv6Status
+	IsAdmin                 func() bool
+	AutostartInstalled      func(ctx context.Context) bool
+	AutostartQuery          func(ctx context.Context) (bool, error)
+	SpotifyRunning          func() bool
+	FindSpotify             func() (string, bool)
+	IsDirWritable           func(dir string) bool
+	LoadIPs                 func(path string) ([]string, error)
+	CheckUpdate             func(ctx context.Context, currentVersion string) (ReleaseInfo, bool, error)
+	ManagedHosts            func() []string
 }
 
 func withDefaults(d Deps) Deps {
@@ -86,7 +88,10 @@ func withDefaults(d Deps) Deps {
 	if d.FindConflicts == nil {
 		d.FindConflicts = hosts.FindConflicts
 	}
-	if d.LightCheck == nil {
+	if d.LightCheck == nil && d.LightCheckWithOverrides == nil {
+		d.LightCheckWithOverrides = defaultLightCheckWithOverrides
+		d.LightCheck = defaultLightCheck
+	} else if d.LightCheck == nil {
 		d.LightCheck = defaultLightCheck
 	}
 	if d.CheckIPv6 == nil {
@@ -120,6 +125,10 @@ func defaultLightCheck(ctx context.Context, ip string, checks []domains.DomainCh
 	return probe.New(probe.Options{Timeout: liveProbeTimeout}).LightCheck(ctx, ip, checks)
 }
 
+func defaultLightCheckWithOverrides(ctx context.Context, ip string, checks []domains.DomainCheck, overrides map[string]string) (bool, time.Duration) {
+	return probe.New(probe.Options{Timeout: liveProbeTimeout}).LightCheckWithOverrides(ctx, ip, checks, overrides)
+}
+
 func defaultCheckIPv6(ctx context.Context, hostsActive bool) IPv6Status {
 	return CheckIPv6Leak(ctx, hostsActive, nil, nil)
 }
@@ -128,17 +137,18 @@ func defaultCheckUpdate(ctx context.Context, currentVersion string) (ReleaseInfo
 	return CheckLatestRelease(ctx, nil, LatestReleaseAPIURL, currentVersion)
 }
 
-// checkDirWritable verifies write access to an existing directory by creating
-// and immediately removing a temporary probe file without leaving anything behind.
+// checkDirWritable verifies write access to dir (or its immediate parent when
+// dir does not yet exist on a fresh install) by creating and immediately
+// removing a temporary probe file without leaving anything behind.
 func checkDirWritable(dir string) bool {
 	if dir == "" {
 		return false
 	}
-	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() {
+	probeDir, ok := resolveWritableProbeDir(dir)
+	if !ok {
 		return false
 	}
-	f, err := os.CreateTemp(dir, ".doctor-writecheck-*")
+	f, err := os.CreateTemp(probeDir, ".doctor-writecheck-*")
 	if err != nil {
 		return false
 	}
@@ -146,6 +156,26 @@ func checkDirWritable(dir string) bool {
 	closeErr := f.Close()
 	removeErr := os.Remove(name)
 	return closeErr == nil && removeErr == nil
+}
+
+func resolveWritableProbeDir(dir string) (string, bool) {
+	clean := filepath.Clean(dir)
+	info, err := os.Stat(clean)
+	if err == nil {
+		return clean, info.IsDir()
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", false
+	}
+	parent := filepath.Dir(clean)
+	if parent == clean {
+		return "", false
+	}
+	pinfo, perr := os.Stat(parent)
+	if perr != nil || !pinfo.IsDir() {
+		return "", false
+	}
+	return parent, true
 }
 
 // Run executes local diagnostics and runs the live connectivity probe, IPv6 leak
@@ -161,15 +191,23 @@ func Run(ctx context.Context, d Deps) Report {
 	collectLocalChecks(ctx, d, &rep)
 
 	liveIP := ""
+	var overrides map[string]string
 	if rep.HostsStatus.Active {
 		liveIP = rep.HostsStatus.IP
+		overrides = rep.HostsStatus.DomainIPs
 	}
 
 	var wg sync.WaitGroup
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		ok, ping := d.LightCheck(ctx, liveIP, domains.LightCheckDomains())
+		var ok bool
+		var ping time.Duration
+		if d.LightCheckWithOverrides != nil {
+			ok, ping = d.LightCheckWithOverrides(ctx, liveIP, domains.LightCheckDomains(), overrides)
+		} else {
+			ok, ping = d.LightCheck(ctx, liveIP, domains.LightCheckDomains())
+		}
 		rep.LiveChecked = true
 		rep.LiveCheckedIP = liveIP
 		rep.LiveOK = ok

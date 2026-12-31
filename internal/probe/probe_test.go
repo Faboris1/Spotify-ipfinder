@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/x509"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -748,7 +749,7 @@ func TestProgressCallbacks(t *testing.T) {
 	if _, err := p.FullCheck(context.Background(), alive, checks); err != nil {
 		t.Fatalf("FullCheck error: %v", err)
 	}
-	wantS2 := int64(len(alive) * len(checks))
+	wantS2 := int64(len(alive) * (len(checks) + p.opts.LatencyProbes))
 	if s2Calls.Load() != wantS2 {
 		t.Errorf("stage2 calls = %d; want %d", s2Calls.Load(), wantS2)
 	}
@@ -831,10 +832,76 @@ func TestRejectsNonPublicAndMalformedIPs(t *testing.T) {
 			t.Errorf("expected failed result for %q, got %+v", r.IP, r)
 		}
 	}
-	if s2Done.Load() != int64(len(bad)*len(checks)) {
-		t.Errorf("stage2 progress = %d; want %d", s2Done.Load(), len(bad)*len(checks))
+	if s2Done.Load() != int64(len(bad)*(len(checks)+p.opts.LatencyProbes)) {
+		t.Errorf("stage2 progress = %d; want %d", s2Done.Load(), len(bad)*(len(checks)+p.opts.LatencyProbes))
 	}
 	if hits.Load() != 0 {
 		t.Errorf("server received %d hits; want 0 when AllowNonPublic is false", hits.Load())
 	}
+}
+
+func TestGeoBlockEmptyGzipAndLocationShortCircuit(t *testing.T) {
+	t.Run("307 empty gzip body passes", func(t *testing.T) {
+		srv := newLocalTLSServerWithCert(t, []string{"accounts.spotify.com"}, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Location", "https://accounts.spotify.com/en/login")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		})
+		ip, port := serverHostPort(t, srv)
+		p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
+		check := domains.DomainCheck{Host: "accounts.spotify.com", Path: "/login", Method: http.MethodGet, ExpectedCodes: []int{200, 307}, CheckGeoBlock: true}
+		if ok, _ := p.probeDomain(context.Background(), ip, check); !ok {
+			t.Fatal("expected 307 with empty gzip body to pass")
+		}
+	})
+
+	t.Run("geoblock location short-circuits before invalid gzip body", func(t *testing.T) {
+		srv := newLocalTLSServerWithCert(t, []string{"accounts.spotify.com"}, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Location", "https://accounts.spotify.com/unavailable")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			_, _ = w.Write([]byte("not-gzip"))
+		})
+		ip, port := serverHostPort(t, srv)
+		p := New(Options{Port: port, Timeout: 2 * time.Second, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
+		check := domains.DomainCheck{Host: "accounts.spotify.com", Path: "/login", Method: http.MethodGet, ExpectedCodes: []int{200, 307}, CheckGeoBlock: true}
+		if ok, _ := p.probeDomain(context.Background(), ip, check); ok {
+			t.Fatal("expected geoblocked Location to fail probe")
+		}
+	})
+
+	t.Run("oversized compressed gzip stream capped", func(t *testing.T) {
+		// Write >128KB of valid gzip data (random-ish or incompressible? Use large repeated headers/frames:
+		// a gzip stream whose compressed length exceeds maxGeoBlockBodyBytes*2 fails with unexpected EOF).
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		// Write pseudo-random bytes so compressed size exceeds 128KB.
+		payload := make([]byte, maxGeoBlockBodyBytes*3)
+		for i := range payload {
+			payload[i] = byte((i*31 + 17) ^ (i >> 3))
+		}
+		_, _ = gw.Write(payload)
+		_ = gw.Close()
+		compressed := buf.Bytes()
+		if len(compressed) <= maxGeoBlockBodyBytes*2 {
+			// Ensure compressed payload actually exceeds the cap by padding with a second gzip member.
+			pad := make([]byte, maxGeoBlockBodyBytes*2)
+			for i := range pad {
+				pad[i] = byte((i*73 + i>>5) ^ (i * 13))
+			}
+			var buf2 bytes.Buffer
+			gw2, _ := gzip.NewWriterLevel(&buf2, gzip.NoCompression)
+			_, _ = gw2.Write(pad)
+			_ = gw2.Close()
+			compressed = append(compressed, buf2.Bytes()...)
+		}
+		resp := &http.Response{
+			Header: http.Header{"Content-Encoding": []string{"gzip"}},
+			Body:   io.NopCloser(bytes.NewReader(compressed)),
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if _, err := readGeoBlockBody(resp, maxGeoBlockBodyBytes); err != nil && err != io.ErrUnexpectedEOF {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 }

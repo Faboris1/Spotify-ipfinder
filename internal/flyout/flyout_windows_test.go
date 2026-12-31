@@ -17,6 +17,48 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
+func (d *dibBuffer) toRGBA() *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, d.width, d.height))
+	total := d.width * d.height * 4
+	src := unsafe.Slice((*byte)(d.bits), total)
+	for i := 0; i < total; i += 4 {
+		img.Pix[i+0] = src[i+2] // R
+		img.Pix[i+1] = src[i+1] // G
+		img.Pix[i+2] = src[i+0] // B
+		img.Pix[i+3] = 255
+	}
+	return img
+}
+
+// RenderSnapshotImage renders a single crisp offscreen DIB frame for tests & visual QA.
+func RenderSnapshotImage(snap Snapshot, tab Tab, dpi int, now time.Time) (*image.RGBA, error) {
+	if dpi <= 0 {
+		dpi = 96
+	}
+	scale := float64(dpi) / 96.0
+	w := int(math.Round(float64(LogicalWidth) * scale))
+	h := int(math.Round(float64(LogicalHeight) * scale))
+	buf, err := newDIBBuffer(w, h)
+	if err != nil {
+		return nil, err
+	}
+	defer buf.close()
+
+	s := NewState(Callbacks{})
+	s.SyncSnapshot(snap)
+	s.ActiveTab = tab
+	lay := ComputeLayout(snap, tab, 0)
+	s.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, 0, true)
+	s.Anim.SetPending(snap.HasPending, true)
+	if snap.State == "scanning" {
+		s.Anim.EQTime = 0.25
+	}
+	if err := paintStateToDC(buf.hdcMem, scale, s, now); err != nil {
+		return nil, err
+	}
+	return buf.toRGBA(), nil
+}
+
 func argbToNRGBA(argb uint32) color.RGBA {
 	return color.RGBA{
 		R: byte((argb >> 16) & 0xFF),
@@ -527,7 +569,7 @@ func TestDPIAwarenessAndBackbufLifecycle(t *testing.T) {
 	}
 	defer w.Close()
 
-	if dpi := queryMonitorDPI(100, 100, w.hwnd); dpi < 96 {
+	if dpi := queryMonitorDPI(100, 100, w.hwnd.Load()); dpi < 96 {
 		t.Fatalf("queryMonitorDPI(100, 100, hwnd) = %d, want >= 96", dpi)
 	}
 	if w.appliedAlpha != -1 {
@@ -715,7 +757,7 @@ func TestUpdateBannerAndCoverFallback(t *testing.T) {
 			snap.UpdateState = tc.updState
 			snap.UpdateProgress = tc.pct
 			snap.CoverFallbackIP = "104.199.65.12"
-			snap.Version = "" // exercises v2.3.1 fallback
+			snap.Version = "" // exercises "dev" fallback
 			img, err := RenderSnapshotImage(snap, TabOverview, 96, now)
 			if err != nil {
 				t.Fatalf("render update %s (%s): %v", tc.name, lang, err)
@@ -1003,5 +1045,142 @@ func TestWindowIconsLifecycle(t *testing.T) {
 
 	if _, err := createBrandHICON(0, brand.StatusOK); err == nil {
 		t.Fatal("expected error for zero icon size")
+	}
+}
+
+func TestMapVKAllKeys(t *testing.T) {
+	cases := []struct {
+		vk    uintptr
+		shift bool
+		want  KeyCode
+	}{
+		{vkEscape, false, KeyEscape},
+		{vkTab, false, KeyTab},
+		{vkTab, true, KeyShiftTab},
+		{vkLeft, false, KeyLeft},
+		{vkRight, false, KeyRight},
+		{vkUp, false, KeyUp},
+		{vkDown, false, KeyDown},
+		{vkHome, false, KeyHome},
+		{vkEnd, false, KeyEnd},
+		{vkPrior, false, KeyPageUp},
+		{vkNext, false, KeyPageDown},
+		{vkReturn, false, KeyEnter},
+		{vkSpace, false, KeySpace},
+		{'1', false, Key1},
+		{'2', false, Key2},
+		{'3', false, Key3},
+		{'Z', false, KeyNone},
+	}
+	for _, tc := range cases {
+		if got := mapVK(tc.vk, tc.shift); got != tc.want {
+			t.Errorf("mapVK(%#x, %v) = %v, want %v", tc.vk, tc.shift, got, tc.want)
+		}
+	}
+}
+
+func TestServersScrollFadeAndCrownStar(t *testing.T) {
+	buf, err := newDIBBuffer(int(LogicalWidth), int(LogicalHeight))
+	if err != nil {
+		t.Fatalf("newDIBBuffer: %v", err)
+	}
+	defer buf.close()
+
+	snap := sampleRichSnapshot()
+	// Make server index 1 active so rank-1 (index 0) is non-active and renders drawIconCrownStar.
+	for i := range snap.Servers {
+		snap.Servers[i].Active = (i == 1)
+	}
+	s := NewState(Callbacks{})
+	s.SyncSnapshot(snap)
+	s.SetTab(TabServers)
+	// Scroll mid-way so both top and bottom fillRectGradV fade gradients render.
+	s.Anim.ScrollY.Snap(48)
+	s.ScrollY = 48
+	s.TargetScrollY = 48
+	if err := paintStateToDC(buf.hdcMem, 1.0, s, time.Now()); err != nil {
+		t.Fatalf("paint servers mid-scroll + crown: %v", err)
+	}
+	// Scroll back to top so rank-1 non-active crown star paints visibly.
+	s.Anim.ScrollY.Snap(0)
+	s.ScrollY = 0
+	s.TargetScrollY = 0
+	if err := paintStateToDC(buf.hdcMem, 1.0, s, time.Now()); err != nil {
+		t.Fatalf("paint servers top + crown: %v", err)
+	}
+}
+
+func TestWindowOnShownPrevFgConfirmDepthAndUpdateStates(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	shownCh := make(chan struct{}, 2)
+	snap := sampleRichSnapshot()
+	snap.UpdateState = "checking"
+	w, err := New(0, Callbacks{
+		Snapshot: func() Snapshot { return snap },
+		OnShown:  func() { shownCh <- struct{}{} },
+		Confirm:  func(_, _ string) bool { return true },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+
+	// Hidden wmSettingChange must not allocate backbuf.
+	w.handleMessage(wmSettingChange, 0, 0)
+	if w.backbuf != nil {
+		t.Fatal("hidden wmSettingChange must not allocate backbuf")
+	}
+
+	// Show triggers OnShown non-blocking.
+	w.Show(1600, 1000)
+	select {
+	case <-shownCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnShown did not fire")
+	}
+
+	// Re-showing while visible must preserve prevFg.
+	w.prevFg = 0xBEEF
+	w.Show(1600, 1000)
+	if w.prevFg != 0xBEEF {
+		t.Fatalf("Show while visible overwrote prevFg: got %#x", w.prevFg)
+	}
+
+	// stepTimer keeps timer alive while update is busy ("checking").
+	w.stepTimer(0.016)
+	if !w.timerRunning {
+		t.Fatal("expected animation timer running during UpdateState=checking")
+	}
+
+	// confirmDepth ignores mouse/keyboard clicks and WA_INACTIVE hide.
+	w.confirmDepth = 1
+	w.handleMessage(wmKeyDown, '2', 0)
+	if w.state.ActiveTab != TabOverview {
+		t.Fatal("expected keyboard ignored while confirmDepth > 0")
+	}
+	w.handleMessage(wmActivate, waInactive, 0)
+	if !w.state.Anim.Visible || w.state.Anim.Hiding {
+		t.Fatal("expected WA_INACTIVE ignored while confirmDepth > 0")
+	}
+	w.confirmDepth = 0
+
+	// updateSubtitle covers checking + error text + fallback.
+	i18n.Set(i18n.LangEN)
+	if sub, _ := updateSubtitle(Snapshot{UpdateState: "checking"}); sub != i18n.T("flyout.update.checking") {
+		t.Fatalf("checking subtitle = %q", sub)
+	}
+	if sub, col := updateSubtitle(Snapshot{UpdateState: "error", UpdateError: "  rate\nlimit  "}); sub != "rate limit" || col != ColorErrorRed {
+		t.Fatalf("error subtitle = (%q, %#x)", sub, col)
+	}
+	if sub, col := updateSubtitle(Snapshot{UpdateState: "error"}); sub != i18n.T("flyout.update.err") || col != ColorErrorRed {
+		t.Fatalf("empty error subtitle = (%q, %#x)", sub, col)
+	}
+
+	// wmDestroy clears closed and hwnd atomically.
+	w.handleMessage(wmDestroy, 0, 0)
+	if !w.closed.Load() || w.hwnd.Load() != 0 {
+		t.Fatalf("wmDestroy did not clear closed/hwnd: closed=%v hwnd=%#x", w.closed.Load(), w.hwnd.Load())
 	}
 }

@@ -10,13 +10,16 @@ import (
 	"sync/atomic"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 var (
-	modUser32   = syscall.NewLazyDLL("user32.dll")
-	modShell32  = syscall.NewLazyDLL("shell32.dll")
-	modKernel32 = syscall.NewLazyDLL("kernel32.dll")
-	modGdi32    = syscall.NewLazyDLL("gdi32.dll")
+	modUser32   = windows.NewLazySystemDLL("user32.dll")
+	modShell32  = windows.NewLazySystemDLL("shell32.dll")
+	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	modGdi32    = windows.NewLazySystemDLL("gdi32.dll")
+	modAdvapi32 = windows.NewLazySystemDLL("advapi32.dll")
 
 	procRegisterClassExW            = modUser32.NewProc("RegisterClassExW")
 	procCreateWindowExW             = modUser32.NewProc("CreateWindowExW")
@@ -38,6 +41,8 @@ var (
 	procDestroyMenu                 = modUser32.NewProc("DestroyMenu")
 	procGetCursorPos                = modUser32.NewProc("GetCursorPos")
 	procSetForegroundWindow         = modUser32.NewProc("SetForegroundWindow")
+	procGetShellWindow              = modUser32.NewProc("GetShellWindow")
+	procGetWindowThreadProcessId    = modUser32.NewProc("GetWindowThreadProcessId")
 	procFindWindowW                 = modUser32.NewProc("FindWindowW")
 	procSetTimer                    = modUser32.NewProc("SetTimer")
 	procKillTimer                   = modUser32.NewProc("KillTimer")
@@ -61,6 +66,7 @@ var (
 	procCreateDIBSection            = modGdi32.NewProc("CreateDIBSection")
 	procCreateBitmap                = modGdi32.NewProc("CreateBitmap")
 	procDeleteObject                = modGdi32.NewProc("DeleteObject")
+	procCreateProcessWithTokenW     = modAdvapi32.NewProc("CreateProcessWithTokenW")
 	wndProcCallback                 = syscall.NewCallback(wndProc)
 	activeControllers               sync.Map // map[uintptr]*Controller
 	classNameDefault                = "SpotifyIPFinderTrayWindow"
@@ -81,7 +87,10 @@ const (
 	wmTimer                 = 0x0113
 	wmLButtonUp             = 0x0202
 	wmRButtonUp             = 0x0205
+	wmPowerBroadcast        = 0x0218
 	wmDpiChanged            = 0x02E0
+	pbtApmResumeSuspend     = 0x0007
+	pbtApmResumeAutomatic   = 0x0012
 	wmApp                   = 0x8000
 	wmTrayCallback          = wmApp + 1
 	wmAppRefresh            = wmApp + 2
@@ -181,7 +190,8 @@ type notifyPayload struct {
 type Controller struct {
 	backend           Backend
 	flyout            Flyout
-	hwnd              uintptr
+	onPowerResume     func()
+	hwnd              atomic.Uintptr
 	taskbarCreatedMsg uint32
 	showFlyoutMsg     uint32
 	icons             map[IconKind]uintptr
@@ -194,7 +204,6 @@ type Controller struct {
 	hasIcon           bool
 	closed            atomic.Bool
 	pendingStop       bool
-	stopOnce          sync.Once
 	wg                sync.WaitGroup
 	mu                sync.Mutex
 	nextNotifySeq     uint64
@@ -204,7 +213,11 @@ type Controller struct {
 
 // Notify queues a Windows balloon notification on the tray icon.
 func (c *Controller) Notify(title, msg string) {
-	if c == nil || c.hwnd == 0 || c.closed.Load() {
+	if c == nil || c.closed.Load() {
+		return
+	}
+	hwnd := c.hwnd.Load()
+	if hwnd == 0 {
 		return
 	}
 	t, m := ClipNotify(title, msg)
@@ -217,7 +230,7 @@ func (c *Controller) Notify(title, msg string) {
 	}
 	c.notifyQueue = append(c.notifyQueue, notifyPayload{seq: seq, title: t, msg: m})
 	c.mu.Unlock()
-	if ret, _, _ := procPostMessageW.Call(c.hwnd, wmAppNotify, 0, 0); ret == 0 {
+	if ret, _, _ := procPostMessageW.Call(hwnd, wmAppNotify, 0, 0); ret == 0 {
 		c.dropQueuedNotify(seq)
 	}
 }
@@ -235,21 +248,22 @@ func (c *Controller) dropQueuedNotify(seq uint64) {
 
 // Refresh schedules a non-blocking update of the tray icon and tooltip.
 func (c *Controller) Refresh() {
-	if c == nil || c.hwnd == 0 || c.closed.Load() {
+	if c == nil || c.closed.Load() {
 		return
 	}
-	procPostMessageW.Call(c.hwnd, wmAppRefresh, 0, 0)
+	if hwnd := c.hwnd.Load(); hwnd != 0 {
+		procPostMessageW.Call(hwnd, wmAppRefresh, 0, 0)
+	}
 }
 
 // Stop requests removal of the tray icon and termination of the message loop.
 func (c *Controller) Stop() {
-	if c == nil || c.hwnd == 0 {
+	if c == nil || c.closed.Swap(true) {
 		return
 	}
-	c.stopOnce.Do(func() {
-		c.closed.Store(true)
-		procPostMessageW.Call(c.hwnd, wmAppStop, 0, 0)
-	})
+	if hwnd := c.hwnd.Load(); hwnd != 0 {
+		procPostMessageW.Call(hwnd, wmAppStop, 0, 0)
+	}
 }
 
 // SignalExistingFlyout asks an already-running tray instance to show its flyout.
@@ -283,12 +297,6 @@ func registerWindowMsg(name string) uint32 {
 	return uint32(msg)
 }
 
-// Run creates the hidden tray window, installs the notification icon, invokes
-// onReady, and runs the Win32 message loop until Stop is called or ctx ends.
-func Run(ctx context.Context, b Backend, onReady func(*Controller)) error {
-	return RunWithOptions(ctx, b, RunOptions{}, onReady)
-}
-
 // RunWithOptions creates the hidden tray window with optional flyout hooks on
 // a single locked Win32 UI thread and runs the message loop until stopped.
 func RunWithOptions(ctx context.Context, b Backend, opts RunOptions, onReady func(*Controller)) error {
@@ -304,14 +312,15 @@ func RunWithOptions(ctx context.Context, b Backend, opts RunOptions, onReady fun
 	if err != nil {
 		return err
 	}
+	hwnd := c.hwnd.Load()
 	defer c.cleanup()
 
-	activeControllers.Store(c.hwnd, c)
-	defer activeControllers.Delete(c.hwnd)
+	activeControllers.Store(hwnd, c)
+	defer activeControllers.Delete(hwnd)
 
 	c.installIcon()
 	if opts.OpenOnStart && c.flyout != nil && c.showFlyoutMsg != 0 {
-		procPostMessageW.Call(c.hwnd, uintptr(c.showFlyoutMsg), 0, 0)
+		procPostMessageW.Call(hwnd, uintptr(c.showFlyoutMsg), 0, 0)
 	}
 	stopCtx := watchContext(ctx, c)
 
@@ -342,7 +351,7 @@ func newController(b Backend, opts RunOptions) (*Controller, error) {
 	}
 	c := &Controller{
 		backend:           b,
-		hwnd:              hwnd,
+		onPowerResume:     opts.OnPowerResume,
 		taskbarCreatedMsg: registerWindowMsg("TaskbarCreated"),
 		showFlyoutMsg:     registerWindowMsg(showFlyoutMsgName),
 		icons:             icons,
@@ -350,6 +359,7 @@ func newController(b Backend, opts RunOptions) (*Controller, error) {
 		iconSize:          size,
 		reducedMotion:     isReducedMotion(),
 	}
+	c.hwnd.Store(hwnd)
 	// Allow non-elevated CLI launches to wake an elevated autostart tray flyout across UIPI.
 	if c.showFlyoutMsg != 0 && procChangeWindowMessageFilterEx.Find() == nil {
 		procChangeWindowMessageFilterEx.Call(hwnd, uintptr(c.showFlyoutMsg), msgfltAllow, 0)
@@ -462,6 +472,11 @@ func (c *Controller) handleMessage(msg uint32, wParam, lParam uintptr) bool {
 			c.updateIcon()
 		}
 		return true
+	case wmPowerBroadcast:
+		if wParam == pbtApmResumeAutomatic || wParam == pbtApmResumeSuspend {
+			c.triggerPowerResume()
+		}
+		return false
 	case wmAppNotify:
 		c.flushNotifications()
 		return true
@@ -473,10 +488,24 @@ func (c *Controller) handleMessage(msg uint32, wParam, lParam uintptr) bool {
 		c.stopScanTimer()
 		c.closeFlyout()
 		c.deleteIcon()
+		if hwnd := c.hwnd.Swap(0); hwnd != 0 {
+			activeControllers.Delete(hwnd)
+		}
 		procPostQuitMessage.Call(0)
 		return true
 	}
 	return c.handleRegisteredMessage(msg)
+}
+
+func (c *Controller) triggerPowerResume() {
+	if c.onPowerResume == nil || c.closed.Load() {
+		return
+	}
+	fn := c.onPowerResume
+	go func() {
+		defer func() { _ = recover() }()
+		fn()
+	}()
 }
 
 func (c *Controller) handleRegisteredMessage(msg uint32) bool {
@@ -516,12 +545,12 @@ func (c *Controller) handleSettingChange() {
 	c.reducedMotion = isReducedMotion()
 	if c.reducedMotion {
 		c.stopScanTimer()
-		if c.backend != nil && c.hwnd != 0 {
+		if c.backend != nil && c.hwnd.Load() != 0 {
 			c.updateIcon()
 		}
 		return
 	}
-	if c.backend != nil && c.hwnd != 0 {
+	if c.backend != nil && c.hwnd.Load() != 0 {
 		c.syncScanTimer(c.backend.Snapshot().State)
 	}
 }
@@ -551,13 +580,16 @@ func (c *Controller) handleStop() {
 		return
 	}
 	c.deleteIcon()
-	procDestroyWindow.Call(c.hwnd)
+	if hwnd := c.hwnd.Load(); hwnd != 0 {
+		procDestroyWindow.Call(hwnd)
+	}
 }
 
 func (c *Controller) syncScanTimer(state string) {
-	want := state == "scanning" && !c.reducedMotion && !c.closed.Load() && c.hwnd != 0
+	hwnd := c.hwnd.Load()
+	want := state == "scanning" && !c.reducedMotion && !c.closed.Load() && hwnd != 0
 	if want && !c.scanTimerActive {
-		ret, _, _ := procSetTimer.Call(c.hwnd, scanTimerID, scanTimerIntervalMs, 0)
+		ret, _, _ := procSetTimer.Call(hwnd, scanTimerID, scanTimerIntervalMs, 0)
 		c.scanTimerActive = ret != 0
 		return
 	}
@@ -570,8 +602,8 @@ func (c *Controller) stopScanTimer() {
 	if !c.scanTimerActive {
 		return
 	}
-	if c.hwnd != 0 {
-		procKillTimer.Call(c.hwnd, scanTimerID)
+	if hwnd := c.hwnd.Load(); hwnd != 0 {
+		procKillTimer.Call(hwnd, scanTimerID)
 	}
 	c.scanTimerActive = false
 	c.scanFrame = 0
@@ -605,12 +637,13 @@ func (c *Controller) trayAnchorOrWorkArea() (int32, int32) {
 }
 
 func (c *Controller) trayRectAnchor() (int32, int32, bool) {
-	if c.hwnd == 0 || !c.hasIcon || procShellNotifyIconGetRct.Find() != nil {
+	hwnd := c.hwnd.Load()
+	if hwnd == 0 || !c.hasIcon || procShellNotifyIconGetRct.Find() != nil {
 		return 0, 0, false
 	}
 	id := notifyIconIdentifier{
 		cbSize: uint32(unsafe.Sizeof(notifyIconIdentifier{})),
-		hWnd:   c.hwnd,
+		hWnd:   hwnd,
 		uID:    trayIconID,
 	}
 	var rc winRect
@@ -644,7 +677,7 @@ func (c *Controller) buildNID(snap StateSnapshot, flags uint32) notifyIconDataW 
 	c.currentIcon = kind
 	nid := notifyIconDataW{
 		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
-		hWnd:             c.hwnd,
+		hWnd:             c.hwnd.Load(),
 		uID:              trayIconID,
 		uFlags:           flags,
 		uCallbackMessage: wmTrayCallback,
@@ -685,7 +718,7 @@ func (c *Controller) deleteIcon() {
 	}
 	nid := notifyIconDataW{
 		cbSize: uint32(unsafe.Sizeof(notifyIconDataW{})),
-		hWnd:   c.hwnd,
+		hWnd:   c.hwnd.Load(),
 		uID:    trayIconID,
 	}
 	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
@@ -717,9 +750,14 @@ func (c *Controller) flushNotifications() {
 }
 
 func (c *Controller) cleanup() {
+	c.closed.Store(true)
 	c.stopScanTimer()
 	c.closeFlyout()
 	c.deleteIcon()
+	if hwnd := c.hwnd.Swap(0); hwnd != 0 {
+		activeControllers.Delete(hwnd)
+		procDestroyWindow.Call(hwnd)
+	}
 	destroyAllIcons(c.icons)
 	c.icons = nil
 	destroyScanIconArray(&c.scanIcons)

@@ -71,6 +71,7 @@ type Snapshot struct {
 	Events               []Event
 	LatestReleaseTag     string
 	LatestReleaseURL     string
+	UpdateCheckedAt      time.Time
 }
 
 // ScanSummary describes the outcome of a full scan or single-IP apply request.
@@ -112,6 +113,8 @@ type Prober interface {
 type Deps struct {
 	Config                       config.Config
 	DataDir                      string
+	ProtectedBackupDir           string
+	RequireProtectedBackupDir    bool
 	HostsPath                    string
 	Prober                       Prober
 	Now                          func() time.Time

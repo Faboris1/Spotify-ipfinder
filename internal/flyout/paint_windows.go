@@ -4,8 +4,6 @@ package flyout
 
 import (
 	"fmt"
-	"image"
-	"math"
 	"strconv"
 	"time"
 	"unsafe"
@@ -108,49 +106,6 @@ func (d *dibBuffer) close() {
 	}
 }
 
-func (d *dibBuffer) toRGBA() *image.RGBA {
-	img := image.NewRGBA(image.Rect(0, 0, d.width, d.height))
-	total := d.width * d.height * 4
-	src := unsafe.Slice((*byte)(d.bits), total)
-	for i := 0; i < total; i += 4 {
-		img.Pix[i+0] = src[i+2] // R
-		img.Pix[i+1] = src[i+1] // G
-		img.Pix[i+2] = src[i+0] // B
-		img.Pix[i+3] = 255
-	}
-	return img
-}
-
-// RenderSnapshotImage renders a single crisp offscreen DIB frame of snap on the
-// given tab at dpi (e.g. 96, 144, 192) into an *image.RGBA (for tests & PNG visual QA).
-func RenderSnapshotImage(snap Snapshot, tab Tab, dpi int, now time.Time) (*image.RGBA, error) {
-	if dpi <= 0 {
-		dpi = 96
-	}
-	scale := float64(dpi) / 96.0
-	w := int(math.Round(float64(LogicalWidth) * scale))
-	h := int(math.Round(float64(LogicalHeight) * scale))
-	buf, err := newDIBBuffer(w, h)
-	if err != nil {
-		return nil, err
-	}
-	defer buf.close()
-
-	s := NewState(Callbacks{})
-	s.SyncSnapshot(snap)
-	s.ActiveTab = tab
-	lay := ComputeLayout(snap, tab, 0)
-	s.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, 0, true)
-	s.Anim.SetPending(snap.HasPending, true)
-	if snap.State == "scanning" {
-		s.Anim.EQTime = 0.25
-	}
-	if err := paintStateToDC(buf.hdcMem, scale, s, now); err != nil {
-		return nil, err
-	}
-	return buf.toRGBA(), nil
-}
-
 func paintStateToDC(hdc uintptr, scale float64, s *State, now time.Time) error {
 	gp, err := newGPGraphics(hdc, scale)
 	if err != nil {
@@ -223,9 +178,8 @@ func paintVersionPill(gp *gpGraphics, s *State, lay Layout) {
 	}
 	ver := s.Snap.Version
 	if ver == "" {
-		ver = "2.3.1"
-	}
-	if ver[0] != 'v' && ver[0] != 'V' {
+		ver = "dev"
+	} else if ver[0] != 'v' && ver[0] != 'V' {
 		ver = "v" + ver
 	}
 	gp.drawText(ver, r, FontSizeBadge, 700, fg, gpStringAlignCenter)
@@ -349,6 +303,9 @@ func drawFocusIfFocused(gp *gpGraphics, s *State, id ControlID, r Rect, radius f
 	}
 	alpha := s.Anim.FocusAlpha.Current
 	if alpha <= 0.01 {
+		if s.Anim.FocusAlpha.Active {
+			return
+		}
 		alpha = 1
 	}
 	ringColor := ColorFocusRing

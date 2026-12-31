@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"time"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const (
@@ -33,14 +35,35 @@ func writeRotatingBackup(backupDir string, raw []byte, now time.Time, keep int) 
 		keep = defaultKeepBackups
 	}
 	dir := filepath.Join(backupDir, RotatingBackupsDir)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("create rotating backup directory %s: %w", dir, err)
+	if err := prepareRotatingBackupDir(backupDir, dir); err != nil {
+		return err
 	}
 	stamp := now.Format(rotatingTimeLayout)
 	if err := createUniqueBackup(dir, stamp, raw); err != nil {
 		return err
 	}
 	return pruneRotatingBackups(dir, keep)
+}
+
+func prepareRotatingBackupDir(backupDir, dir string) error {
+	if err := winutil.CheckNoSymlinkAncestors(dir); err != nil {
+		return fmt.Errorf("validate rotating backup directory %s: %w", dir, err)
+	}
+	if winutil.IsElevated() && isProtectedBackupSubpath(backupDir) {
+		if err := winutil.EnsureAdminOwnedDir(dir, true); err != nil {
+			return fmt.Errorf("secure rotating backup directory %s: %w", dir, err)
+		}
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("create rotating backup directory %s: %w", dir, err)
+	}
+	if rp, err := winutil.IsReparsePoint(dir); err != nil {
+		return fmt.Errorf("inspect rotating backup directory %s: %w", dir, err)
+	} else if rp {
+		return fmt.Errorf("rotating backup directory %s: %w", dir, winutil.ErrReparsePoint)
+	}
+	return nil
 }
 
 func createUniqueBackup(dir, stamp string, raw []byte) error {

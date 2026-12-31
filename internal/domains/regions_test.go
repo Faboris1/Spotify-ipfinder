@@ -2,15 +2,20 @@ package domains
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+func resetRegionalCache() {
+	regionalMu.Lock()
+	regionalCache = nil
+	regionalExpiry = time.Time{}
+	regionalMu.Unlock()
+}
 
 func TestFetchRegionalDomainsAndCache(t *testing.T) {
 	origURL := apResolveURL
@@ -75,7 +80,7 @@ func TestFetchRegionalDomainsAndCache(t *testing.T) {
 		if !IsSpotifyHostname(got[i].Host) {
 			t.Errorf("IsSpotifyHostname(%q) = false", got[i].Host)
 		}
-		if !got[i].Optional || !slices.Equal(got[i].ExpectedCodes, []int{401}) || got[i].Method != http.MethodGet {
+		if !slices.Equal(got[i].ExpectedCodes, []int{401}) || got[i].Method != http.MethodGet {
 			t.Errorf("[%d] unexpected check metadata: %+v", i, got[i])
 		}
 		if strings.Contains(want, "-spclient.") && got[i].Path != spclientProbePath {
@@ -168,7 +173,7 @@ func TestMergeRegionalChecks(t *testing.T) {
 	regional := []DomainCheck{
 		{Host: "GEW1-SPCLIENT.SPOTIFY.COM", Path: spclientProbePath, Method: http.MethodGet, ExpectedCodes: []int{401}},
 		{Host: "", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{401}},
-		{Host: "guc3-dealer.g2.spotify.com", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{401}, Optional: true},
+		{Host: "guc3-dealer.g2.spotify.com", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{401}},
 	}
 
 	merged := MergeRegionalChecks(base, regional)
@@ -196,6 +201,7 @@ func TestSafeAPResolveClientGuards(t *testing.T) {
 		"https:///empty",
 		"https://127.0.0.1/",
 		"https://[::1]/",
+		"https://[64:ff9b::127.0.0.1]/",
 	} {
 		req, _ := http.NewRequest(http.MethodGet, bad, nil)
 		if err := c.CheckRedirect(req, []*http.Request{prev}); err == nil {
@@ -203,37 +209,22 @@ func TestSafeAPResolveClientGuards(t *testing.T) {
 		}
 	}
 	okReq, _ := http.NewRequest(http.MethodGet, "https://apresolve.spotify.com/next", nil)
+	okReq.Header.Set("Authorization", "Bearer secret")
+	okReq.Header.Set("Cookie", "sid=1")
 	if err := c.CheckRedirect(okReq, []*http.Request{prev}); err != nil {
 		t.Errorf("unexpected error for safe redirect: %v", err)
+	}
+	if okReq.Header.Get("Authorization") != "" || okReq.Header.Get("Cookie") != "" {
+		t.Error("expected sensitive headers stripped on redirect")
 	}
 	if err := c.CheckRedirect(okReq, make([]*http.Request, maxSafeRedirects)); err == nil {
 		t.Error("expected max redirects error")
 	}
-
-	dial := safeAPResolveDial(func(_ context.Context, _, addr string) (net.Conn, error) {
-		c1, c2 := net.Pipe()
-		_ = c2.Close()
-		return c1, nil
-	})
-	if _, err := dial(context.Background(), "tcp", "no-port"); err == nil {
-		t.Error("expected invalid addr error")
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr.DialContext == nil {
+		t.Fatal("expected *http.Transport with DialContext")
 	}
-	if _, err := dial(context.Background(), "tcp", "127.0.0.1:443"); err == nil {
-		t.Error("expected loopback dial error")
-	}
-	if _, err := dial(context.Background(), "tcp", "[::ffff:8.8.8.8]:443"); err == nil {
-		t.Error("expected v4-in-v6 dial error")
-	}
-	conn, err := dial(context.Background(), "tcp", "93.184.216.34:443")
-	if err != nil {
-		t.Fatalf("expected public IPv4 dial to succeed: %v", err)
-	}
-	_ = conn.Close()
-
-	if !isPublicAddr(netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946")) {
-		t.Error("expected global unicast IPv6 to be public")
-	}
-	if isPublicAddr(netip.MustParseAddr("fc00::1")) {
-		t.Error("expected ULA IPv6 to be non-public")
+	if _, err := tr.DialContext(context.Background(), "tcp", "127.0.0.1:443"); err == nil {
+		t.Error("expected loopback dial rejected")
 	}
 }
