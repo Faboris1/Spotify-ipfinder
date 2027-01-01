@@ -215,10 +215,9 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          published_id="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            --jq 'add // [] | map(select(.tag_name == env.TAG and .draft == false) | .id) | .[0] // empty')"
-          draft_ids="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            --jq 'add // [] | .[] | select(.tag_name == env.TAG and .draft == true) | .id')"
+          releases_json="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
+          published_id="$(printf '%s' "$releases_json" | jq -r --arg tag "$TAG" 'add // [] | map(select(.tag_name == $tag and .draft == false) | .id) | .[0] // empty')"
+          draft_ids="$(printf '%s' "$releases_json" | jq -r --arg tag "$TAG" 'add // [] | .[] | select(.tag_name == $tag and .draft == true) | .id')"
           if [ -n "$published_id" ]; then
             echo "already_published=true" >> "$GITHUB_OUTPUT"
             # Remove any stale duplicate drafts for an already-published tag.

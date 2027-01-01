@@ -478,7 +478,11 @@ func (p *Prober) probeDomain(ctx context.Context, ip string, check domains.Domai
 		return false, 0
 	}
 	defer func() { _ = resp.Body.Close() }()
-	return evaluateResponse(resp, check), tcpLatency(start)
+	ok := evaluateResponse(resp, check)
+	if ctx.Err() != nil {
+		return false, 0
+	}
+	return ok, tcpLatency(start)
 }
 
 func evaluateResponse(resp *http.Response, check domains.DomainCheck) bool {
