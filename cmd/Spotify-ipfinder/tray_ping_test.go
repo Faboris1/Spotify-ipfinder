@@ -182,6 +182,10 @@ func TestTrayAdapterRunPingRefreshLoopTicksAndCancels(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for background ping refresh tick")
 	}
+	deadline := time.Now().Add(2 * time.Second)
+	for a.Snapshot().Choices[0].PingMs != 19 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	cancel()
 	a.closeAndWait()
 
