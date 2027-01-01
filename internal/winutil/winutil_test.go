@@ -100,16 +100,67 @@ func TestCrossPlatformBasics(t *testing.T) {
 	}
 }
 
-func TestIsUNCPath(t *testing.T) {
+func TestSharedHelpers(t *testing.T) {
 	t.Parallel()
 	for _, yes := range []string{`\\server\share`, `//server/share`, `\\?\C:\Windows`} {
-		if !isUNCPath(yes) {
-			t.Errorf("isUNCPath(%q) = false; want true", yes)
+		if !IsUNCPath(yes) {
+			t.Errorf("IsUNCPath(%q) = false; want true", yes)
 		}
 	}
 	for _, no := range []string{"", `C:\Windows`, "/etc/hosts", "relative/path"} {
-		if isUNCPath(no) {
-			t.Errorf("isUNCPath(%q) = true; want false", no)
+		if IsUNCPath(no) {
+			t.Errorf("IsUNCPath(%q) = true; want false", no)
+		}
+	}
+	for _, bad := range []string{"a\x00b", "a\nb", "a\tb", "a\x1fb", "a\x7fb", "a\u0080b", "a\u009fb"} {
+		if !HasControlChars(bad) {
+			t.Errorf("HasControlChars(%q) = false; want true", bad)
+		}
+	}
+	for _, ok := range []string{"", "hello world", `C:\Users\Иван\Spotify.exe`, "https://github.com/test"} {
+		if HasControlChars(ok) {
+			t.Errorf("HasControlChars(%q) = true; want false", ok)
+		}
+	}
+	if got := JoinWindowsPath(` C:\Windows\ `, "System32/", "", `\drivers\etc`, "hosts"); got != `C:\Windows\System32\drivers\etc\hosts` {
+		t.Errorf("JoinWindowsPath = %q", got)
+	}
+	if got := JoinWindowsPath("", "taskkill.exe"); got != "taskkill.exe" {
+		t.Errorf("JoinWindowsPath empty base = %q", got)
+	}
+	if got := ResolveSystemDir(func() (string, error) { return `E:\Win\System32\`, nil }, `D:\Other`); got != `E:\Win\System32` {
+		t.Errorf("ResolveSystemDir API = %q", got)
+	}
+	if got := ResolveSystemDir(func() (string, error) { return "", errors.New("fail") }, `D:\Win`); got != `D:\Win\System32` {
+		t.Errorf("ResolveSystemDir fallback = %q", got)
+	}
+	if got := ResolveSystemDir(nil, ""); got != `C:\Windows\System32` {
+		t.Errorf("ResolveSystemDir default = %q", got)
+	}
+	if !PathsEqual(`a/b/../c.exe`, `a/c.exe`) {
+		t.Error("PathsEqual should match cleaned paths")
+	}
+	if runtime.GOOS == "windows" && !PathsEqual(`C:\Windows\Explorer.EXE`, `c:\windows\explorer.exe`) {
+		t.Error("PathsEqual should be case-insensitive on Windows")
+	}
+}
+
+func TestFormatCommandLine(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{nil, ""},
+		{[]string{}, ""},
+		{[]string{"simple", "--flag"}, "simple --flag"},
+		{[]string{""}, `""`},
+		{[]string{`C:\Program Files\Spotify\Spotify.exe`}, `"C:\Program Files\Spotify\Spotify.exe"`},
+		{[]string{`a"b`, `trail\`, `trail space\`, `pre\"q`}, `"a\"b" trail\ "trail space\\" "pre\\\"q"`},
+	}
+	for _, tc := range cases {
+		if got := FormatCommandLine(tc.args); got != tc.want {
+			t.Errorf("FormatCommandLine(%q) = %q; want %q", tc.args, got, tc.want)
 		}
 	}
 }

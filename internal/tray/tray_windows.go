@@ -19,7 +19,6 @@ var (
 	modShell32  = windows.NewLazySystemDLL("shell32.dll")
 	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 	modGdi32    = windows.NewLazySystemDLL("gdi32.dll")
-	modAdvapi32 = windows.NewLazySystemDLL("advapi32.dll")
 
 	procRegisterClassExW            = modUser32.NewProc("RegisterClassExW")
 	procCreateWindowExW             = modUser32.NewProc("CreateWindowExW")
@@ -41,8 +40,6 @@ var (
 	procDestroyMenu                 = modUser32.NewProc("DestroyMenu")
 	procGetCursorPos                = modUser32.NewProc("GetCursorPos")
 	procSetForegroundWindow         = modUser32.NewProc("SetForegroundWindow")
-	procGetShellWindow              = modUser32.NewProc("GetShellWindow")
-	procGetWindowThreadProcessId    = modUser32.NewProc("GetWindowThreadProcessId")
 	procFindWindowW                 = modUser32.NewProc("FindWindowW")
 	procSetTimer                    = modUser32.NewProc("SetTimer")
 	procKillTimer                   = modUser32.NewProc("KillTimer")
@@ -66,7 +63,6 @@ var (
 	procCreateDIBSection            = modGdi32.NewProc("CreateDIBSection")
 	procCreateBitmap                = modGdi32.NewProc("CreateBitmap")
 	procDeleteObject                = modGdi32.NewProc("DeleteObject")
-	procCreateProcessWithTokenW     = modAdvapi32.NewProc("CreateProcessWithTokenW")
 	wndProcCallback                 = syscall.NewCallback(wndProc)
 	activeControllers               sync.Map // map[uintptr]*Controller
 	classNameDefault                = "SpotifyIPFinderTrayWindow"
@@ -170,14 +166,6 @@ type winRect struct {
 	top    int32
 	right  int32
 	bottom int32
-}
-
-// notifyIconIdentifier matches Windows amd64 NOTIFYICONIDENTIFIER (40 bytes).
-type notifyIconIdentifier struct {
-	cbSize   uint32
-	hWnd     uintptr
-	uID      uint32
-	guidItem winGUID
 }
 
 type notifyPayload struct {
@@ -360,14 +348,24 @@ func newController(b Backend, opts RunOptions) (*Controller, error) {
 		reducedMotion:     isReducedMotion(),
 	}
 	c.hwnd.Store(hwnd)
-	// Allow non-elevated CLI launches to wake an elevated autostart tray flyout across UIPI.
-	if c.showFlyoutMsg != 0 && procChangeWindowMessageFilterEx.Find() == nil {
-		procChangeWindowMessageFilterEx.Call(hwnd, uintptr(c.showFlyoutMsg), msgfltAllow, 0)
-	}
+	// Allow non-elevated CLI launches and Medium-integrity Explorer restarts
+	// (TaskbarCreated) to reach an elevated autostart tray window across UIPI.
+	allowWindowMessages(hwnd, c.showFlyoutMsg, c.taskbarCreatedMsg)
 	if opts.FlyoutFactory != nil {
 		c.flyout = opts.FlyoutFactory(hwnd)
 	}
 	return c, nil
+}
+
+func allowWindowMessages(hwnd uintptr, msgs ...uint32) {
+	if hwnd == 0 || procChangeWindowMessageFilterEx.Find() != nil {
+		return
+	}
+	for _, m := range msgs {
+		if m != 0 {
+			procChangeWindowMessageFilterEx.Call(hwnd, uintptr(m), msgfltAllow, 0)
+		}
+	}
 }
 
 func createTrayWindow(className string) (uintptr, error) {
@@ -484,17 +482,21 @@ func (c *Controller) handleMessage(msg uint32, wParam, lParam uintptr) bool {
 		c.handleStop()
 		return true
 	case wmDestroy:
-		c.closed.Store(true)
-		c.stopScanTimer()
-		c.closeFlyout()
-		c.deleteIcon()
-		if hwnd := c.hwnd.Swap(0); hwnd != 0 {
-			activeControllers.Delete(hwnd)
-		}
-		procPostQuitMessage.Call(0)
+		c.handleDestroy()
 		return true
 	}
 	return c.handleRegisteredMessage(msg)
+}
+
+func (c *Controller) handleDestroy() {
+	c.closed.Store(true)
+	c.stopScanTimer()
+	c.closeFlyout()
+	c.deleteIcon()
+	if hwnd := c.hwnd.Swap(0); hwnd != 0 {
+		activeControllers.Delete(hwnd)
+	}
+	procPostQuitMessage.Call(0)
 }
 
 func (c *Controller) triggerPowerResume() {
@@ -502,7 +504,9 @@ func (c *Controller) triggerPowerResume() {
 		return
 	}
 	fn := c.onPowerResume
+	c.wg.Add(1)
 	go func() {
+		defer c.wg.Done()
 		defer func() { _ = recover() }()
 		fn()
 	}()
@@ -616,51 +620,6 @@ func (c *Controller) closeFlyout() {
 	f := c.flyout
 	c.flyout = nil
 	f.Close()
-}
-
-func (c *Controller) trayAnchorOrCursor() (int32, int32) {
-	if x, y, ok := c.trayRectAnchor(); ok {
-		return x, y
-	}
-	var pt winPoint
-	if ret, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ret != 0 {
-		return pt.x, pt.y
-	}
-	return workAreaBottomRight()
-}
-
-func (c *Controller) trayAnchorOrWorkArea() (int32, int32) {
-	if x, y, ok := c.trayRectAnchor(); ok {
-		return x, y
-	}
-	return workAreaBottomRight()
-}
-
-func (c *Controller) trayRectAnchor() (int32, int32, bool) {
-	hwnd := c.hwnd.Load()
-	if hwnd == 0 || !c.hasIcon || procShellNotifyIconGetRct.Find() != nil {
-		return 0, 0, false
-	}
-	id := notifyIconIdentifier{
-		cbSize: uint32(unsafe.Sizeof(notifyIconIdentifier{})),
-		hWnd:   hwnd,
-		uID:    trayIconID,
-	}
-	var rc winRect
-	hr, _, _ := procShellNotifyIconGetRct.Call(uintptr(unsafe.Pointer(&id)), uintptr(unsafe.Pointer(&rc)))
-	if hr != 0 || rc.right <= rc.left || rc.bottom <= rc.top {
-		return 0, 0, false
-	}
-	return rc.left + (rc.right-rc.left)/2, rc.top + (rc.bottom-rc.top)/2, true
-}
-
-func workAreaBottomRight() (int32, int32) {
-	var rc winRect
-	ret, _, _ := procSystemParametersInf.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&rc)), 0)
-	if ret == 0 {
-		return 0, 0
-	}
-	return rc.right, rc.bottom
 }
 
 func (c *Controller) currentIconHandle(state string) uintptr {

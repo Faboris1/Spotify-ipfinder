@@ -160,7 +160,7 @@ func (w *Watchdog) Tick(ctx context.Context) {
 		return
 	}
 	if ok {
-		w.handlePass(ctx, now, ip, latency)
+		w.handlePass(ctx, w.clock(), ip, latency)
 		return
 	}
 
@@ -169,10 +169,10 @@ func (w *Watchdog) Tick(ctx context.Context) {
 		return
 	}
 	if !online {
-		w.handleOffline(ctx, now)
+		w.handleOffline(ctx, w.clock())
 		return
 	}
-	w.handleFailure(ctx, now)
+	w.handleFailure(ctx, w.clock())
 }
 
 func (w *Watchdog) activeLocked(ctx context.Context) bool {
@@ -230,7 +230,7 @@ func (w *Watchdog) handlePass(ctx context.Context, now time.Time, ip string, lat
 	if target == "" {
 		target = "DNS"
 	}
-	w.svc.snap.StatusText = i18n.Tf("watchdog.status_ok", target, max(0, int(latency.Round(time.Millisecond).Milliseconds())))
+	w.svc.snap.StatusText = i18n.Tf("watchdog.status_ok", target, durationToPingMs(latency))
 	w.svc.snap.NextCheckAt = now.Add(time.Duration(w.svc.cfg.Watchdog.IntervalSec) * time.Second)
 	if prev != StateOK {
 		e := w.svc.appendEventLocked(eventOK, i18n.Tf("watchdog.event_recovered", target))
@@ -297,7 +297,7 @@ func (w *Watchdog) handleFailure(ctx context.Context, now time.Time) {
 	w.svc.mu.Unlock()
 
 	summary := w.svc.FullScanAndApply(ctx, "watchdog", cfg.Watchdog.AutoPromptUAC, true)
-	w.schedulePostScan(ctx, now, cfg, summary)
+	w.schedulePostScan(ctx, w.clock(), cfg, summary)
 }
 
 func (w *Watchdog) schedulePostScan(ctx context.Context, now time.Time, cfg config.Config, summary ScanSummary) {

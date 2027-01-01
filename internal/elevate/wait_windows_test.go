@@ -13,6 +13,9 @@ import (
 
 func TestMapShellExecuteExError(t *testing.T) {
 	t.Parallel()
+	if shellExecExFlags&(seeMaskNoCloseProcess|seeMaskFlagNoUI) != seeMaskNoCloseProcess|seeMaskFlagNoUI {
+		t.Fatalf("shellExecExFlags = %#x; want SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI", shellExecExFlags)
+	}
 	if err := mapShellExecuteExError(syscall.Errno(1223)); !errors.Is(err, ErrUACCancelled) {
 		t.Fatalf("1223 -> %v; want ErrUACCancelled", err)
 	}

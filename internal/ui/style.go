@@ -26,13 +26,41 @@ const (
 var (
 	trueColorRenderer *lipgloss.Renderer
 	asciiRenderer     *lipgloss.Renderer
+	fgStyles          map[fgStyleKey]lipgloss.Style
+	rowStyles         map[fgStyleKey]lipgloss.Style
+	boldStyle         lipgloss.Style
 )
+
+type fgStyleKey struct {
+	fg   lipgloss.Color
+	bold bool
+}
 
 func init() {
 	trueColorRenderer = lipgloss.NewRenderer(io.Discard)
 	trueColorRenderer.SetColorProfile(termenv.TrueColor)
 	asciiRenderer = lipgloss.NewRenderer(io.Discard)
 	asciiRenderer.SetColorProfile(termenv.Ascii)
+	boldStyle = trueColorRenderer.NewStyle().Bold(true)
+	colors := []lipgloss.Color{
+		colorGreen, colorBrightGreen, colorWhite, colorDarkText,
+		colorSecondary, colorMuted, colorAmber, colorRed,
+	}
+	fgStyles = make(map[fgStyleKey]lipgloss.Style, len(colors)*2)
+	rowStyles = make(map[fgStyleKey]lipgloss.Style, len(colors)*2)
+	for _, c := range colors {
+		for _, bold := range []bool{false, true} {
+			st := trueColorRenderer.NewStyle().Foreground(c)
+			rst := trueColorRenderer.NewStyle().Foreground(c).Background(colorSelectedBG)
+			if bold {
+				st = st.Bold(true)
+				rst = rst.Bold(true)
+			}
+			k := fgStyleKey{fg: c, bold: bold}
+			fgStyles[k] = st
+			rowStyles[k] = rst
+		}
+	}
 }
 
 // Theme controls ANSI color and animation rendering.
@@ -64,6 +92,9 @@ func (t Theme) renderFG(fg lipgloss.Color, bold bool, s string) string {
 	if !t.Color || s == "" {
 		return s
 	}
+	if st, ok := fgStyles[fgStyleKey{fg: fg, bold: bold}]; ok {
+		return st.Render(s)
+	}
 	st := t.renderer().NewStyle().Foreground(fg)
 	if bold {
 		st = st.Bold(true)
@@ -74,6 +105,9 @@ func (t Theme) renderFG(fg lipgloss.Color, bold bool, s string) string {
 func (t Theme) renderRowCell(fg lipgloss.Color, bold bool, s string) string {
 	if !t.Color || s == "" {
 		return s
+	}
+	if st, ok := rowStyles[fgStyleKey{fg: fg, bold: bold}]; ok {
+		return st.Render(s)
 	}
 	st := t.renderer().NewStyle().Foreground(fg).Background(colorSelectedBG)
 	if bold {
@@ -93,7 +127,7 @@ func (t Theme) Bold(s string) string {
 	if !t.Color || s == "" {
 		return s
 	}
-	return t.renderer().NewStyle().Bold(true).Render(s)
+	return boldStyle.Render(s)
 }
 
 // BoldWhite styles s as crisp bold white text (#FFFFFF).
@@ -149,6 +183,9 @@ func SanitizeText(s string) string {
 	if s == "" {
 		return ""
 	}
+	if isCleanPrintableASCII(s) {
+		return s
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); {
@@ -173,6 +210,15 @@ func SanitizeText(s string) string {
 		i += size
 	}
 	return b.String()
+}
+
+func isCleanPrintableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func skipESCSequence(s string, i int) int {

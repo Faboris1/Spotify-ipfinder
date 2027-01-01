@@ -299,14 +299,15 @@ func TestRenderSparkline(t *testing.T) {
 func TestWatchModelLifecycleAndViews(t *testing.T) {
 	baseTime := time.Date(2026, 12, 30, 14, 15, 16, 0, time.UTC)
 	snap := watchdog.Snapshot{
-		State:         watchdog.StateOK,
-		ActiveIP:      "104.199.64.18",
-		HasCovers:     true,
-		LastPingMs:    54,
-		PingHistory:   []int{40, 55, 120, 240},
-		NextCheckAt:   baseTime.Add(95 * time.Second),
-		Failures:      2,
-		FailThreshold: 3,
+		State:           watchdog.StateOK,
+		ActiveIP:        "104.199.64.18",
+		HasCovers:       true,
+		LastPingMs:      54,
+		WatchdogEnabled: true,
+		PingHistory:     []int{40, 55, 120, 240},
+		NextCheckAt:     baseTime.Add(95 * time.Second),
+		Failures:        2,
+		FailThreshold:   3,
 		PendingApply: &watchdog.PendingApply{
 			IP:           "104.199.65.1",
 			PassedCount:  9,
@@ -455,13 +456,19 @@ func TestWatchStateBadgesAndCountdowns(t *testing.T) {
 	if got := formatWatchCountdown(watchdog.Snapshot{ManualPaused: true}, now); got != "на паузе" {
 		t.Errorf("paused countdown = %q", got)
 	}
-	if got := formatWatchCountdown(watchdog.Snapshot{NextCheckAt: now.Add(-time.Second)}, now); got != "сейчас" {
+	if got := formatWatchCountdown(watchdog.Snapshot{WatchdogEnabled: false, NextCheckAt: now.Add(30 * time.Second)}, now); got != "на паузе" {
+		t.Errorf("disabled countdown = %q", got)
+	}
+	if got := formatWatchCountdown(watchdog.Snapshot{WatchdogEnabled: true, NextCheckAt: now.Add(-time.Second)}, now); got != "сейчас" {
 		t.Errorf("past countdown = %q", got)
 	}
-	if got := formatWatchCountdown(watchdog.Snapshot{NextCheckAt: now.Add(45 * time.Second)}, now); got != "через 45с" {
+	if got := formatWatchCountdown(watchdog.Snapshot{WatchdogEnabled: true, NextCheckAt: now.Add(200 * time.Millisecond)}, now); got != "сейчас" {
+		t.Errorf("sub-500ms countdown = %q", got)
+	}
+	if got := formatWatchCountdown(watchdog.Snapshot{WatchdogEnabled: true, NextCheckAt: now.Add(45 * time.Second)}, now); got != "через 45с" {
 		t.Errorf("sec countdown = %q", got)
 	}
-	if got := formatWatchCountdown(watchdog.Snapshot{NextCheckAt: now.Add(2 * time.Minute)}, now); got != "через 2м" {
+	if got := formatWatchCountdown(watchdog.Snapshot{WatchdogEnabled: true, NextCheckAt: now.Add(2 * time.Minute)}, now); got != "через 2м" {
 		t.Errorf("exact min countdown = %q", got)
 	}
 }

@@ -170,15 +170,15 @@ func ValidateHelperResultPath(reqPath, resPath, prefix string) error {
 	if prefix == "" {
 		prefix = "helper"
 	}
-	if isUNCPath(resPath) || !filepath.IsAbs(resPath) {
+	if winutil.IsUNCPath(resPath) || !filepath.IsAbs(resPath) {
 		return fmt.Errorf("invalid helper result path %q", resPath)
 	}
-	if isUNCPath(reqPath) || !filepath.IsAbs(reqPath) {
+	if winutil.IsUNCPath(reqPath) || !filepath.IsAbs(reqPath) {
 		return fmt.Errorf("invalid helper request path %q", reqPath)
 	}
 	reqDir := filepath.Clean(filepath.Dir(reqPath))
 	resDir := filepath.Clean(filepath.Dir(resPath))
-	if !dirsEqual(reqDir, resDir) {
+	if !winutil.PathsEqual(reqDir, resDir) {
 		return fmt.Errorf("helper result path %q must be in request directory %q", resPath, reqDir)
 	}
 	wantBase := prefix + "-result.json"
@@ -195,17 +195,6 @@ func ValidateHelperResultPath(reqPath, resPath, prefix string) error {
 		return err
 	}
 	return checkNotSymlinkOrReparse(resPath, false)
-}
-
-func isUNCPath(p string) bool {
-	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`)
-}
-
-func dirsEqual(a, b string) bool {
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
 }
 
 func checkNotSymlinkOrReparse(path string, mustExistDir bool) error {

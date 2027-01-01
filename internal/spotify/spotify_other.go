@@ -14,6 +14,10 @@ func IsRunning() bool {
 	return false
 }
 
+func isAppExecLink(string) bool {
+	return false
+}
+
 // FindExecutable always returns ("", false) on non-Windows platforms.
 func FindExecutable() (string, bool) {
 	return "", false

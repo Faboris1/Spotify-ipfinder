@@ -24,6 +24,12 @@ func TestOtherPlatformStubs(t *testing.T) {
 	if pd, err := KnownFolderProgramData(); pd != "" || !errors.Is(err, errUnsupportedPlatform) {
 		t.Fatalf("KnownFolderProgramData = (%q, %v); want errUnsupportedPlatform", pd, err)
 	}
+	if sid, err := CurrentUserSID(); sid != "" || !errors.Is(err, errUnsupportedPlatform) {
+		t.Fatalf("CurrentUserSID = (%q, %v); want errUnsupportedPlatform", sid, err)
+	}
+	if err := LaunchDeElevated("/bin/true", nil, "/tmp"); !errors.Is(err, errUnsupportedPlatform) {
+		t.Fatalf("LaunchDeElevated = %v; want errUnsupportedPlatform", err)
+	}
 	if got := DecodeOEM([]byte("hello-oem")); got != "hello-oem" {
 		t.Fatalf("DecodeOEM = %q; want hello-oem", got)
 	}

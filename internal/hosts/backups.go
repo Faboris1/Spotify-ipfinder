@@ -129,25 +129,7 @@ func nextBackupSeq(dir, stamp string) (int, error) {
 // createOnceFileStrict creates path exclusively and reports os.ErrExist when
 // the file is already present.
 func createOnceFileStrict(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(path)
-		return err
-	}
-	return nil
+	return createExclusiveFile(path, data, 0600)
 }
 
 type rotatingBackup struct {
@@ -157,6 +139,9 @@ type rotatingBackup struct {
 }
 
 func pruneRotatingBackups(dir string, keep int) error {
+	if err := winutil.CheckNoSymlinkAncestors(dir); err != nil {
+		return fmt.Errorf("validate rotating backup directory %s: %w", dir, err)
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -176,7 +161,11 @@ func pruneRotatingBackups(dir string, keep int) error {
 	})
 	var removeErrs []error
 	for _, old := range found[:len(found)-keep] {
-		if err := os.Remove(filepath.Join(dir, old.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		full := filepath.Join(dir, old.name)
+		if rp, err := winutil.IsReparsePoint(full); err != nil || rp {
+			continue
+		}
+		if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
 			removeErrs = append(removeErrs, err)
 		}
 	}

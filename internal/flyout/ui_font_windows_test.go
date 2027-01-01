@@ -38,11 +38,13 @@ func renderTextSampleWithFont(t *testing.T, gp *gpGraphics, buf *dibBuffer, font
 	if sf == 0 {
 		t.Fatal("getStringFormat returned 0")
 	}
-	b := gp.newSolidBrush(ColorTextPrimary)
+	b, owned := gp.getSolidBrush(ColorTextPrimary)
 	if b == 0 {
-		t.Fatal("newSolidBrush returned 0")
+		t.Fatal("getSolidBrush returned 0")
 	}
-	defer procGdipDeleteBrush.Call(b)
+	if owned {
+		defer procGdipDeleteBrush.Call(b)
+	}
 
 	u16, err := windows.UTF16FromString(text)
 	if err != nil {

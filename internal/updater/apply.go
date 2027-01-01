@@ -75,6 +75,10 @@ func ApplyBinary(targetExe, stagedExe, expectedSHA256 string) error {
 }
 
 func copyVerifiedTemp(srcPath, destDir, expectedSHA256 string) (string, error) {
+	expected, err := normalizeSHA256Hex(expectedSHA256)
+	if err != nil {
+		return "", fmt.Errorf("invalid expected SHA-256: %w", err)
+	}
 	src, err := openRegularFileNoSymlink(srcPath)
 	if err != nil {
 		return "", fmt.Errorf("open staged binary: %w", err)
@@ -91,21 +95,22 @@ func copyVerifiedTemp(srcPath, destDir, expectedSHA256 string) (string, error) {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	n, err := io.Copy(tmp, io.LimitReader(src, MaxDownloadBytes+1))
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, hasher), io.LimitReader(src, MaxDownloadBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("stage binary in target dir: %w", err)
 	}
 	if n > MaxDownloadBytes {
 		return "", fmt.Errorf("staged binary exceeds %d bytes", MaxDownloadBytes)
 	}
+	if got := hex.EncodeToString(hasher.Sum(nil)); subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+		return "", fmt.Errorf("verify copied binary: SHA-256 mismatch: got %s, want %s", got, expected)
+	}
 	if err := tmp.Sync(); err != nil {
 		return "", fmt.Errorf("sync staged binary: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return "", fmt.Errorf("close staged binary: %w", err)
-	}
-	if err := VerifyFileSHA256(tmpPath, expectedSHA256); err != nil {
-		return "", fmt.Errorf("verify copied binary: %w", err)
 	}
 	keep = true
 	return tmpPath, nil

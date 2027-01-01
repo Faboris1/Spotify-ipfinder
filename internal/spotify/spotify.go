@@ -2,74 +2,71 @@ package spotify
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const (
-	spotifyExeName       = "Spotify.exe"
-	defaultGraceTimeout  = 1500 * time.Millisecond
-	defaultPollInterval  = 100 * time.Millisecond
-	maxRegStringBytes    = 32768
-	maxExpandedPathBytes = 4096
+	spotifyExeName          = "Spotify.exe"
+	defaultGraceTimeout     = 1500 * time.Millisecond
+	defaultForceExitTimeout = 500 * time.Millisecond
+	defaultPollInterval     = 100 * time.Millisecond
+	maxRegStringBytes       = 32768
+	maxExpandedPathBytes    = 4096
+	ioReparseTagAppExecLink = 0x8000001B
 )
 
 type statFunc func(string) (os.FileInfo, error)
 
 type cmdRunner func(ctx context.Context, name string, args ...string) error
 
-func joinWindowsPath(base string, elems ...string) string {
-	trimmed := strings.TrimRight(strings.TrimSpace(base), `\/`)
-	parts := make([]string, 0, len(elems)+1)
-	if trimmed != "" {
-		parts = append(parts, trimmed)
-	}
-	for _, elem := range elems {
-		if e := strings.Trim(strings.TrimSpace(elem), `\/`); e != "" {
-			parts = append(parts, e)
-		}
-	}
-	return strings.Join(parts, `\`)
-}
-
-func resolveSystemDir(getSysDir func() (string, error), systemRoot string) string {
-	if dir, err := getSysDir(); err == nil && strings.TrimSpace(dir) != "" {
-		return strings.TrimRight(strings.TrimSpace(dir), `\/`)
-	}
-	if strings.TrimSpace(systemRoot) == "" {
-		systemRoot = `C:\Windows`
-	}
-	return joinWindowsPath(systemRoot, "System32")
-}
-
 func taskkillPathFromDir(sysDir string) string {
-	return joinWindowsPath(sysDir, "taskkill.exe")
+	return winutil.JoinWindowsPath(sysDir, "taskkill.exe")
 }
 
 // validateSpotifyExePath verifies that raw points to an absolute, non-UNC,
-// regular non-symlink/non-reparse Spotify.exe file with clean ancestors.
+// regular non-symlink/non-reparse Spotify.exe file (or an MSIX App Execution
+// Alias under %LOCALAPPDATA%\Microsoft\WindowsApps\) with clean ancestors.
 func validateSpotifyExePath(raw string, lstat statFunc) (string, bool) {
+	return validateSpotifyExePathIn(raw, os.Getenv("LOCALAPPDATA"), lstat, isAppExecLink)
+}
+
+func validateSpotifyExePathIn(
+	raw string,
+	localAppData string,
+	lstat statFunc,
+	checkAlias func(string) bool,
+) (string, bool) {
 	path := cleanExecutablePath(raw)
 	if path == "" || strings.IndexByte(path, 0) >= 0 {
 		return "", false
 	}
-	if isUNCPath(path) || !filepath.IsAbs(path) {
+	if winutil.IsUNCPath(path) || !filepath.IsAbs(path) {
 		return "", false
 	}
 	if !strings.EqualFold(filepath.Base(path), spotifyExeName) {
 		return "", false
 	}
-	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
+	if err := winutil.CheckNoSymlinkAncestors(filepath.Dir(path)); err != nil {
 		return "", false
 	}
-	if rp, err := winutil.IsReparsePoint(path); err != nil || rp {
+	rp, err := winutil.IsReparsePoint(path)
+	if err != nil {
+		return "", false
+	}
+	if rp {
+		if isAllowedStoreAlias(path, localAppData, checkAlias) {
+			return path, true
+		}
 		return "", false
 	}
 	info, err := lstat(path)
@@ -79,11 +76,75 @@ func validateSpotifyExePath(raw string, lstat statFunc) (string, bool) {
 	return path, true
 }
 
-func isUNCPath(p string) bool {
-	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`)
+func isAllowedStoreAlias(path, localAppData string, checkAlias func(string) bool) bool {
+	if strings.TrimSpace(localAppData) == "" || checkAlias == nil {
+		return false
+	}
+	wantDir := filepath.Join(localAppData, "Microsoft", "WindowsApps")
+	if !winutil.PathsEqual(filepath.Dir(path), wantDir) {
+		return false
+	}
+	return checkAlias(path)
+}
+
+// parseAppExecLinkBuffer decodes a Windows IO_REPARSE_TAG_APPEXECLINK (v3)
+// REPARSE_DATA_BUFFER into package family name, AppUserModelID, and target path.
+func parseAppExecLinkBuffer(buf []byte) (pkgFamily, aumid, targetExe string, ok bool) {
+	if len(buf) < 12 {
+		return "", "", "", false
+	}
+	if binary.LittleEndian.Uint32(buf[0:4]) != ioReparseTagAppExecLink {
+		return "", "", "", false
+	}
+	dataLen := int(binary.LittleEndian.Uint16(buf[4:6]))
+	if dataLen < 4 || 8+dataLen > len(buf) {
+		return "", "", "", false
+	}
+	if binary.LittleEndian.Uint32(buf[8:12]) != 3 {
+		return "", "", "", false
+	}
+	fields := splitUTF16ZStrings(buf[12:8+dataLen], 3)
+	if len(fields) < 3 || fields[0] == "" || fields[1] == "" {
+		return "", "", "", false
+	}
+	return fields[0], fields[1], fields[2], true
+}
+
+func splitUTF16ZStrings(raw []byte, limit int) []string {
+	out := make([]string, 0, limit)
+	var cur []uint16
+	for i := 0; i+1 < len(raw) && len(out) < limit; i += 2 {
+		u := binary.LittleEndian.Uint16(raw[i : i+2])
+		if u == 0 {
+			out = append(out, string(utf16.Decode(cur)))
+			cur = cur[:0]
+			continue
+		}
+		cur = append(cur, u)
+	}
+	return out
+}
+
+func isSafeAUMID(aumid string) bool {
+	if len(aumid) == 0 || len(aumid) > 256 || !strings.ContainsRune(aumid, '!') || strings.Contains(aumid, "..") {
+		return false
+	}
+	for i := 0; i < len(aumid); i++ {
+		c := aumid[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '!' || c == '+' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func findExecutableIn(appData, localAppData string, lstat statFunc) (string, bool) {
+	return findExecutableInWith(appData, localAppData, lstat, isAppExecLink)
+}
+
+func findExecutableInWith(appData, localAppData string, lstat statFunc, checkAlias func(string) bool) (string, bool) {
 	candidates := make([]string, 0, 2)
 	if appData != "" {
 		candidates = append(candidates, filepath.Join(appData, "Spotify", spotifyExeName))
@@ -92,7 +153,7 @@ func findExecutableIn(appData, localAppData string, lstat statFunc) (string, boo
 		candidates = append(candidates, filepath.Join(localAppData, "Microsoft", "WindowsApps", spotifyExeName))
 	}
 	for _, path := range candidates {
-		if valid, ok := validateSpotifyExePath(path, lstat); ok {
+		if valid, ok := validateSpotifyExePathIn(path, localAppData, lstat, checkAlias); ok {
 			return valid, true
 		}
 	}
@@ -136,7 +197,12 @@ func stopWith(
 	if err := run(ctx, tkPath, taskkillArgs(true, sessionID)...); err != nil && isRunning() {
 		return fmt.Errorf("force stop Spotify: %w", err)
 	}
-	return nil
+	forceWait := min(defaultForceExitTimeout, graceTimeout)
+	if forceWait <= 0 {
+		forceWait = defaultForceExitTimeout
+	}
+	_, err = waitForExit(ctx, isRunning, forceWait, pollInterval)
+	return err
 }
 
 func waitForExit(

@@ -327,7 +327,7 @@ func wrapVisible(s string, width int) []string {
 	curW := 0
 	lastBreak := -1
 	for _, r := range s {
-		rw := lipgloss.Width(string(r))
+		rw := runeWidth(r)
 		if curW+rw > width && len(cur) > 0 {
 			split := chooseWrapSplit(cur, lastBreak)
 			lines = append(lines, strings.TrimRight(string(cur[:split]), " "))
@@ -365,7 +365,7 @@ func trimLeadingSpace(runes []rune) []rune {
 func runeSliceWidth(runes []rune) int {
 	w := 0
 	for _, r := range runes {
-		w += lipgloss.Width(string(r))
+		w += runeWidth(r)
 	}
 	return w
 }

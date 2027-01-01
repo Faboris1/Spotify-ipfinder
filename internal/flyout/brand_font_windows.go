@@ -16,6 +16,7 @@ var brandWordmarkTTF []byte
 
 var (
 	procGdipNewPrivateFontCollection          = modGdiplus.NewProc("GdipNewPrivateFontCollection")
+	procGdipDeletePrivateFontCollection       = modGdiplus.NewProc("GdipDeletePrivateFontCollection")
 	procGdipPrivateAddMemoryFont              = modGdiplus.NewProc("GdipPrivateAddMemoryFont")
 	procGdipGetFontCollectionFamilyCount      = modGdiplus.NewProc("GdipGetFontCollectionFamilyCount")
 	procGdipGetFontCollectionFamilyList       = modGdiplus.NewProc("GdipGetFontCollectionFamilyList")
@@ -23,7 +24,6 @@ var (
 	procGdipCloneStringFormat                 = modGdiplus.NewProc("GdipCloneStringFormat")
 
 	brandFontOnce   sync.Once
-	brandFontColl   uintptr
 	brandFontFamily uintptr
 )
 
@@ -40,9 +40,15 @@ const (
 // owned GpFontFamily handle (callers must never delete the returned handle).
 func ensureBrandFontFamily() uintptr {
 	brandFontOnce.Do(func() {
-		brandFontColl, brandFontFamily = loadEmbeddedFontFamily(brandWordmarkTTF)
+		_, brandFontFamily = loadEmbeddedFontFamily(brandWordmarkTTF)
 	})
 	return brandFontFamily
+}
+
+func deletePrivateFontCollection(pfc uintptr) {
+	if pfc != 0 {
+		procGdipDeletePrivateFontCollection.Call(uintptr(unsafe.Pointer(&pfc)))
+	}
 }
 
 func loadEmbeddedFontFamily(data []byte) (uintptr, uintptr) {
@@ -60,11 +66,13 @@ func loadEmbeddedFontFamily(data []byte) (uintptr, uintptr) {
 	)
 	runtime.KeepAlive(data)
 	if st != 0 {
+		deletePrivateFontCollection(pfc)
 		return 0, 0
 	}
 	var count, found int32
 	procGdipGetFontCollectionFamilyCount.Call(pfc, uintptr(unsafe.Pointer(&count)))
 	if count < 1 {
+		deletePrivateFontCollection(pfc)
 		return 0, 0
 	}
 	fams := make([]uintptr, count)
@@ -76,6 +84,7 @@ func loadEmbeddedFontFamily(data []byte) (uintptr, uintptr) {
 	)
 	runtime.KeepAlive(fams)
 	if st != 0 || found < 1 || fams[0] == 0 {
+		deletePrivateFontCollection(pfc)
 		return 0, 0
 	}
 	return pfc, fams[0]
@@ -134,15 +143,40 @@ func (gp *gpGraphics) measureTypoLogicalWidth(text string, font, sf uintptr, max
 	return float32(float64(bound.W) / gp.scale)
 }
 
+func (gp *gpGraphics) ensureWordmarkCache() bool {
+	if gp.wordmarkReady {
+		return gp.wordmarkFont != 0 && gp.wordmarkSF != 0
+	}
+	gp.wordmarkReady = true
+	font, owned := gp.brandWordmarkFont()
+	if font == 0 {
+		return false
+	}
+	sf := newTypoStringFormat()
+	if sf == 0 {
+		if owned {
+			procGdipDeleteFont.Call(font)
+		}
+		return false
+	}
+	gp.wordmarkFont = font
+	gp.wordmarkOwned = owned
+	gp.wordmarkSF = sf
+	gp.wordmarkPart1W = gp.measureTypoLogicalWidth(brandWordmarkPart1, font, sf, 400, 48)
+	return true
+}
+
 func (gp *gpGraphics) drawWordmarkRun(text string, r Rect, font, sf uintptr, argb uint32) {
 	if r.W <= 0 {
 		return
 	}
-	b := gp.newSolidBrush(argb)
+	b, owned := gp.getSolidBrush(argb)
 	if b == 0 {
 		return
 	}
-	defer procGdipDeleteBrush.Call(b)
+	if owned {
+		defer procGdipDeleteBrush.Call(b)
+	}
 	u16, err := windows.UTF16FromString(text)
 	if err != nil || len(u16) <= 1 {
 		return
@@ -163,28 +197,17 @@ func (gp *gpGraphics) drawWordmarkRun(text string, r Rect, font, sf uintptr, arg
 // drawBrandWordmark renders the two-tone Fredoka SemiBold header wordmark
 // ("Spotify " in crisp white + "ipfinder" in Encore bright emerald).
 func (gp *gpGraphics) drawBrandWordmark(r Rect) {
-	font, owned := gp.brandWordmarkFont()
-	if font == 0 {
+	if !gp.ensureWordmarkCache() {
 		return
 	}
-	if owned {
-		defer procGdipDeleteFont.Call(font)
-	}
-	sf := newTypoStringFormat()
-	if sf == 0 {
-		return
-	}
-	defer procGdipDeleteStringFormat.Call(sf)
-
 	procGdipSetTextRenderingHint.Call(gp.g, gpTextRenderingAntiAliasGridFit)
-
 	nr := Rect{X: r.X, Y: r.Y + brandWordmarkOpticalDY, W: r.W, H: r.H}
-	spotifyW := gp.measureTypoLogicalWidth(brandWordmarkPart1, font, sf, nr.W, nr.H)
-	gp.drawWordmarkRun(brandWordmarkPart1, nr, font, sf, ColorTextPrimary)
+	spotifyW := gp.wordmarkPart1W
+	gp.drawWordmarkRun(brandWordmarkPart1, nr, gp.wordmarkFont, gp.wordmarkSF, ColorTextPrimary)
 	gp.drawWordmarkRun(brandWordmarkPart2, Rect{
 		X: nr.X + spotifyW,
 		Y: nr.Y,
 		W: nr.W - spotifyW,
 		H: nr.H,
-	}, font, sf, ColorBrandGreenHover)
+	}, gp.wordmarkFont, gp.wordmarkSF, ColorBrandGreenHover)
 }

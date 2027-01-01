@@ -164,8 +164,8 @@ func TestElevatedProtectedIPCDirWriteAndStaleCleanup(t *testing.T) {
 	if code := handleElevatedApplyWith(context.Background(), reqPath, ed); code != 0 {
 		t.Fatalf("code=%d stderr=%q", code, stderr.String())
 	}
-	if len(order) < 2 || order[0] != "backup:"+backupDir || order[1] != "ipc:"+ipcDir {
-		t.Fatalf("expected parent backupDir secured strictly before ipcDir, got order=%v", order)
+	if len(order) != 2 || order[0] != "backup:"+backupDir || order[1] != "ipc:"+ipcDir {
+		t.Fatalf("expected parent backupDir secured ONCE strictly before ipcDir, got order=%v", order)
 	}
 	// If parent backupDir fails owner verification, ipcDir must NOT be created/secured.
 	order = nil
@@ -196,13 +196,30 @@ func TestElevatedProtectedIPCDirWriteAndStaleCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	order = nil
-	ed.autostartRoots = []string{autoRoot}
+	// Simulate over-the-shoulder UAC: autostartRoots points to the elevated admin's
+	// temp dir, while autoRes lives in a different non-admin user's temp dir.
+	ed.autostartRoots = []string{t.TempDir()}
 	ed.uninstallTask = func(context.Context) error { return nil }
 	if code := handleElevatedAutostartWith(context.Background(), "uninstall", autoRes, ed); code != 0 {
-		t.Fatalf("autostart IPC code=%d stderr=%q", code, stderr.String())
+		t.Fatalf("autostart over-the-shoulder UAC IPC code=%d stderr=%q", code, stderr.String())
 	}
 	if len(order) != 2 || order[0] != "backup:"+backupDir || order[1] != "ipc:"+ipcDir {
-		t.Fatalf("autostart expected parent backupDir before ipcDir, got %v", order)
+		t.Fatalf("autostart expected parent backupDir once before ipcDir, got %v", order)
+	}
+	if _, err := os.Stat(autoRes); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("over-the-shoulder autostart wrote to user autoRes instead of protectedIPCDir: %v", err)
+	}
+	// Corrupt/missing autostart request JSON must propagate readJSON error instead of
+	// being swallowed into an "invalid IPC result filename" error.
+	if err := os.WriteFile(autoReq, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	if code := handleElevatedAutostartWith(context.Background(), "uninstall", autoRes, ed); code != 1 {
+		t.Fatalf("expected 1 on corrupt autostart request JSON, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "decode json") || strings.Contains(stderr.String(), "invalid IPC result filename") {
+		t.Fatalf("expected propagated readJSON error, got stderr=%q", stderr.String())
 	}
 	// Result MUST be written to Admin-owned ipcDir, NEVER to user-writable tempResPath.
 	if _, err := os.Stat(tempResPath); !errors.Is(err, os.ErrNotExist) {
@@ -1001,8 +1018,8 @@ func TestElevatedHelpersFailClosedWhenProtectedIPCEmpty(t *testing.T) {
 		requireProtectedIPC: true,
 		isElevated:          func() bool { return false },
 	}
-	gotPath, err := resolveElevatedResultPath(nonElevReq, nonElevRes, "", "apply", edNonElev)
-	if err != nil || gotPath != nonElevRes {
-		t.Fatalf("non-elevated resolveElevatedResultPath = (%q, %v); want (%q, nil)", gotPath, err, nonElevRes)
+	gotPath, prepDir, err := resolveElevatedResultPath(nonElevReq, nonElevRes, "", "apply", edNonElev)
+	if err != nil || gotPath != nonElevRes || prepDir != "" {
+		t.Fatalf("non-elevated resolveElevatedResultPath = (%q, %q, %v); want (%q, \"\", nil)", gotPath, prepDir, err, nonElevRes)
 	}
 }

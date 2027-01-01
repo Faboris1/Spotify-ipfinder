@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"syscall"
 	"time"
 	"unsafe"
@@ -16,6 +17,8 @@ import (
 
 const (
 	seeMaskNoCloseProcess = 0x00000040
+	seeMaskFlagNoUI       = 0x00000400
+	shellExecExFlags      = seeMaskNoCloseProcess | seeMaskFlagNoUI
 	swHide                = 0
 	errorCancelled        = syscall.Errno(1223)
 	waitObject0           = 0x00000000
@@ -78,7 +81,7 @@ func shellExecuteEx(verb, exe, params, cwd string) (uintptr, error) {
 		return 0, err
 	}
 	info := shellExecuteInfo{
-		fMask:        seeMaskNoCloseProcess,
+		fMask:        shellExecExFlags,
 		lpVerb:       verbPtr,
 		lpFile:       exePtr,
 		lpParameters: paramsPtr,
@@ -87,6 +90,11 @@ func shellExecuteEx(verb, exe, params, cwd string) (uintptr, error) {
 	}
 	info.cbSize = uint32(unsafe.Sizeof(info))
 	ret, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&info)))
+	runtime.KeepAlive(verbPtr)
+	runtime.KeepAlive(exePtr)
+	runtime.KeepAlive(paramsPtr)
+	runtime.KeepAlive(cwdPtr)
+	runtime.KeepAlive(&info)
 	if ret == 0 {
 		if callErr == nil || callErr == syscall.Errno(0) {
 			callErr = errors.New("ShellExecuteExW failed")

@@ -60,11 +60,11 @@ func RenderHeader(w io.Writer, t Theme, appName, version, statusLine string) {
 }
 
 func formatHeader(t Theme, appName, version, statusLine string) string {
-	title := t.BoldWhite(appName)
+	title := t.BoldWhite(SanitizeText(appName))
 	if version != "" {
-		title += "  " + t.Muted(version)
+		title += "  " + t.Muted(SanitizeText(version))
 	}
-	sub := statusLine
+	sub := SanitizeText(statusLine)
 	if sub == "" {
 		sub = i18n.T("ui.subtitle.default")
 	}
@@ -183,14 +183,14 @@ func formatStepOKLine(t Theme, label, detail, elapsed string) string {
 	var b strings.Builder
 	b.WriteString(textIndent)
 	b.WriteString("✅ ")
-	b.WriteString(t.BoldWhite(label))
+	b.WriteString(t.BoldWhite(SanitizeText(label)))
 	if detail != "" {
 		b.WriteString("   ")
-		b.WriteString(t.Secondary(detail))
+		b.WriteString(t.Secondary(SanitizeText(detail)))
 	}
 	if elapsed != "" {
 		b.WriteString("  ")
-		b.WriteString(t.Muted(elapsed))
+		b.WriteString(t.Muted(SanitizeText(elapsed)))
 	}
 	b.WriteByte('\n')
 	return b.String()
@@ -232,6 +232,10 @@ func RenderStepInfo(w io.Writer, t Theme, label, detail string) {
 // When selectedIdx matches a 0-based row index, that row is highlighted while
 // preserving the exact 64-column visual width on every line.
 func FormatWorkingTable(t Theme, rows []TableRow, totalDomains, selectedIdx int) string {
+	return formatWorkingTableWithTotal(t, rows, totalDomains, selectedIdx, len(rows))
+}
+
+func formatWorkingTableWithTotal(t Theme, rows []TableRow, totalDomains, selectedIdx, totalRows int) string {
 	headers := [6]string{
 		i18n.T("ui.table.col_index"),
 		i18n.T("ui.table.col_ip"),
@@ -240,7 +244,7 @@ func FormatWorkingTable(t Theme, rows []TableRow, totalDomains, selectedIdx int)
 		i18n.T("ui.table.col_covers"),
 		i18n.T("ui.table.col_status"),
 	}
-	titleText := i18n.Tf("ui.table.title", len(rows))
+	titleText := i18n.Tf("ui.table.title", totalRows)
 
 	var b strings.Builder
 	writeBoxTop(&b, t, titleText, tableInnerWidth)
@@ -261,9 +265,9 @@ func FormatWorkingTable(t Theme, rows []TableRow, totalDomains, selectedIdx int)
 	} else {
 		for i, r := range rows {
 			if i == selectedIdx {
-				writeSelectedTableRow(&b, t, i, r, totalDomains)
+				writeSelectedTableRow(&b, t, r, totalDomains)
 			} else {
-				writeTableRow(&b, t, formatDataRow(t, i, r, totalDomains))
+				writeTableRow(&b, t, formatDataRow(t, r, totalDomains))
 			}
 		}
 	}
@@ -286,7 +290,7 @@ type rowCellData struct {
 	align int // -1 left, 0 center, 1 right
 }
 
-func buildRowCellData(rowPos int, r TableRow, totalDomains int) [6]rowCellData {
+func buildRowCellData(r TableRow, totalDomains int) [6]rowCellData {
 	tot := r.Total
 	if tot == 0 {
 		tot = totalDomains
@@ -301,8 +305,9 @@ func buildRowCellData(rowPos int, r TableRow, totalDomains int) [6]rowCellData {
 	if r.MiscOK {
 		miscText, miscFG = "✅", colorGreen
 	}
-	statText := fitVisible(formatStatusPlain(rowPos, r.Working), tableColWidths[5])
-	statFG := statusColor(rowPos, r.Working)
+	isBest := r.Working && r.Index == 1
+	statText := fitVisible(formatStatusPlain(isBest, r.Working), tableColWidths[5])
+	statFG := statusColor(isBest, r.Working)
 	return [6]rowCellData{
 		{text: fitVisible(strconv.Itoa(r.Index), tableColWidths[0]), fg: colorMuted, align: 1},
 		{text: fitVisible(r.IP, tableColWidths[1]), fg: colorWhite, bold: true, align: -1},
@@ -324,8 +329,8 @@ func alignPlain(s string, width, align int) string {
 	}
 }
 
-func formatDataRow(t Theme, rowPos int, r TableRow, totalDomains int) [6]string {
-	data := buildRowCellData(rowPos, r, totalDomains)
+func formatDataRow(t Theme, r TableRow, totalDomains int) [6]string {
+	data := buildRowCellData(r, totalDomains)
 	var cells [6]string
 	for i, c := range data {
 		cells[i] = alignPlain(t.renderFG(c.fg, c.bold, c.text), tableColWidths[i], c.align)
@@ -333,8 +338,8 @@ func formatDataRow(t Theme, rowPos int, r TableRow, totalDomains int) [6]string 
 	return cells
 }
 
-func writeSelectedTableRow(w io.Writer, t Theme, rowPos int, r TableRow, totalDomains int) {
-	data := buildRowCellData(rowPos, r, totalDomains)
+func writeSelectedTableRow(w io.Writer, t Theme, r TableRow, totalDomains int) {
+	data := buildRowCellData(r, totalDomains)
 	var inner strings.Builder
 	inner.WriteString(t.renderRowCell(colorBrightGreen, true, "❯"))
 	sep := t.renderRowCell(colorMuted, false, tableColSpacing)
@@ -384,8 +389,8 @@ func latencyColor(d time.Duration, failed bool) lipgloss.Color {
 	return colorAmber
 }
 
-func formatStatusPlain(rowPos int, working bool) string {
-	if working && rowPos == 0 {
+func formatStatusPlain(isBest, working bool) string {
+	if isBest {
 		return i18n.T("ui.table.status_best")
 	}
 	if working {
@@ -394,8 +399,8 @@ func formatStatusPlain(rowPos int, working bool) string {
 	return i18n.T("ui.table.status_partial")
 }
 
-func statusColor(rowPos int, working bool) lipgloss.Color {
-	if working && rowPos == 0 {
+func statusColor(isBest, working bool) lipgloss.Color {
+	if isBest {
 		return colorBrightGreen
 	}
 	if working {
@@ -430,6 +435,13 @@ func writeBoxBottom(w io.Writer, t Theme, innerWidth int) {
 	fmt.Fprintf(w, "%s\n", t.Muted("╰"+strings.Repeat("─", innerWidth)+"╯"))
 }
 
+func runeWidth(r rune) int {
+	if r >= 0x20 && r < 0x7f {
+		return 1
+	}
+	return lipgloss.Width(string(r))
+}
+
 func fitVisible(s string, width int) string {
 	if width <= 0 || s == "" {
 		return ""
@@ -441,7 +453,7 @@ func fitVisible(s string, width int) string {
 	var b strings.Builder
 	cur := 0
 	for _, r := range plain {
-		rw := lipgloss.Width(string(r))
+		rw := runeWidth(r)
 		if cur+rw > width {
 			break
 		}
@@ -508,10 +520,10 @@ func RenderSummary(w io.Writer, t Theme, title, elapsed string, lines []string, 
 
 // RenderEmptyState prints an amber-accent empty state with actionable recovery hints.
 func RenderEmptyState(w io.Writer, t Theme, title string, hints []string) {
-	header := t.Amber("▲") + " " + t.BoldWhite(title)
+	header := t.Amber("▲") + " " + t.BoldWhite(SanitizeText(title))
 	formatted := make([]string, len(hints))
 	for i, h := range hints {
-		formatted[i] = fmt.Sprintf("%d. %s", i+1, h)
+		formatted[i] = fmt.Sprintf("%d. %s", i+1, SanitizeText(h))
 	}
 	writeAccentBlock(w, t, colorAmber, header, formatted)
 }
@@ -523,7 +535,7 @@ func RenderPermissionNotice(w io.Writer, t Theme, action string) {
 	}
 	header := t.Amber("▲") + " " + t.BoldWhite(i18n.T("ui.permission.title"))
 	lines := []string{
-		i18n.Tf("ui.permission.body", action),
+		i18n.Tf("ui.permission.body", SanitizeText(action)),
 		i18n.T("ui.permission.note"),
 	}
 	writeAccentBlock(w, t, colorAmber, header, lines)

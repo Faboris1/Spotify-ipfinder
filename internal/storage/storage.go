@@ -11,6 +11,7 @@ import (
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const (
@@ -71,8 +72,20 @@ func openRegularIPsFile(path string) (*os.File, error) {
 }
 
 // openRegularFile opens path for reading after verifying it is a regular,
-// non-symlink file no larger than limit bytes. label names the file kind in errors.
+// non-symlink, non-reparse-point file with no symlink/reparse ancestors and no larger than limit bytes.
+// label names the file kind in errors.
 func openRegularFile(path, label string, limit int64) (*os.File, error) {
+	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
+		return nil, fmt.Errorf("refusing symlink or reparse-point ancestor for %s %s: %w", label, path, err)
+	}
+	if reparse, err := winutil.IsReparsePoint(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("inspect %s %s: %w", label, path, err)
+	} else if reparse {
+		return nil, fmt.Errorf("refusing reparse point %s %s: %w", label, path, winutil.ErrReparsePoint)
+	}
 	linfo, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
@@ -102,9 +115,9 @@ func openRegularFile(path, label string, limit int64) (*os.File, error) {
 }
 
 // LoadIPs reads public IPv4 addresses from path, stripping a leading UTF-8 BOM
-// and # comments, splitting on any whitespace, filtering non-public RFC ranges,
-// and deduplicating while preserving order. A missing file returns an empty
-// slice with a nil error.
+// and # comments, extracting the first whitespace-delimited token per line,
+// filtering non-public RFC ranges, and deduplicating while preserving order.
+// A missing file returns an empty slice with a nil error.
 func LoadIPs(path string) ([]string, error) {
 	f, err := openRegularIPsFile(path)
 	if err != nil {
@@ -215,6 +228,16 @@ func WriteResults(path string, generatedAt time.Time, results []ResultEntry, tot
 }
 
 func checkReplaceTarget(dst string) error {
+	if err := winutil.CheckNoSymlinkAncestors(dst); err != nil {
+		return fmt.Errorf("refusing symlink or reparse-point ancestor for target %s: %w", dst, err)
+	}
+	if reparse, err := winutil.IsReparsePoint(dst); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("inspect target %s: %w", dst, err)
+		}
+	} else if reparse {
+		return fmt.Errorf("refusing to replace reparse point target %s: %w", dst, winutil.ErrReparsePoint)
+	}
 	info, err := os.Lstat(dst)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

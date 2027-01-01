@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -28,8 +29,60 @@ func cleanNonEmptyPath(path string) (string, error) {
 	return filepath.Clean(trimmed), nil
 }
 
-func isUNCPath(p string) bool {
+// IsUNCPath reports whether p uses a UNC/device prefix (`\\` or `//`).
+func IsUNCPath(p string) bool {
 	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`)
+}
+
+// HasControlChars reports whether s contains ASCII C0 (<=0x1f), DEL (0x7f),
+// or Unicode C1 (0x80..0x9f) control characters.
+func HasControlChars(s string) bool {
+	for _, r := range s {
+		if r <= 0x1f || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
+
+// JoinWindowsPath joins base and elems using backslashes, trimming outer
+// whitespace and duplicate separators.
+func JoinWindowsPath(base string, elems ...string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(base), `\/`)
+	parts := make([]string, 0, len(elems)+1)
+	if trimmed != "" {
+		parts = append(parts, trimmed)
+	}
+	for _, elem := range elems {
+		if e := strings.Trim(strings.TrimSpace(elem), `\/`); e != "" {
+			parts = append(parts, e)
+		}
+	}
+	return strings.Join(parts, `\`)
+}
+
+// ResolveSystemDir returns the System32 directory from getSysDir, falling back
+// to <systemRoot>\System32 (or C:\Windows\System32 when systemRoot is empty).
+func ResolveSystemDir(getSysDir func() (string, error), systemRoot string) string {
+	if getSysDir != nil {
+		if dir, err := getSysDir(); err == nil && strings.TrimSpace(dir) != "" {
+			return strings.TrimRight(strings.TrimSpace(dir), `\/`)
+		}
+	}
+	if strings.TrimSpace(systemRoot) == "" {
+		systemRoot = `C:\Windows`
+	}
+	return JoinWindowsPath(systemRoot, "System32")
+}
+
+// PathsEqual compares two cleaned filesystem paths (case-insensitively on Windows).
+func PathsEqual(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 // CheckNoSymlinkAncestors walks path and all existing ancestor directories up

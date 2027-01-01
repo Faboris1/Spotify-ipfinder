@@ -504,15 +504,62 @@ func TestLatencyEvenSamplesAndPartialFailure(t *testing.T) {
 	})
 }
 
-func TestAcquireCancellation(t *testing.T) {
-	sem := make(chan struct{}, 1)
-	sem <- struct{}{} // saturate semaphore
+func TestFullCheckConcurrencyBoundAndStage1Canonicalize(t *testing.T) {
+	var inFlight, maxInFlight atomic.Int64
+	srv := newLocalTLSServerWithCert(t, []string{"open.spotify.com", "api.spotify.com"}, func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		inFlight.Add(-1)
+		if r.Host == "api.spotify.com" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	ip, port := serverHostPort(t, srv)
+	p := New(Options{
+		Port:           port,
+		Timeout:        2 * time.Second,
+		Concurrency:    2,
+		LatencyProbes:  2,
+		RootCAs:        testCertPool(t, srv),
+		AllowNonPublic: true,
+	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	// CheckStage1 canonicalizes whitespace-padded IP strings.
+	alive, err := p.CheckStage1(context.Background(), []string{"  " + ip + "  "})
+	if err != nil || !slices.Equal(alive, []string{ip}) {
+		t.Fatalf("CheckStage1 canonicalize: alive=%v err=%v want [%s]", alive, err, ip)
+	}
 
-	if acquire(ctx, sem) {
-		t.Error("acquire returned true on canceled ctx with saturated semaphore")
+	checks := []domains.DomainCheck{
+		{Host: "open.spotify.com", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200}},
+		{Host: "api.spotify.com", Path: "/v1/me", Method: http.MethodGet, ExpectedCodes: []int{401}},
+	}
+	res, err := p.FullCheck(context.Background(), []string{ip, ip}, checks)
+	if err != nil || len(res) != 2 {
+		t.Fatalf("FullCheck: len=%d err=%v", len(res), err)
+	}
+	if maxInFlight.Load() > 2 {
+		t.Errorf("max in-flight probes = %d; want <= Concurrency (2)", maxInFlight.Load())
+	}
+
+	// Verify zero-alloc ASCII fold matching handles mixed case and edge cases.
+	if !isGeoBlocked("https://open.spotify.com/GeoBlock", nil) {
+		t.Error("expected mixed-case Location /GeoBlock detected")
+	}
+	if !isGeoBlocked("", []byte("prefix NOT AVAILABLE IN YOUR COUNTRY suffix")) {
+		t.Error("expected uppercase body marker detected")
+	}
+	if isGeoBlocked("https://open.spotify.com/ok", []byte("clean spotify body")) {
+		t.Error("unexpected geoblock false positive")
 	}
 }
 

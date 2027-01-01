@@ -4,6 +4,7 @@ package tray
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -33,7 +34,14 @@ var (
 	confirming  atomic.Bool
 	messageBoxW = func(text, caption *uint16, flags uintptr) uintptr {
 		res, _, _ := procMessageBoxW.Call(0, uintptr(unsafe.Pointer(text)), uintptr(unsafe.Pointer(caption)), flags)
+		runtime.KeepAlive(text)
+		runtime.KeepAlive(caption)
 		return res
+	}
+	getCursorPosFn = func(pt *winPoint) bool {
+		ret, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(pt)))
+		runtime.KeepAlive(pt)
+		return ret != 0
 	}
 )
 
@@ -63,6 +71,15 @@ func MessageBoxError(title, message string) {
 	messageBoxW(mPtr, tPtr, mbOK|mbIconError|mbTopMost)
 }
 
+func (c *Controller) popupMenuAnchor() winPoint {
+	var pt winPoint
+	if getCursorPosFn(&pt) {
+		return pt
+	}
+	x, y := c.trayAnchorOrWorkArea()
+	return winPoint{x: x, y: y}
+}
+
 func (c *Controller) showPopupMenu() {
 	if c.menuOpen || c.closed.Load() {
 		return
@@ -80,8 +97,7 @@ func (c *Controller) showPopupMenu() {
 		return
 	}
 
-	var pt winPoint
-	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	pt := c.popupMenuAnchor()
 	procSetForegroundWindow.Call(hwnd)
 
 	flags := uintptr(tpmLeftAlign | tpmBottomAlign | tpmRightButton | tpmReturnCmd)
@@ -147,6 +163,7 @@ func appendMenuEntry(menu uintptr, spec MenuItemSpec) error {
 			flags |= mfGrayed
 		}
 		ret, _, callErr := procAppendMenuW.Call(menu, flags, sub, uintptr(unsafe.Pointer(labelPtr)))
+		runtime.KeepAlive(labelPtr)
 		if ret == 0 {
 			procDestroyMenu.Call(sub)
 			return fmt.Errorf("tray: AppendMenuW submenu failed: %w", callErr)
@@ -160,7 +177,9 @@ func appendMenuEntry(menu uintptr, spec MenuItemSpec) error {
 	if spec.Checked && !spec.Radio {
 		flags |= mfChecked
 	}
-	if ret, _, callErr := procAppendMenuW.Call(menu, flags, uintptr(spec.ID), uintptr(unsafe.Pointer(labelPtr))); ret == 0 {
+	ret, _, callErr := procAppendMenuW.Call(menu, flags, uintptr(spec.ID), uintptr(unsafe.Pointer(labelPtr)))
+	runtime.KeepAlive(labelPtr)
+	if ret == 0 {
 		return fmt.Errorf("tray: AppendMenuW failed: %w", callErr)
 	}
 	if spec.Radio && spec.Checked {

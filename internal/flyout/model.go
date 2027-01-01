@@ -219,10 +219,21 @@ func (s *State) SetReducedMotion(reduced bool) {
 func (s *State) ResetInteraction() {
 	s.Hovered = ControlNone
 	s.Pressed = ControlNone
+	s.Focused = ControlNone
 	s.FocusVisible = false
 	clear(s.Anim.HoverTweens)
 	clear(s.Anim.PressTweens)
 	s.Anim.SetFocusVisible(false, true)
+}
+
+func countWorkingServers(snap Snapshot) int {
+	n := 0
+	for _, srv := range snap.Servers {
+		if srv.Working {
+			n++
+		}
+	}
+	return n
 }
 
 // WorkingServers returns only servers marked Working in snap.
@@ -359,6 +370,8 @@ func (s *State) SetTab(tab Tab) {
 	s.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, dir, false)
 	if s.FocusVisible {
 		s.Focused = tabControlID(tab)
+	} else {
+		s.Focused = ControlNone
 	}
 	if s.TargetScrollY > lay.MaxScrollY {
 		s.TargetScrollY = lay.MaxScrollY

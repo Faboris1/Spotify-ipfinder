@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -38,7 +39,7 @@ func forwardDataDirArgs(cfg config, explicit map[string]bool) []string {
 	if cfg.DataDir != "" {
 		args = append(args, "--data-dir", cfg.DataDir)
 	}
-	if cfg.HostsPath != "" && cfg.HostsPath != hosts.DefaultHostsPath {
+	if cfg.HostsPath != "" && !strings.EqualFold(filepath.Clean(cfg.HostsPath), filepath.Clean(hosts.DefaultHostsPath)) {
 		args = append(args, "--hosts-path", cfg.HostsPath)
 	}
 	args = appendBoolFlag(args, explicit, "extra-cdn", cfg.ExtraCDN)
@@ -196,9 +197,12 @@ func overlayWatchdogConfig(cfg config, appCfg appcfg.Config) appcfg.Config {
 		out.Concurrency = cfg.Concurrency
 	}
 	if cfg.Timeout > 0 {
-		sec := int(cfg.Timeout.Seconds())
-		if sec <= 0 {
+		sec := int(cfg.Timeout.Round(time.Second).Seconds())
+		if sec < 1 {
 			sec = 1
+		}
+		if sec > 30 {
+			sec = 30
 		}
 		out.TimeoutSec = sec
 	}
@@ -219,6 +223,10 @@ func buildWatchdogDeps(cfg config, appCfg appcfg.Config, d deps, onUpdate func(w
 	if prober == nil {
 		prober = makeProber(cfg, nil, nil)
 	}
+	saveConfig := d.saveConfig
+	if saveConfig == nil {
+		saveConfig = appcfg.Save
+	}
 	wd := watchdog.Deps{
 		Config: svcCfg, DataDir: d.baseDir, HostsPath: d.hostsPath,
 		ProtectedBackupDir:        hosts.ProtectedBackupDir(),
@@ -231,7 +239,7 @@ func buildWatchdogDeps(cfg config, appCfg appcfg.Config, d deps, onUpdate func(w
 		RemoveManaged: d.removeManaged, RemoveManagedResult: removeResult,
 		RestoreHosts: d.restoreHosts, FlushDNS: d.flushDNS,
 		RestartSpotify: d.restartSpotify, SpotifyRunning: d.spotifyRunning, IsAdmin: d.isAdmin,
-		CheckUpdate: checkUpdate, SaveConfig: appcfg.Save,
+		CheckUpdate: checkUpdate, SaveConfig: saveConfig,
 		ConfigCorrupt: d.configLoadErr != nil,
 		OnUpdate:      onUpdate, OnNotify: onNotify, OnEvent: onEvent,
 	}
@@ -277,7 +285,7 @@ func newWatchActionHandler(watchCtx context.Context, svc *watchdog.Service, spaw
 	return func(action string) {
 		switch action {
 		case "pause":
-			svc.SetManualPaused(!svc.Snapshot().ManualPaused)
+			svc.TogglePause()
 		case "scan":
 			spawn(func() { svc.FullScanAndApply(watchCtx, "manual", true, false) })
 		case "light":
@@ -320,7 +328,6 @@ func runWatch(ctx context.Context, cfg config, appCfg appcfg.Config, d deps) int
 	}
 	svc := newWatchdogService(cfg, appCfg, d, nil, nil, nil)
 	wd := watchdog.NewWatchdog(svc, d.now)
-	svc.SetWakeFunc(wd.Wake)
 	wd.Start(watchCtx)
 
 	err := d.runWatchUI(watchCtx, d.stdin, d.stdout, d.theme, svc.Snapshot, newWatchActionHandler(watchCtx, svc, spawn))

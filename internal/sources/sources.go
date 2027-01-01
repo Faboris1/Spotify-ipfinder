@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 	"github.com/Faboris1/Spotify-ipfinder/internal/netutil"
 )
@@ -31,8 +32,6 @@ const (
 	maxSourceURLs         = 32
 	utf8BOM               = "\xef\xbb\xbf"
 )
-
-var spotifyZones = []string{"spotify.com", "scdn.co", "spotifycdn.com", "spotifycdn.net"}
 
 var defaultURLList = []string{
 	"https://raw.githubusercontent.com/ImMALWARE/dns.malw.link/master/hosts",
@@ -49,9 +48,10 @@ func DefaultURLs() []string {
 	return slices.Clone(defaultURLList)
 }
 
-// newDefaultClient returns an HTTP client honoring HTTP_PROXY/HTTPS_PROXY/NO_PROXY
-// from the environment, enforcing TLS 1.2+, blocking non-HTTPS redirects, userinfo,
-// and connections to non-public IP addresses at both redirect and dial time.
+// newDefaultClient returns an HTTP client honoring HTTPS_PROXY/NO_PROXY
+// from the environment, enforcing TLS 1.2+, HTTP/2 & keep-alives, blocking
+// non-HTTPS redirects, userinfo, and connections to non-public IP addresses
+// at both redirect and dial time.
 func newDefaultClient() *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   defaultRequestTimeout,
@@ -60,9 +60,11 @@ func newDefaultClient() *http.Client {
 	return &http.Client{
 		Timeout: defaultRequestTimeout,
 		Transport: &http.Transport{
-			Proxy:             http.ProxyFromEnvironment,
-			DialContext:       netutil.NewSafeDialContext(net.DefaultResolver.LookupNetIP, dialer.DialContext, defaultDialAttempt),
-			DisableKeepAlives: true,
+			Proxy:               http.ProxyFromEnvironment,
+			DialContext:         netutil.NewSafeDialContext(net.DefaultResolver.LookupNetIP, dialer.DialContext, defaultDialAttempt),
+			ForceAttemptHTTP2:   true,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     30 * time.Second,
 			TLSClientConfig: &tls.Config{
 				MinVersion: tls.VersionTLS12,
 			},
@@ -71,7 +73,19 @@ func newDefaultClient() *http.Client {
 	}
 }
 
+func closeDefaultIdleConns(client *http.Client) {
+	if client == nil {
+		return
+	}
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
+}
+
 func validateSourceURL(rawURL string) error {
+	if strings.ContainsFunc(rawURL, func(r rune) bool { return r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) }) {
+		return errors.New("refusing source URL with control characters")
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("invalid source URL: %w", err)
@@ -151,6 +165,7 @@ func FetchOnlineIPs(ctx context.Context, urls []string, client *http.Client, con
 	strict := client == nil
 	if strict {
 		client = newDefaultClient()
+		defer closeDefaultIdleConns(client)
 	}
 	if concurrency <= 0 {
 		concurrency = defaultConcurrency
@@ -307,7 +322,7 @@ func extractSpotifyIP(line string) (string, bool) {
 	}
 	matched := false
 	for _, host := range fields[1:] {
-		if containsSpotifyKeyword(strings.ToLower(host)) {
+		if domains.IsSpotifyHostname(host) {
 			matched = true
 			break
 		}
@@ -320,18 +335,6 @@ func extractSpotifyIP(line string) (string, bool) {
 		return "", false
 	}
 	return addr.String(), true
-}
-
-func containsSpotifyKeyword(lower string) bool {
-	for _, tok := range strings.Fields(lower) {
-		host := strings.TrimSuffix(tok, ".")
-		for _, zone := range spotifyZones {
-			if host == zone || strings.HasSuffix(host, "."+zone) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // sanitizeWarning strips ANSI CSI escape sequences and C0/C1 control characters

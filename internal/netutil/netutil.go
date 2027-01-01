@@ -20,21 +20,21 @@ import (
 const (
 	defaultMaxRedirects = 10
 	defaultDialTimeout  = 3 * time.Second
+	maxDialAttempts     = 8
 )
 
-// nonPublicIPv6Prefixes lists special-purpose IPv6 ranges that must never be
-// dialed as public hosts even when netip.Addr.IsGlobalUnicast reports true.
+var ipv6GlobalUnicastRange = netip.MustParsePrefix("2000::/3")
+
+// nonPublicIPv6Prefixes lists special-purpose prefixes inside 2000::/3 that
+// must never be dialed as public hosts.
 var nonPublicIPv6Prefixes = []netip.Prefix{
-	netip.MustParsePrefix("::ffff:0:0:0/96"), // SIIT IPv4-translated (RFC 2765)
-	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix (RFC 6052)
-	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use prefix (RFC 8215)
-	netip.MustParsePrefix("100::/64"),        // Discard-Only (RFC 6666)
-	netip.MustParsePrefix("2001::/32"),       // Teredo tunneling (RFC 4380)
-	netip.MustParsePrefix("2001:2::/48"),     // Benchmarking (RFC 5180)
-	netip.MustParsePrefix("2001:20::/28"),    // ORCHIDv2 (RFC 7343)
-	netip.MustParsePrefix("2001:db8::/32"),   // Documentation (RFC 3849)
-	netip.MustParsePrefix("2002::/16"),       // 6to4 (RFC 3056)
-	netip.MustParsePrefix("3fff::/20"),       // Documentation (RFC 9637)
+	netip.MustParsePrefix("2001::/32"),     // Teredo tunneling (RFC 4380)
+	netip.MustParsePrefix("2001:2::/48"),   // Benchmarking (RFC 5180)
+	netip.MustParsePrefix("2001:10::/28"),  // ORCHIDv1 (RFC 4843)
+	netip.MustParsePrefix("2001:20::/28"),  // ORCHIDv2 (RFC 7343)
+	netip.MustParsePrefix("2001:db8::/32"), // Documentation (RFC 3849)
+	netip.MustParsePrefix("2002::/16"),     // 6to4 (RFC 3056)
+	netip.MustParsePrefix("3fff::/20"),     // Documentation (RFC 9637)
 }
 
 // LookupNetIPFunc resolves a hostname to IP addresses.
@@ -45,28 +45,16 @@ type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, 
 
 // IsPublicAddr reports whether addr is a globally routable public IP address.
 // IPv4 addresses are validated via iputil.IsPublicIPv4. IPv6 addresses must be
-// unzoned global unicast addresses outside private, loopback, link-local,
-// multicast, unspecified, IPv4-mapped/translated, NAT64, 6to4, Teredo, and
-// documentation prefixes.
+// unzoned addresses within 2000::/3 outside Teredo, benchmarking, ORCHID, 6to4,
+// and documentation prefixes.
 func IsPublicAddr(addr netip.Addr) bool {
-	if !addr.IsValid() || addr.Zone() != "" {
-		return false
-	}
-	if addr.Is4In6() {
+	if !addr.IsValid() || addr.Zone() != "" || addr.Is4In6() {
 		return false
 	}
 	if addr.Is4() {
 		return iputil.IsPublicIPv4(addr)
 	}
-	if !addr.Is6() ||
-		!addr.IsGlobalUnicast() ||
-		addr.IsPrivate() ||
-		addr.IsLoopback() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() {
+	if !addr.Is6() || !ipv6GlobalUnicastRange.Contains(addr) {
 		return false
 	}
 	for _, prefix := range nonPublicIPv6Prefixes {
@@ -79,12 +67,12 @@ func IsPublicAddr(addr netip.Addr) bool {
 
 // NewSafeDialContext returns a DialContext function that validates targets as
 // public IPs, dials IPv4 addresses before IPv6 so unreachable IPv6 does not
-// consume the full request deadline, and bounds each dial attempt by
-// perAttempt (when > 0).
+// consume the full request deadline, bounds DNS lookup and each dial attempt by
+// perAttempt (when > 0), and caps dialed IP attempts.
 //
-// Proxy policy: when an HTTP/HTTPS/ALL proxy is configured in the environment,
+// Proxy policy: when HTTPS_PROXY/https_proxy is configured in the environment,
 // dialing that exact proxy host:port is permitted even if it resolves to a
-// loopback or private address so HTTP_PROXY/HTTPS_PROXY continue to work.
+// loopback or private address so HTTPS proxies continue to work.
 // All direct (non-proxy) targets must resolve exclusively to public addresses.
 func NewSafeDialContext(lookup LookupNetIPFunc, dial DialContextFunc, perAttempt time.Duration) DialContextFunc {
 	if lookup == nil {
@@ -104,7 +92,7 @@ func NewSafeDialContext(lookup LookupNetIPFunc, dial DialContextFunc, perAttempt
 			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
 		}
 		allowPrivate := isConfiguredEnvProxy(host, port)
-		targets, err := resolveTargets(ctx, lookup, host, allowPrivate)
+		targets, err := resolveTargets(ctx, lookup, host, allowPrivate, perAttempt)
 		if err != nil {
 			return nil, err
 		}
@@ -112,14 +100,20 @@ func NewSafeDialContext(lookup LookupNetIPFunc, dial DialContextFunc, perAttempt
 	}
 }
 
-func resolveTargets(ctx context.Context, lookup LookupNetIPFunc, host string, allowPrivate bool) ([]netip.Addr, error) {
+func resolveTargets(ctx context.Context, lookup LookupNetIPFunc, host string, allowPrivate bool, perAttempt time.Duration) ([]netip.Addr, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		if !allowPrivate && !IsPublicAddr(ip) {
 			return nil, fmt.Errorf("refusing connection to non-public IP %s", ip)
 		}
 		return []netip.Addr{ip}, nil
 	}
-	addrs, err := lookup(ctx, "ip", host)
+	lookupCtx := ctx
+	cancel := func() {}
+	if perAttempt > 0 {
+		lookupCtx, cancel = context.WithTimeout(ctx, perAttempt)
+	}
+	defer cancel()
+	addrs, err := lookup(lookupCtx, "ip", host)
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +152,9 @@ func dialTargets(
 	targets []netip.Addr,
 	perAttempt time.Duration,
 ) (net.Conn, error) {
+	if len(targets) > maxDialAttempts {
+		targets = targets[:maxDialAttempts]
+	}
 	var lastErr error
 	for _, ip := range targets {
 		if err := ctx.Err(); err != nil {
@@ -185,25 +182,17 @@ func dialOne(ctx context.Context, dial DialContextFunc, network, addr string, pe
 	return dial(attemptCtx, network, addr)
 }
 
-var proxyEnvKeys = []string{
-	"HTTPS_PROXY", "https_proxy",
-	"HTTP_PROXY", "http_proxy",
-	"ALL_PROXY", "all_proxy",
-}
-
 func isConfiguredEnvProxy(host, port string) bool {
-	targetHost := strings.ToLower(strings.Trim(host, "[]"))
-	for _, key := range proxyEnvKeys {
-		raw := strings.TrimSpace(os.Getenv(key))
-		if raw == "" {
-			continue
-		}
-		pHost, pPort, ok := parseProxyHostPort(raw)
-		if ok && pHost == targetHost && pPort == port {
-			return true
-		}
+	raw := strings.TrimSpace(os.Getenv("HTTPS_PROXY"))
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("https_proxy"))
 	}
-	return false
+	if raw == "" {
+		return false
+	}
+	targetHost := strings.ToLower(strings.Trim(host, "[]"))
+	pHost, pPort, ok := parseProxyHostPort(raw)
+	return ok && pHost == targetHost && pPort == port
 }
 
 func parseProxyHostPort(raw string) (string, string, bool) {
@@ -272,8 +261,13 @@ func validateRedirectURL(u *url.URL, allowedHosts map[string]struct{}) error {
 	if addr, err := netip.ParseAddr(host); err == nil && !IsPublicAddr(addr) {
 		return fmt.Errorf("refusing redirect to non-public IP %s", addr)
 	}
-	if allowedHosts != nil && !hostAllowed(host, allowedHosts) {
-		return fmt.Errorf("refusing redirect to disallowed host %s", host)
+	if allowedHosts != nil {
+		if port := u.Port(); port != "" && port != "443" {
+			return fmt.Errorf("refusing redirect to disallowed port %s", port)
+		}
+		if !hostAllowed(host, allowedHosts) {
+			return fmt.Errorf("refusing redirect to disallowed host %s", host)
+		}
 	}
 	return nil
 }

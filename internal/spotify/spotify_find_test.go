@@ -1,10 +1,11 @@
 package spotify
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 func TestFindExecutableFrom(t *testing.T) {
@@ -63,13 +64,13 @@ func TestFindExecutableFrom(t *testing.T) {
 
 func TestResolveSystemDir(t *testing.T) {
 	t.Parallel()
-	if got := resolveSystemDir(func() (string, error) { return `E:\Win\System32`, nil }, `D:\Other`); got != `E:\Win\System32` {
+	if got := winutil.ResolveSystemDir(func() (string, error) { return `E:\Win\System32`, nil }, `D:\Other`); got != `E:\Win\System32` {
 		t.Fatalf("got %q", got)
 	}
-	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, `D:\Win`); got != `D:\Win\System32` {
+	if got := winutil.ResolveSystemDir(func() (string, error) { return "", os.ErrNotExist }, `D:\Win`); got != `D:\Win\System32` {
 		t.Fatalf("fallback got %q", got)
 	}
-	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, ""); got != `C:\Windows\System32` {
+	if got := winutil.ResolveSystemDir(func() (string, error) { return "", os.ErrNotExist }, ""); got != `C:\Windows\System32` {
 		t.Fatalf("default fallback got %q", got)
 	}
 }

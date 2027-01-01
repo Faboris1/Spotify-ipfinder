@@ -118,16 +118,8 @@ func resolveExecutablePath() (string, error) {
 	return exe, nil
 }
 
-func isUNCPath(p string) bool {
-	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`)
-}
-
 func pathsEqual(a, b string) bool {
-	ca, cb := filepath.Clean(a), filepath.Clean(b)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(ca, cb)
-	}
-	return ca == cb
+	return winutil.PathsEqual(a, b)
 }
 
 func validatePublicIPv4(raw string) error {
@@ -178,7 +170,7 @@ func validatePinnedHostsPath(reqPath, expectedPath string) error {
 	if err := validateHostsPath(reqPath); err != nil {
 		return err
 	}
-	if isUNCPath(reqPath) && !isUNCPath(expectedPath) {
+	if winutil.IsUNCPath(reqPath) && !winutil.IsUNCPath(expectedPath) {
 		return errors.New(i18n.Tf("elev.err.hosts_unc", reqPath))
 	}
 	if !pathsEqual(reqPath, expectedPath) {
@@ -206,7 +198,7 @@ func matchesAllowedRoot(parent string, roots []string) bool {
 }
 
 func validateAutostartResultPath(resPath string, roots []string) error {
-	if strings.TrimSpace(resPath) == "" || isUNCPath(resPath) || !filepath.IsAbs(resPath) {
+	if strings.TrimSpace(resPath) == "" || winutil.IsUNCPath(resPath) || !filepath.IsAbs(resPath) {
 		return errors.New(i18n.Tf("elev.err.autostart_res_path", resPath))
 	}
 	if filepath.Base(resPath) != autostartResultBaseName {
@@ -216,7 +208,7 @@ func validateAutostartResultPath(resPath string, roots []string) error {
 	if !strings.HasPrefix(filepath.Base(resDir), "autostart-") {
 		return errors.New(i18n.Tf("elev.err.autostart_res_path", resPath))
 	}
-	if !matchesAllowedRoot(filepath.Dir(resDir), roots) {
+	if len(roots) > 0 && !matchesAllowedRoot(filepath.Dir(resDir), roots) {
 		return errors.New(i18n.Tf("elev.err.autostart_res_path", resPath))
 	}
 	reqPath := filepath.Join(resDir, elevatedAutostartExt+"-request.json")
@@ -258,34 +250,42 @@ func prepareProtectedBackupDir(ed elevatedDeps) (string, error) {
 	return backupDir, nil
 }
 
-func resolveElevatedResultPath(reqPath, fallbackResPath, ipcName, prefix string, ed elevatedDeps) (string, error) {
+func ensureBackupDirOnce(ed elevatedDeps, prepared string) (string, error) {
+	if prepared != "" {
+		return prepared, nil
+	}
+	return prepareProtectedBackupDir(ed)
+}
+
+func resolveElevatedResultPath(reqPath, fallbackResPath, ipcName, prefix string, ed elevatedDeps) (string, string, error) {
 	if err := elevate.ValidateHelperResultPath(reqPath, fallbackResPath, prefix); err != nil {
-		return "", err
+		return "", "", err
 	}
 	elevated := ed.isElevated == nil || ed.isElevated()
 	ipcDir := strings.TrimSpace(ed.protectedIPCDir)
 	if ipcDir == "" {
 		if ed.requireProtectedIPC && elevated {
-			return "", errors.New(i18n.T("elev.err.backup_dir_unset"))
+			return "", "", errors.New(i18n.T("elev.err.backup_dir_unset"))
 		}
-		return fallbackResPath, nil
+		return fallbackResPath, "", nil
 	}
 	if !elevated {
-		return fallbackResPath, nil
+		return fallbackResPath, "", nil
 	}
 	if err := elevate.ValidateIPCResultName(ipcName, prefix); err != nil {
-		return "", err
+		return "", "", err
 	}
-	if _, err := prepareProtectedBackupDir(ed); err != nil {
-		return "", err
+	backupDir, err := prepareProtectedBackupDir(ed)
+	if err != nil {
+		return "", "", err
 	}
 	if ed.ensureProtectedIPCDir != nil {
 		if err := ed.ensureProtectedIPCDir(ipcDir); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	elevate.CleanupStaleIPCResults(ipcDir, staleIPCMaxAge)
-	return filepath.Join(ipcDir, ipcName), nil
+	return filepath.Join(ipcDir, ipcName), backupDir, nil
 }
 
 func normalizeKeepBackups(n int) int {
@@ -341,14 +341,14 @@ func handleElevatedApplyWith(ctx context.Context, reqPath string, ed elevatedDep
 		return failElevated(ed, "", errors.New(i18n.Tf("elev.err.read_req", "apply", err)))
 	}
 	applyRequestLang(req.Lang)
-	outPath, err := resolveElevatedResultPath(reqPath, req.ResultPath, req.IPCResultName, "apply", ed)
+	outPath, preparedBackupDir, err := resolveElevatedResultPath(reqPath, req.ResultPath, req.IPCResultName, "apply", ed)
 	if err != nil {
 		return failElevated(ed, "", err)
 	}
 	if err := validateApplyRequest(req, ed); err != nil {
 		return failElevated(ed, outPath, err)
 	}
-	backupDir, err := prepareProtectedBackupDir(ed)
+	backupDir, err := ensureBackupDirOnce(ed, preparedBackupDir)
 	if err != nil {
 		return failElevated(ed, outPath, err)
 	}
@@ -415,7 +415,7 @@ func handleElevatedRemoveWith(ctx context.Context, reqPath string, ed elevatedDe
 		return failElevated(ed, "", errors.New(i18n.Tf("elev.err.read_req", "remove", err)))
 	}
 	applyRequestLang(req.Lang)
-	outPath, err := resolveElevatedResultPath(reqPath, req.ResultPath, req.IPCResultName, "remove", ed)
+	outPath, preparedBackupDir, err := resolveElevatedResultPath(reqPath, req.ResultPath, req.IPCResultName, "remove", ed)
 	if err != nil {
 		return failElevated(ed, "", err)
 	}
@@ -425,7 +425,7 @@ func handleElevatedRemoveWith(ctx context.Context, reqPath string, ed elevatedDe
 	if err := validateSpotifyDomains(req.ManagedHosts, true, "managed_hosts"); err != nil {
 		return failElevated(ed, outPath, err)
 	}
-	backupDir, err := prepareProtectedBackupDir(ed)
+	backupDir, err := ensureBackupDirOnce(ed, preparedBackupDir)
 	if err != nil {
 		return failElevated(ed, outPath, err)
 	}
@@ -453,7 +453,7 @@ func handleElevatedRestoreWith(ctx context.Context, reqPath string, ed elevatedD
 		return failElevated(ed, "", errors.New(i18n.Tf("elev.err.read_req", "restore", err)))
 	}
 	applyRequestLang(req.Lang)
-	outPath, err := resolveElevatedResultPath(reqPath, req.ResultPath, req.IPCResultName, "restore", ed)
+	outPath, preparedBackupDir, err := resolveElevatedResultPath(reqPath, req.ResultPath, req.IPCResultName, "restore", ed)
 	if err != nil {
 		return failElevated(ed, "", err)
 	}
@@ -463,7 +463,7 @@ func handleElevatedRestoreWith(ctx context.Context, reqPath string, ed elevatedD
 	if err := validateSpotifyDomains(req.ManagedHosts, false, "managed_hosts"); err != nil {
 		return failElevated(ed, outPath, err)
 	}
-	backupDir, err := prepareProtectedBackupDir(ed)
+	backupDir, err := ensureBackupDirOnce(ed, preparedBackupDir)
 	if err != nil {
 		return failElevated(ed, outPath, err)
 	}
@@ -510,9 +510,14 @@ func handleElevatedAutostart(mode, resPath string) int {
 }
 
 func handleElevatedAutostartWith(ctx context.Context, mode, resPath string, ed elevatedDeps) int {
-	roots := ed.autostartRoots
-	if len(roots) == 0 {
-		roots = defaultAutostartRoots()
+	elevated := ed.isElevated == nil || ed.isElevated()
+	useProtectedIPC := elevated && (strings.TrimSpace(ed.protectedIPCDir) != "" || ed.requireProtectedIPC)
+	var roots []string
+	if !useProtectedIPC {
+		roots = ed.autostartRoots
+		if len(roots) == 0 {
+			roots = defaultAutostartRoots()
+		}
 	}
 	if err := validateAutostartResultPath(resPath, roots); err != nil {
 		return failElevated(ed, "", err)
@@ -520,10 +525,12 @@ func handleElevatedAutostartWith(ctx context.Context, mode, resPath string, ed e
 	reqPath := filepath.Join(filepath.Dir(resPath), elevatedAutostartExt+"-request.json")
 	var req elevate.ElevatedAutostartRequest
 	if ed.readJSON != nil {
-		_ = ed.readJSON(reqPath, elevate.DefaultMaxJSONBytes, &req)
+		if err := ed.readJSON(reqPath, elevate.DefaultMaxJSONBytes, &req); err != nil {
+			return failElevated(ed, "", errors.New(i18n.Tf("elev.err.read_req", elevatedAutostartExt, err)))
+		}
 	}
 	applyRequestLang(req.Lang)
-	outPath, err := resolveElevatedResultPath(reqPath, resPath, req.IPCResultName, elevatedAutostartExt, ed)
+	outPath, _, err := resolveElevatedResultPath(reqPath, resPath, req.IPCResultName, elevatedAutostartExt, ed)
 	if err != nil {
 		return failElevated(ed, "", err)
 	}
@@ -555,20 +562,11 @@ func runElevatedAutostartAction(opCtx context.Context, mode, outPath string, ed 
 	}
 }
 
-func hasPathControlChars(p string) bool {
-	for i := 0; i < len(p); i++ {
-		if p[i] < 0x20 || p[i] == 0x7f {
-			return true
-		}
-	}
-	return false
-}
-
 func validateRegularExeFile(path, label string) error {
-	if strings.TrimSpace(path) == "" || hasPathControlChars(path) {
+	if strings.TrimSpace(path) == "" || winutil.HasControlChars(path) {
 		return errors.New(i18n.Tf("elev.err.invalid_exe_path", label, path))
 	}
-	if isUNCPath(path) || !filepath.IsAbs(path) {
+	if winutil.IsUNCPath(path) || !filepath.IsAbs(path) {
 		return errors.New(i18n.Tf("elev.err.invalid_exe_path", label, path))
 	}
 	if !strings.EqualFold(filepath.Ext(path), ".exe") {
@@ -618,7 +616,7 @@ func validatePinnedExe(path, label string, allowed ...string) error {
 }
 
 func validateUpdateRequest(req elevate.ElevatedUpdateRequest, ed elevatedDeps) error {
-	if hasPathControlChars(req.ExpectedTag) || hasPathControlChars(req.CurrentVer) {
+	if winutil.HasControlChars(req.ExpectedTag) || winutil.HasControlChars(req.CurrentVer) {
 		return errors.New(i18n.Tf("elev.err.invalid_exe_path", "expected_tag", req.ExpectedTag))
 	}
 	resolvedSelf, resolvedAllowed, err := resolveUpdateTargetPins(ed)
@@ -642,8 +640,8 @@ func validateUpdateRequest(req elevate.ElevatedUpdateRequest, ed elevatedDeps) e
 	return nil
 }
 
-func prepareAdminStagingDir(ed elevatedDeps) (string, error) {
-	backupDir, err := prepareProtectedBackupDir(ed)
+func prepareAdminStagingDir(ed elevatedDeps, preparedBackupDir string) (string, error) {
+	backupDir, err := ensureBackupDirOnce(ed, preparedBackupDir)
 	if err != nil {
 		return "", err
 	}
@@ -672,7 +670,7 @@ func handleElevatedUpdateWith(ctx context.Context, reqPath string, ed elevatedDe
 		return failElevated(ed, "", errors.New(i18n.Tf("elev.err.read_req", "update", err)))
 	}
 	applyRequestLang(req.Lang)
-	outPath, err := resolveElevatedResultPath(reqPath, req.ResultPath, req.IPCResultName, "update", ed)
+	outPath, preparedBackupDir, err := resolveElevatedResultPath(reqPath, req.ResultPath, req.IPCResultName, "update", ed)
 	if err != nil {
 		return failElevated(ed, "", err)
 	}
@@ -681,7 +679,7 @@ func handleElevatedUpdateWith(ctx context.Context, reqPath string, ed elevatedDe
 	}
 	opCtx, cancel := context.WithTimeout(ctx, elevatedUpdateOpTimeout)
 	defer cancel()
-	changed, msg, err := executeElevatedSelfUpdate(opCtx, req, ed)
+	changed, msg, err := executeElevatedSelfUpdate(opCtx, req, ed, preparedBackupDir)
 	if err != nil {
 		return failElevated(ed, outPath, err)
 	}
@@ -689,7 +687,7 @@ func handleElevatedUpdateWith(ctx context.Context, reqPath string, ed elevatedDe
 	return 0
 }
 
-func executeElevatedSelfUpdate(ctx context.Context, req elevate.ElevatedUpdateRequest, ed elevatedDeps) (bool, string, error) {
+func executeElevatedSelfUpdate(ctx context.Context, req elevate.ElevatedUpdateRequest, ed elevatedDeps, preparedBackupDir string) (bool, string, error) {
 	asset, avail, err := ed.fetchAsset(ctx, "v"+appVersion)
 	if err != nil {
 		return false, "", errors.New(i18n.Tf("elev.err.update_fetch", err))
@@ -700,7 +698,7 @@ func executeElevatedSelfUpdate(ctx context.Context, req elevate.ElevatedUpdateRe
 	if exp := strings.TrimSpace(req.ExpectedTag); exp != "" && !strings.EqualFold(strings.TrimSpace(asset.Tag), exp) {
 		return false, "", errors.New(i18n.Tf("elev.err.update_tag_mismatch", asset.Tag, exp))
 	}
-	stageDir, err := prepareAdminStagingDir(ed)
+	stageDir, err := prepareAdminStagingDir(ed, preparedBackupDir)
 	if err != nil {
 		return false, "", err
 	}

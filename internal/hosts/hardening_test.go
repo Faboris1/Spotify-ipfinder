@@ -31,15 +31,50 @@ func TestResolveSystemDirAndPaths(t *testing.T) {
 
 func TestIsSinkholeIP_Narrowed(t *testing.T) {
 	t.Parallel()
-	for _, yes := range []string{"0.0.0.0", "127.0.0.1", "::", "::ffff:0.0.0.0", "::ffff:127.0.0.1"} {
+	for _, yes := range []string{"0.0.0.0", "127.0.0.1", "::", "::1", "::ffff:0.0.0.0", "::ffff:127.0.0.1"} {
 		if !isSinkholeIP(yes) {
 			t.Errorf("expected %q to be sinkhole", yes)
 		}
 	}
-	for _, no := range []string{"127.0.0.2", "127.1.2.3", "::1", "35.186.224.25", "not-an-ip"} {
+	for _, no := range []string{"127.0.0.2", "127.1.2.3", "35.186.224.25", "not-an-ip"} {
 		if isSinkholeIP(no) {
 			t.Errorf("expected %q NOT to be sinkhole", no)
 		}
+	}
+}
+
+func TestReadOnlyChmodRestoreWarningAndRetryWindow(t *testing.T) {
+	var total time.Duration
+	for _, d := range replaceRetryDelays {
+		total += d
+	}
+	if len(replaceRetryDelays) < 5 || total < 750*time.Millisecond {
+		t.Fatalf("replaceRetryDelays = %v (total %v); want >=6 attempts (~800ms)", replaceRetryDelays, total)
+	}
+
+	origChmod := chmodRestoreFn
+	origWarn := warnChmodRestore
+	t.Cleanup(func() {
+		chmodRestoreFn = origChmod
+		warnChmodRestore = origWarn
+	})
+
+	var warnedPath string
+	var warnedErr error
+	chmodRestoreFn = func(string, os.FileMode) error { return errors.New("chmod blocked") }
+	warnChmodRestore = func(p string, err error) { warnedPath, warnedErr = p, err }
+
+	dir := t.TempDir()
+	hp := filepath.Join(dir, "hosts")
+	if err := os.WriteFile(hp, []byte("127.0.0.1 localhost\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(hp, 0o644) })
+	if err := atomicWriteFile(hp, []byte("127.0.0.1 localhost\n# ok\n"), 0o644); err != nil {
+		t.Fatalf("atomicWriteFile must succeed even if post-rename chmod restore fails: %v", err)
+	}
+	if runtime.GOOS == "windows" && (warnedPath != hp || warnedErr == nil) {
+		t.Fatalf("expected non-fatal chmod restore warning for %q, got path=%q err=%v", hp, warnedPath, warnedErr)
 	}
 }
 

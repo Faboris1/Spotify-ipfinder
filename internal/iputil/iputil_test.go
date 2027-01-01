@@ -39,6 +39,8 @@ func TestIsPublicIPv4(t *testing.T) {
 		{name: "192.0.0.0/24 end", addr: "192.0.0.255", want: false},
 		{name: "192.0.2.0/24 start", addr: "192.0.2.0", want: false},
 		{name: "192.0.2.0/24 end", addr: "192.0.2.255", want: false},
+		{name: "192.88.99.0/24 start (RFC 7526)", addr: "192.88.99.0", want: false},
+		{name: "192.88.99.0/24 end (RFC 7526)", addr: "192.88.99.255", want: false},
 		{name: "192.168.0.0/16 start", addr: "192.168.0.0", want: false},
 		{name: "192.168.0.0/16 end", addr: "192.168.255.255", want: false},
 		{name: "198.18.0.0/15 start", addr: "198.18.0.0", want: false},

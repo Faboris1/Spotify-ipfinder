@@ -3,12 +3,10 @@
 package elevate
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
-	"golang.org/x/sys/windows"
 )
 
 const maxWindowsSIDLen = 184
@@ -42,14 +40,7 @@ func buildHelperDirSDDL(userSID string) (string, error) {
 }
 
 func currentUserSID() (string, error) {
-	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return "", fmt.Errorf("GetTokenUser: %w", err)
-	}
-	if tu == nil || tu.User.Sid == nil {
-		return "", errors.New("token user SID is nil")
-	}
-	return tu.User.Sid.String(), nil
+	return winutil.CurrentUserSID()
 }
 
 func restrictHelperDir(dir string) error {

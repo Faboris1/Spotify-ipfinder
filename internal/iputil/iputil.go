@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/netip"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -25,6 +27,7 @@ var nonPublicIPv4Prefixes = []netip.Prefix{
 	netip.MustParsePrefix("172.16.0.0/12"),   // Private-Use (RFC 1918)
 	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments (RFC 6890)
 	netip.MustParsePrefix("192.0.2.0/24"),    // Documentation TEST-NET-1 (RFC 5737)
+	netip.MustParsePrefix("192.88.99.0/24"),  // 6to4 Relay Anycast deprecated (RFC 7526)
 	netip.MustParsePrefix("192.168.0.0/16"),  // Private-Use (RFC 1918)
 	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking (RFC 2544)
 	netip.MustParsePrefix("198.51.100.0/24"), // Documentation TEST-NET-2 (RFC 5737)
@@ -74,7 +77,7 @@ func ParseIPv4CandidatesErr(r io.Reader) ([]string, error) {
 	}
 
 	br := bufio.NewReader(io.LimitReader(r, maxCandidatesBytes+1))
-	seen := make(map[string]struct{})
+	seen := make(map[netip.Addr]struct{})
 	var out []string
 	var totalBytes int64
 	firstLine := true
@@ -93,13 +96,11 @@ func ParseIPv4CandidatesErr(r io.Reader) ([]string, error) {
 			if idx := strings.IndexByte(line, '#'); idx >= 0 {
 				line = line[:idx]
 			}
-			fields := strings.Fields(line)
-			if len(fields) > 0 {
-				if addr, ok := ParseIPv4(fields[0]); ok && IsPublicIPv4(addr) {
-					canonical := addr.String()
-					if _, exists := seen[canonical]; !exists {
-						seen[canonical] = struct{}{}
-						out = append(out, canonical)
+			if tok := firstToken(line); tok != "" {
+				if addr, ok := ParseIPv4(tok); ok && IsPublicIPv4(addr) {
+					if _, exists := seen[addr]; !exists {
+						seen[addr] = struct{}{}
+						out = append(out, addr.String())
 					}
 				}
 			}
@@ -113,4 +114,45 @@ func ParseIPv4CandidatesErr(r io.Reader) ([]string, error) {
 	}
 
 	return out, nil
+}
+
+// firstToken returns the first Unicode-whitespace-delimited token in s without
+// allocating a slice like strings.Fields does.
+func firstToken(s string) string {
+	start := 0
+	for start < len(s) {
+		b := s[start]
+		if b < utf8.RuneSelf {
+			if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != '\v' && b != '\f' {
+				break
+			}
+			start++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[start:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		start += size
+	}
+	if start >= len(s) {
+		return ""
+	}
+	end := start
+	for end < len(s) {
+		b := s[end]
+		if b < utf8.RuneSelf {
+			if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f' {
+				break
+			}
+			end++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[end:])
+		if unicode.IsSpace(r) {
+			break
+		}
+		end += size
+	}
+	return s[start:end]
 }

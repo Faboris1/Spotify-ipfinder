@@ -6,13 +6,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
-	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
@@ -40,11 +38,13 @@ type Manager struct {
 	InstallTarget    string
 	ProtectedExePath func() string
 	CopyFile         func(src, dst string) error
+	UserSID          func() (string, error)
+	Executable       func() (string, error)
 }
 
 // BuildTaskCommand formats the scheduled task action command line for exePath.
 func BuildTaskCommand(exePath string) string {
-	return fmt.Sprintf(`"%s" --tray --silent`, strings.TrimSpace(exePath))
+	return fmt.Sprintf(`"%s" %s`, strings.TrimSpace(exePath), taskArguments)
 }
 
 func (m *Manager) taskName() string {
@@ -83,6 +83,20 @@ func (m *Manager) isAdmin() bool {
 	return elevate.IsAdmin()
 }
 
+func (m *Manager) userSID() (string, error) {
+	if m.UserSID != nil {
+		return m.UserSID()
+	}
+	return winutil.CurrentUserSID()
+}
+
+func (m *Manager) selfExecutable() (string, error) {
+	if m.Executable != nil {
+		return m.Executable()
+	}
+	return os.Executable()
+}
+
 func (m *Manager) run(ctx context.Context, args ...string) ([]byte, error) {
 	if m.Runner != nil {
 		return m.Runner(ctx, m.schtasks(), args...)
@@ -108,13 +122,10 @@ func validateExePath(exePath string) (string, error) {
 	if strings.HasSuffix(p, `\`) {
 		return "", errors.New("executable path must not end with backslash")
 	}
-	for i := 0; i < len(p); i++ {
-		c := p[i]
-		if c < 0x20 || c == 0x7f || c == '"' || c == '%' {
-			return "", fmt.Errorf("executable path contains disallowed character %q", c)
-		}
+	if winutil.HasControlChars(p) || strings.ContainsAny(p, `"%`) {
+		return "", fmt.Errorf("executable path %q contains disallowed character", p)
 	}
-	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`) || !filepath.IsAbs(p) {
+	if winutil.IsUNCPath(p) || !filepath.IsAbs(p) {
 		return "", fmt.Errorf("executable path %q must be a local absolute path", p)
 	}
 	if !strings.EqualFold(filepath.Ext(p), ".exe") {
@@ -133,19 +144,62 @@ func validateExePath(exePath string) (string, error) {
 	return filepath.Clean(p), nil
 }
 
+var (
+	accessDeniedMarkers = []string{
+		"access is denied",
+		"access denied",
+		"отказано в доступе",
+		"відмовлено у доступі",
+		"zugriff verweigert",
+		"accès refusé",
+		"acceso denegado",
+		"accesso negato",
+		"acesso negado",
+		"odmowa dostępu",
+		"0x80070005",
+	}
+	taskNotFoundMarkers = []string{
+		"cannot find",
+		"file specified",
+		"does not exist",
+		"не удается найти",
+		"не удаётся найти",
+		"не найден",
+		"не вдається знайти",
+		"не знайдено",
+		"kann die angegebene datei nicht finden",
+		"nicht gefunden",
+		"introuvable",
+		"no puede encontrar el archivo",
+		"impossibile trovare il file",
+		"não pode encontrar o arquivo",
+		"nie można odnaleźć",
+		"0x80070002",
+	}
+)
+
 func isTaskNotFound(out []byte, err error) bool {
 	if err == nil {
 		return false
 	}
 	text := strings.ToLower(string(out) + "\n" + winutil.DecodeOEM(out) + "\n" + err.Error())
-	for _, marker := range []string{"cannot find", "не удается найти", "не найден"} {
+	for _, denied := range accessDeniedMarkers {
+		if strings.Contains(text, denied) {
+			return false
+		}
+	}
+	for _, denied := range osAccessDeniedMessages() {
+		if denied != "" && strings.Contains(text, denied) {
+			return false
+		}
+	}
+	for _, marker := range taskNotFoundMarkers {
 		if strings.Contains(text, marker) {
 			return true
 		}
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		if !strings.Contains(text, "access is denied") && !strings.Contains(text, "access denied") && !strings.Contains(text, "отказано в доступе") {
+	for _, marker := range osNotFoundMessages() {
+		if marker != "" && strings.Contains(text, marker) {
 			return true
 		}
 	}
@@ -185,7 +239,8 @@ func (m *Manager) IsInstalled(ctx context.Context) bool {
 }
 
 // InstallElevated copies srcExePath into the protected install target (when
-// configured and different) and creates or replaces the ONLOGON HIGHEST task.
+// configured and different) and creates or replaces the ONLOGON HIGHEST task
+// via a generated Task Scheduler XML definition.
 func (m *Manager) InstallElevated(ctx context.Context, srcExePath string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -208,13 +263,26 @@ func (m *Manager) createTask(ctx context.Context, srcExePath string) error {
 	if target == "" {
 		return errors.New("protected autostart install path unavailable")
 	}
-	if !pathsEqual(cleanSrc, target) {
+	if !winutil.PathsEqual(cleanSrc, target) {
 		if err := m.copyExe(cleanSrc, target); err != nil {
 			return fmt.Errorf("install autostart executable to %s: %w", target, err)
 		}
 	}
-	cmd := BuildTaskCommand(target)
-	out, err := m.run(ctx, "/Create", "/F", "/TN", m.taskName(), "/TR", cmd, "/SC", "ONLOGON", "/RL", "HIGHEST")
+	sid, err := m.userSID()
+	if err != nil {
+		return fmt.Errorf("resolve user SID for autostart task: %w", err)
+	}
+	xmlBytes, err := buildTaskXML(target, filepath.Dir(target), sid)
+	if err != nil {
+		return fmt.Errorf("build autostart task XML: %w", err)
+	}
+	tmpXML, err := writeTaskXMLTemp(taskXMLTempDir(target), xmlBytes)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmpXML) }()
+
+	out, err := m.run(ctx, "/Create", "/F", "/TN", m.taskName(), "/XML", tmpXML)
 	if err != nil {
 		return fmt.Errorf("create autostart task (output: %s): %w", strings.TrimSpace(winutil.DecodeOEM(out)), err)
 	}
@@ -245,13 +313,27 @@ func (m *Manager) deleteTask(ctx context.Context) error {
 	target := m.installTarget()
 	if target != "" {
 		removeRegularFileBestEffort(target + ".old")
-		if self, selfErr := os.Executable(); selfErr != nil || !pathsEqual(target, self) {
+		if self, selfErr := m.selfExecutable(); selfErr == nil && !isSameExecutable(target, self) {
 			if err := removeRegularTarget(target); err != nil {
 				return fmt.Errorf("remove installed autostart executable %s: %w", target, err)
 			}
 		}
 	}
 	return nil
+}
+
+func isSameExecutable(target, self string) bool {
+	if winutil.PathsEqual(target, self) {
+		return true
+	}
+	rt, tErr := filepath.EvalSymlinks(target)
+	rs, sErr := filepath.EvalSymlinks(self)
+	if tErr == nil && sErr == nil && winutil.PathsEqual(rt, rs) {
+		return true
+	}
+	ti, tStatErr := os.Lstat(target)
+	si, sStatErr := os.Lstat(self)
+	return tStatErr == nil && sStatErr == nil && os.SameFile(ti, si)
 }
 
 func removeRegularTarget(path string) error {
@@ -302,8 +384,8 @@ func prepareInstallDir(dst string) error {
 		return fmt.Errorf("validate destination %s: %w", dst, err)
 	}
 	dir := filepath.Dir(dst)
-	if prot := ProtectedExePath(); prot != "" && pathsEqual(dst, prot) {
-		return hosts.EnsureProtectedDir(dir)
+	if prot := ProtectedExePath(); prot != "" && winutil.PathsEqual(dst, prot) {
+		return winutil.EnsureAdminOwnedDir(dir, true)
 	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("create install dir %s: %w", dir, err)
@@ -403,25 +485,6 @@ func checkNonSymlinkTarget(dst string) error {
 		return fmt.Errorf("refusing non-regular or symlink target %s", dst)
 	}
 	return nil
-}
-
-func pathsEqual(a, b string) bool {
-	ca := filepath.Clean(a)
-	cb := filepath.Clean(b)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(ca, cb)
-	}
-	return ca == cb
-}
-
-func resolveSystemDir(getSysDir func() (string, error), systemRoot string) string {
-	if dir, err := getSysDir(); err == nil && strings.TrimSpace(dir) != "" {
-		return filepath.Clean(strings.TrimSpace(dir))
-	}
-	if strings.TrimSpace(systemRoot) == "" {
-		systemRoot = `C:\Windows`
-	}
-	return filepath.Join(strings.TrimSpace(systemRoot), "System32")
 }
 
 // QueryInstalled reports whether the default autostart scheduled task exists.

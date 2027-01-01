@@ -97,11 +97,13 @@ func drawSVGCommands(gp *gpGraphics, cmds []svgCmd, cx, cy, size float32, argb u
 	if gp == nil || gp.g == 0 || len(cmds) == 0 || size <= 0 {
 		return
 	}
-	pen := gp.newPen(argb, lucideStrokeWidth(size), false)
+	pen, owned := gp.getPen(argb, lucideStrokeWidth(size), false)
 	if pen == 0 {
 		return
 	}
-	defer procGdipDeletePen.Call(pen)
+	if owned {
+		defer procGdipDeletePen.Call(pen)
+	}
 
 	pxSize := float64(gp.sc(size))
 	x0 := float64(gp.sc(cx)) - pxSize/2.0

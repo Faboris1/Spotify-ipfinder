@@ -22,6 +22,9 @@ func KnownFolderProgramFiles() (string, error) { return "", errUnsupportedPlatfo
 // KnownFolderProgramData returns an error on non-Windows platforms.
 func KnownFolderProgramData() (string, error) { return "", errUnsupportedPlatform }
 
+// CurrentUserSID returns an error on non-Windows platforms.
+func CurrentUserSID() (string, error) { return "", errUnsupportedPlatform }
+
 // DecodeOEM returns raw as a string on non-Windows platforms.
 func DecodeOEM(raw []byte) string { return string(raw) }
 

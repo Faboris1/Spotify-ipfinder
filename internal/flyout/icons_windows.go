@@ -11,7 +11,7 @@ import (
 
 const (
 	brandScanFrames     = 12
-	brandSpriteCacheMax = 32
+	brandSpriteCacheMax = 64
 )
 
 type brandSpriteKey struct {

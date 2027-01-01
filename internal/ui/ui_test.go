@@ -484,7 +484,7 @@ func TestHeaderMenuStatusSummaryHelpers(t *testing.T) {
 	})
 
 	t.Run("statusColor and narrow boxTop", func(t *testing.T) {
-		if got := color.renderFG(statusColor(1, true), false, formatStatusPlain(1, true)); !strings.Contains(got, "38;2;179;179;179") || strings.Contains(got, "38;2;29;185;84") {
+		if got := color.renderFG(statusColor(false, true), false, formatStatusPlain(false, true)); !strings.Contains(got, "38;2;179;179;179") || strings.Contains(got, "38;2;29;185;84") {
 			t.Errorf("row 2 working status should be Secondary, got %q", got)
 		}
 		var buf bytes.Buffer

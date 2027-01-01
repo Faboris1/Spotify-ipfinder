@@ -51,8 +51,59 @@ var (
 		"https://dns.google/resolve",
 		"https://cloudflare-dns.com/dns-query",
 	}
+	smartDNSBackoff = []time.Duration{
+		5 * time.Minute,
+		15 * time.Minute,
+		30 * time.Minute,
+		60 * time.Minute,
+	}
+	smartDNSNow    = time.Now
 	defaultLookup4 = net.DefaultResolver.LookupNetIP
+
+	smartBreakerMu sync.Mutex
+	smartBreakers  = make(map[string]smartEndpointState)
 )
+
+type smartEndpointState struct {
+	failures  int
+	openUntil time.Time
+}
+
+func isSmartEndpointOpen(endpoint string, now time.Time) bool {
+	smartBreakerMu.Lock()
+	st, ok := smartBreakers[endpoint]
+	smartBreakerMu.Unlock()
+	return ok && now.Before(st.openUntil)
+}
+
+func recordSmartEndpointSuccess(endpoint string) {
+	smartBreakerMu.Lock()
+	delete(smartBreakers, endpoint)
+	smartBreakerMu.Unlock()
+}
+
+func recordSmartEndpointFailure(endpoint string, now time.Time) time.Duration {
+	smartBreakerMu.Lock()
+	defer smartBreakerMu.Unlock()
+	st := smartBreakers[endpoint]
+	idx := min(st.failures, len(smartDNSBackoff)-1)
+	cooldown := smartDNSBackoff[idx]
+	st.failures = min(st.failures+1, len(smartDNSBackoff))
+	st.openUntil = now.Add(cooldown)
+	smartBreakers[endpoint] = st
+	return cooldown
+}
+
+func formatCooldown(d time.Duration) string {
+	if d >= time.Minute && d%time.Minute == 0 {
+		return fmt.Sprintf("%dm", d/time.Minute)
+	}
+	return d.String()
+}
+
+func isContextErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
 
 // FetchSmartCandidates resolves direct Spotify baseline IPs (for api.spotify.com
 // and open.spotify.com, with system-DNS fallback), queries Smart DNS DoH endpoints
@@ -65,6 +116,7 @@ func FetchSmartCandidates(ctx context.Context, client *http.Client) (ips []strin
 	strict := client == nil
 	if strict {
 		client = newDefaultClient()
+		defer closeDefaultIdleConns(client)
 	}
 
 	var (
@@ -90,10 +142,14 @@ func FetchSmartCandidates(ctx context.Context, client *http.Client) (ips []strin
 	}()
 	wg.Wait()
 
-	smartIPs, smartWarns := filterSmartResults(smartRaw.targets, smartRaw.perResult, smartRaw.perErr, baseline)
+	ctxErr := ctx.Err()
+	smartIPs, smartWarns := filterSmartResults(ctxErr != nil, smartRaw, baseline)
 	warnings = append(warnings, baseWarns...)
 	warnings = append(warnings, smartWarns...)
 	warnings = append(warnings, poolWarns...)
+	if ctxErr != nil {
+		warnings = append(warnings, sanitizeWarning(ctxErr.Error()))
+	}
 
 	seen := make(map[string]struct{}, len(smartIPs)+len(poolIPs))
 	ips = appendUnique(ips, seen, smartIPs)
@@ -102,6 +158,7 @@ func FetchSmartCandidates(ctx context.Context, client *http.Client) (ips []strin
 }
 
 type smartDoHRawResult struct {
+	endpoints []string
 	targets   []dohTarget
 	perResult [][]string
 	perErr    []error
@@ -127,10 +184,14 @@ func fetchBaselineIPs(ctx context.Context, client *http.Client, strict bool) (ma
 	}
 	wg.Wait()
 
+	ctxDone := ctx.Err() != nil
 	baseline := make(map[string]struct{})
 	var warnings []string
 	for i, err := range perErr {
 		if err != nil {
+			if ctxDone && isContextErr(err) {
+				continue
+			}
 			warnings = append(warnings, sanitizeWarning(fmt.Sprintf("direct DNS %s (%s): %v", redactURL(targets[i].endpoint), targets[i].host, err)))
 			continue
 		}
@@ -138,7 +199,7 @@ func fetchBaselineIPs(ctx context.Context, client *http.Client, strict bool) (ma
 			baseline[ip] = struct{}{}
 		}
 	}
-	if len(baseline) == 0 && ctx.Err() == nil {
+	if len(baseline) == 0 && !ctxDone {
 		addSystemBaselineFallback(ctx, hosts, baseline)
 	}
 	return baseline, warnings
@@ -174,8 +235,14 @@ type dohTarget struct {
 
 func fetchSmartDoHRaw(ctx context.Context, client *http.Client, strict bool) smartDoHRawResult {
 	hosts := []string{spotifyAPIHost, spotifyOpenHost}
+	now := smartDNSNow()
+	active := make([]string, 0, len(smartDNSURLs))
 	targets := make([]dohTarget, 0, len(smartDNSURLs)*len(hosts))
 	for _, ep := range smartDNSURLs {
+		if isSmartEndpointOpen(ep, now) {
+			continue
+		}
+		active = append(active, ep)
 		for _, h := range hosts {
 			targets = append(targets, dohTarget{endpoint: ep, host: h})
 		}
@@ -192,30 +259,77 @@ func fetchSmartDoHRaw(ctx context.Context, client *http.Client, strict bool) sma
 		}(i, t)
 	}
 	wg.Wait()
-	return smartDoHRawResult{targets: targets, perResult: perResult, perErr: perErr}
+	return smartDoHRawResult{endpoints: active, targets: targets, perResult: perResult, perErr: perErr}
 }
 
-func filterSmartResults(targets []dohTarget, perResult [][]string, perErr []error, baseline map[string]struct{}) ([]string, []string) {
-	var ips []string
-	var warnings []string
+func filterSmartResults(ctxDone bool, raw smartDoHRawResult, baseline map[string]struct{}) ([]string, []string) {
+	var ips, warnings []string
 	seen := make(map[string]struct{})
-	for i, err := range perErr {
-		if err != nil {
-			warnings = append(warnings, sanitizeWarning(fmt.Sprintf("smart DNS %s (%s): %v", redactURL(targets[i].endpoint), targets[i].host, err)))
-			continue
-		}
-		for _, ip := range perResult[i] {
-			if _, isBase := baseline[ip]; isBase {
-				continue
-			}
-			if _, dup := seen[ip]; dup {
-				continue
-			}
-			seen[ip] = struct{}{}
-			ips = append(ips, ip)
-		}
+	const hostsPerEndpoint = 2
+	now := smartDNSNow()
+	for epIdx, ep := range raw.endpoints {
+		start := epIdx * hostsPerEndpoint
+		end := min(start+hostsPerEndpoint, len(raw.targets))
+		epIPs, epWarns := processSmartEndpoint(ctxDone, ep, raw.targets[start:end], raw.perResult[start:end], raw.perErr[start:end], baseline, seen, now)
+		ips = append(ips, epIPs...)
+		warnings = append(warnings, epWarns...)
 	}
 	return ips, warnings
+}
+
+func processSmartEndpoint(
+	ctxDone bool,
+	ep string,
+	targets []dohTarget,
+	perResult [][]string,
+	perErr []error,
+	baseline, seen map[string]struct{},
+	now time.Time,
+) ([]string, []string) {
+	var ips, warnings []string
+	var firstErr error
+	succeeded := 0
+	for i, err := range perErr {
+		if err != nil {
+			if !(ctxDone && isContextErr(err)) && firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		succeeded++
+		ips = appendNonBaselineUnique(ips, perResult[i], baseline, seen)
+	}
+	if ctxDone {
+		return ips, warnings
+	}
+	if succeeded > 0 {
+		recordSmartEndpointSuccess(ep)
+		for i, err := range perErr {
+			if err != nil {
+				warnings = append(warnings, sanitizeWarning(fmt.Sprintf("smart DNS %s (%s): %v", redactURL(ep), targets[i].host, err)))
+			}
+		}
+		return ips, warnings
+	}
+	if firstErr != nil {
+		cd := recordSmartEndpointFailure(ep, now)
+		warnings = append(warnings, sanitizeWarning(fmt.Sprintf("smart DNS %s unavailable (cooldown %s): %v", redactURL(ep), formatCooldown(cd), firstErr)))
+	}
+	return ips, warnings
+}
+
+func appendNonBaselineUnique(dst, candidates []string, baseline, seen map[string]struct{}) []string {
+	for _, ip := range candidates {
+		if _, isBase := baseline[ip]; isBase {
+			continue
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		dst = append(dst, ip)
+	}
+	return dst
 }
 
 func fetchDNSPoolIPs(ctx context.Context) ([]string, []string) {
@@ -233,11 +347,15 @@ func fetchDNSPoolIPs(ctx context.Context) ([]string, []string) {
 	}
 	wg.Wait()
 
+	ctxDone := ctx.Err() != nil
 	var ips []string
 	var warnings []string
 	seen := make(map[string]struct{})
 	for i, err := range perErr {
 		if err != nil {
+			if ctxDone && isContextErr(err) {
+				continue
+			}
 			warnings = append(warnings, sanitizeWarning(fmt.Sprintf("DNS pool %s: %v", dnsPoolHosts[i], err)))
 			continue
 		}

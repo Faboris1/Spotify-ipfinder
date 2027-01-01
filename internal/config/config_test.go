@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -102,10 +103,14 @@ func TestNormalizeClamps(t *testing.T) {
 
 	many := make([]string, 40)
 	for i := range many {
-		many[i] = "https://example.com/list"
+		many[i] = fmt.Sprintf("https://example.com/list-%d", i)
 	}
 	if gotMany := (Config{ListURLs: many}).Normalize().ListURLs; len(gotMany) != maxListURLs {
 		t.Errorf("ListURLs cap = %d; want %d", len(gotMany), maxListURLs)
+	}
+	dups := Config{ListURLs: []string{"https://example.com/a", " https://example.com/a ", "https://example.com/b"}}.Normalize().ListURLs
+	if want := []string{"https://example.com/a", "https://example.com/b"}; !reflect.DeepEqual(dups, want) {
+		t.Errorf("ListURLs dedup = %v; want %v", dups, want)
 	}
 
 	onlyBad := Config{ListURLs: []string{"http://example.com/a", "https://u@example.com/b"}}

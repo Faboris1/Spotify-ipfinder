@@ -53,6 +53,9 @@ func applyDWMChrome(hwnd uintptr) {
 	procDwmSetWindowAttribute.Call(hwnd, dwmwaWindowCornerPreference, uintptr(unsafe.Pointer(&round)), unsafe.Sizeof(round))
 	border := ColorDWMBorderRef
 	procDwmSetWindowAttribute.Call(hwnd, dwmwaBorderColor, uintptr(unsafe.Pointer(&border)), unsafe.Sizeof(border))
+	runtime.KeepAlive(&dark)
+	runtime.KeepAlive(&round)
+	runtime.KeepAlive(&border)
 }
 
 func iconMetricForDPI(index, dpi, minSize, maxSize int) int {
@@ -93,6 +96,7 @@ func createBrandHICON(size int, status brand.Status) (uintptr, error) {
 
 	var bits unsafe.Pointer
 	hbmColor, _, _ := procCreateDIBSection.Call(hdc, uintptr(unsafe.Pointer(&bmi)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
+	runtime.KeepAlive(&bmi)
 	if hbmColor == 0 || bits == nil {
 		if hbmColor != 0 {
 			procDeleteObject.Call(hbmColor)
@@ -114,6 +118,7 @@ func createBrandHICON(size int, status brand.Status) (uintptr, error) {
 
 	ii := iconInfo{fIcon: 1, hbmMask: hbmMask, hbmColor: hbmColor}
 	hicon, _, callErr := procCreateIconIndirect.Call(uintptr(unsafe.Pointer(&ii)))
+	runtime.KeepAlive(&ii)
 	if hicon == 0 {
 		return 0, fmt.Errorf("CreateIconIndirect failed: %v", callErr)
 	}

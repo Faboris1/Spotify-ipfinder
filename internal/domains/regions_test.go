@@ -14,6 +14,7 @@ func resetRegionalCache() {
 	regionalMu.Lock()
 	regionalCache = nil
 	regionalExpiry = time.Time{}
+	regionalFailUntil = time.Time{}
 	regionalMu.Unlock()
 }
 
@@ -136,6 +137,7 @@ func TestFetchRegionalDomainsErrors(t *testing.T) {
 		_, _ = w.Write([]byte(strings.Repeat("a", maxAPResolveBytes+10)))
 	}))
 	defer bigSrv.Close()
+	resetRegionalCache()
 	apResolveURL = bigSrv.URL
 	if got := FetchRegionalDomains(context.Background(), bigSrv.Client()); got != nil {
 		t.Fatalf("oversize = %v; want nil", got)
@@ -145,6 +147,7 @@ func TestFetchRegionalDomainsErrors(t *testing.T) {
 		_, _ = w.Write([]byte("{bad"))
 	}))
 	defer badJSON.Close()
+	resetRegionalCache()
 	apResolveURL = badJSON.URL
 	if got := FetchRegionalDomains(context.Background(), badJSON.Client()); got != nil {
 		t.Fatalf("bad JSON = %v; want nil", got)
@@ -154,14 +157,75 @@ func TestFetchRegionalDomainsErrors(t *testing.T) {
 		_, _ = w.Write([]byte(`{"spclient":["invalid.example:443"]}`))
 	}))
 	defer emptySrv.Close()
+	resetRegionalCache()
 	apResolveURL = emptySrv.URL
 	if got := FetchRegionalDomains(context.Background(), emptySrv.Client()); got != nil {
 		t.Fatalf("no valid hosts = %v; want nil", got)
 	}
 
+	resetRegionalCache()
 	apResolveURL = "://bad-url"
 	if got := FetchRegionalDomains(context.Background(), nil); got != nil {
 		t.Fatalf("bad url with nil client = %v; want nil", got)
+	}
+}
+
+func TestFetchRegionalDomainsNegativeCache(t *testing.T) {
+	origURL := apResolveURL
+	origNow := regionalNow
+	t.Cleanup(func() {
+		apResolveURL = origURL
+		regionalNow = origNow
+		resetRegionalCache()
+	})
+	resetRegionalCache()
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	regionalNow = func() time.Time { return now }
+
+	failMode := true
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		if failMode {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"spclient":["gew1-spclient.spotify.com:443"]}`))
+	}))
+	defer srv.Close()
+	apResolveURL = srv.URL
+
+	// Pre-canceled context must NOT trigger negative cooldown.
+	ctxCanceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := FetchRegionalDomains(ctxCanceled, srv.Client()); got != nil {
+		t.Fatalf("canceled = %v; want nil", got)
+	}
+
+	// Failure enters 5-minute negative cache.
+	if got := FetchRegionalDomains(context.Background(), srv.Client()); got != nil {
+		t.Fatalf("first failure = %v; want nil", got)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d; want 1", calls)
+	}
+
+	// Within 5m cooldown -> 0 HTTP requests.
+	now = now.Add(regionalNegCacheTTL - time.Second)
+	failMode = false
+	if got := FetchRegionalDomains(context.Background(), srv.Client()); got != nil {
+		t.Fatalf("during cooldown = %v; want nil", got)
+	}
+	if calls != 1 {
+		t.Fatalf("expected cooldown to skip fetch (calls=1), got %d", calls)
+	}
+
+	// After 5m cooldown -> retries and caches positive result.
+	now = now.Add(2 * time.Second)
+	got := FetchRegionalDomains(context.Background(), srv.Client())
+	if calls != 2 || len(got) != 1 || got[0].Host != "gew1-spclient.spotify.com" {
+		t.Fatalf("after cooldown: calls=%d got=%+v", calls, got)
 	}
 }
 
@@ -199,6 +263,8 @@ func TestSafeAPResolveClientGuards(t *testing.T) {
 		"http://apresolve.spotify.com/",
 		"https://user:pass@apresolve.spotify.com/",
 		"https:///empty",
+		"https://evil.example/",
+		"https://apresolve.spotify.com:8443/",
 		"https://127.0.0.1/",
 		"https://[::1]/",
 		"https://[64:ff9b::127.0.0.1]/",

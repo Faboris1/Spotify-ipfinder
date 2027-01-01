@@ -272,13 +272,17 @@ func TestCheckLatestRelease(t *testing.T) {
 }
 
 func TestCheckIPv6Leak(t *testing.T) {
-	globalNet := &net.IPNet{IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(64, 128)}
+	globalNet := &net.IPNet{IP: net.ParseIP("2001:4860:4860::8888"), Mask: net.CIDRMask(64, 128)}
 	globalAddr := &net.IPAddr{IP: net.ParseIP("2606:4700::1111")}
 	ulaNet := &net.IPNet{IP: net.ParseIP("fd12:3456::1"), Mask: net.CIDRMask(64, 128)}
 	linkLocalNet := &net.IPNet{IP: net.ParseIP("fe80::1"), Mask: net.CIDRMask(64, 128)}
 	ipv4Mapped := &net.IPNet{IP: net.ParseIP("::ffff:192.0.2.1"), Mask: net.CIDRMask(128, 128)}
 	ipv4Net := &net.IPNet{IP: net.ParseIP("192.0.2.10"), Mask: net.CIDRMask(24, 32)}
-	nonIPAddr := &net.TCPAddr{IP: net.ParseIP("2001:db8::9"), Port: 443}
+	nonIPAddr := &net.TCPAddr{IP: net.ParseIP("2001:4860:4860::9"), Port: 443}
+	teredoNet := &net.IPNet{IP: net.ParseIP("2001:0:4136:e378:8000:63bf:3fff:fdd2"), Mask: net.CIDRMask(64, 128)}
+	sixToFourNet := &net.IPNet{IP: net.ParseIP("2002:7f00:1::1"), Mask: net.CIDRMask(64, 128)}
+	docNet := &net.IPNet{IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(64, 128)}
+	siteLocalNet := &net.IPNet{IP: net.ParseIP("fec0::1"), Mask: net.CIDRMask(64, 128)}
 
 	t.Run("no global IPv6 skips DNS lookup", func(t *testing.T) {
 		called := false
@@ -286,7 +290,7 @@ func TestCheckIPv6Leak(t *testing.T) {
 			context.Background(),
 			true,
 			func() ([]net.Addr, error) {
-				return []net.Addr{ulaNet, linkLocalNet, ipv4Mapped, ipv4Net, nonIPAddr}, nil
+				return []net.Addr{ulaNet, linkLocalNet, ipv4Mapped, ipv4Net, nonIPAddr, teredoNet, sixToFourNet, docNet, siteLocalNet}, nil
 			},
 			func(_ context.Context, _ string) ([]netip.Addr, error) {
 				called = true
@@ -313,8 +317,9 @@ func TestCheckIPv6Leak(t *testing.T) {
 		}
 	})
 
-	t.Run("global IPv6 with AAAA records and hostsActive sets LeakWarning", func(t *testing.T) {
-		var queried []string
+	t.Run("global IPv6 with AAAA records and hostsActive sets LeakWarning concurrently", func(t *testing.T) {
+		var queried atomic.Int32
+		barrier := make(chan struct{})
 		st := CheckIPv6Leak(
 			context.Background(),
 			true,
@@ -323,7 +328,14 @@ func TestCheckIPv6Leak(t *testing.T) {
 				if _, ok := ctx.Deadline(); !ok {
 					t.Errorf("expected lookup deadline for %s", host)
 				}
-				queried = append(queried, host)
+				if queried.Add(1) == int32(len(ipv6CheckHosts)) {
+					close(barrier)
+				}
+				select {
+				case <-barrier:
+				case <-time.After(time.Second):
+					t.Errorf("IPv6 lookup for %s did not run concurrently", host)
+				}
 				if host == "open.spotify.com" {
 					return []netip.Addr{
 						netip.MustParseAddr("2600:1901:1:1::1"),
@@ -339,8 +351,8 @@ func TestCheckIPv6Leak(t *testing.T) {
 		if !st.HasGlobal || !st.LeakWarning {
 			t.Fatalf("expected HasGlobal and LeakWarning, got %+v", st)
 		}
-		if len(queried) != 2 {
-			t.Fatalf("queried=%v, want 2 hosts", queried)
+		if queried.Load() != 2 {
+			t.Fatalf("queried=%d, want 2 hosts", queried.Load())
 		}
 		if len(st.SpotifyRecords) != 2 {
 			t.Fatalf("SpotifyRecords=%v, want 2 deduped IPv6 records", st.SpotifyRecords)
@@ -645,5 +657,15 @@ func TestWithDefaultsLeavesNoPanic(t *testing.T) {
 	}
 	if _, _, err := d.CheckUpdate(ctx, "1.0.0"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled from defaultCheckUpdate, got %v", err)
+	}
+}
+
+func TestResolveWritableProbeDirRejectsSymlinkAncestor(t *testing.T) {
+	orig := checkNoSymlinkAncestors
+	t.Cleanup(func() { checkNoSymlinkAncestors = orig })
+	checkNoSymlinkAncestors = func(string) error { return errors.New("reparse point") }
+
+	if checkDirWritable(t.TempDir()) {
+		t.Fatal("expected checkDirWritable to reject symlink/reparse ancestor")
 	}
 }

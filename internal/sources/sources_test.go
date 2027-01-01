@@ -253,7 +253,7 @@ func TestFetchOnlineIPs(t *testing.T) {
 		if c.CheckRedirect == nil {
 			t.Fatal("newDefaultClient().CheckRedirect is nil")
 		}
-		if tr, ok := c.Transport.(*http.Transport); !ok || tr.Proxy == nil || tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < 0x0303 {
+		if tr, ok := c.Transport.(*http.Transport); !ok || tr.Proxy == nil || tr.DisableKeepAlives || tr.MaxIdleConnsPerHost != 4 || !tr.ForceAttemptHTTP2 || tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < 0x0303 {
 			t.Fatalf("unexpected default transport config: %#v", c.Transport)
 		}
 
@@ -321,14 +321,16 @@ func TestFetchOnlineIPs(t *testing.T) {
 			t.Errorf("warnings = %v; want truncation warning", warnings)
 		}
 
-		// Default strict client rejects http, userinfo, and empty host without dialing.
+		// Default strict client rejects http, userinfo, empty host, and C0/C1 control chars without dialing.
 		_, strictWarns := FetchOnlineIPs(context.Background(), []string{
 			"http://example.com/a",
 			"https://user:pass@example.com/b",
 			"https:///c",
+			"https://example.com/\u0085d",
+			"https://example.com/\u009b31me",
 		}, nil, 2)
-		if len(strictWarns) != 3 {
-			t.Errorf("strictWarns len = %d (%v); want 3", len(strictWarns), strictWarns)
+		if len(strictWarns) != 5 {
+			t.Errorf("strictWarns len = %d (%v); want 5", len(strictWarns), strictWarns)
 		}
 
 		// Sanitize ANSI CSI and C0/C1 control chars from warning text.

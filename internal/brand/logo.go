@@ -19,10 +19,8 @@ const (
 const ScanFrameCount = 6
 
 type statusPalette struct {
-	accent    linColor
 	bright    linColor
 	hiLight   linColor
-	deep      linColor
 	bgTop     linColor
 	cTopLeft  linColor
 	cMid      linColor
@@ -49,10 +47,8 @@ const (
 
 var statusPalettes = [5]statusPalette{
 	StatusOK: {
-		accent:    hexLin(0x1DB954, 1),
 		bright:    hexLin(0x2CF074, 1),
 		hiLight:   hexLin(0x9CFFC0, 1),
-		deep:      hexLin(0x118539, 1),
 		bgTop:     hexLin(0x16261C, 1),
 		cTopLeft:  hexLin(0x26E86B, 1),
 		cMid:      hexLin(0x1DB954, 1),
@@ -61,10 +57,8 @@ var statusPalettes = [5]statusPalette{
 		glyphDark: hexLin(0x0C140F, 1),
 	},
 	StatusScan: {
-		accent:    hexLin(0x1ED760, 1),
 		bright:    hexLin(0x52FF91, 1),
 		hiLight:   hexLin(0xCEFFDF, 1),
-		deep:      hexLin(0x139B43, 1),
 		bgTop:     hexLin(0x1A3223, 1),
 		cTopLeft:  hexLin(0x4CFF8A, 1),
 		cMid:      hexLin(0x1ED760, 1),
@@ -73,10 +67,8 @@ var statusPalettes = [5]statusPalette{
 		glyphDark: hexLin(0x0A120D, 1),
 	},
 	StatusAmber: {
-		accent:    hexLin(0xF59E0B, 1),
 		bright:    hexLin(0xFFBE3D, 1),
 		hiLight:   hexLin(0xFFE7A8, 1),
-		deep:      hexLin(0xB46606, 1),
 		bgTop:     hexLin(0x2E2212, 1),
 		cTopLeft:  hexLin(0xFFC845, 1),
 		cMid:      hexLin(0xF59E0B, 1),
@@ -85,10 +77,8 @@ var statusPalettes = [5]statusPalette{
 		glyphDark: hexLin(0x181108, 1),
 	},
 	StatusRed: {
-		accent:    hexLin(0xF15E6C, 1),
 		bright:    hexLin(0xFF8390, 1),
 		hiLight:   hexLin(0xFFD0D5, 1),
-		deep:      hexLin(0xAF2B39, 1),
 		bgTop:     hexLin(0x2E1619, 1),
 		cTopLeft:  hexLin(0xFF8592, 1),
 		cMid:      hexLin(0xF15E6C, 1),
@@ -97,10 +87,8 @@ var statusPalettes = [5]statusPalette{
 		glyphDark: hexLin(0x190A0C, 1),
 	},
 	StatusGray: {
-		accent:    hexLin(0x7A8288, 1),
 		bright:    hexLin(0xA8B0B7, 1),
 		hiLight:   hexLin(0xDEE3E8, 1),
-		deep:      hexLin(0x4B5257, 1),
 		bgTop:     hexLin(0x202326, 1),
 		cTopLeft:  hexLin(0x9FA7AD, 1),
 		cMid:      hexLin(0x7A8288, 1),
@@ -158,15 +146,19 @@ func RenderPremulBGRABytes(size int, status Status, scanPhase float64) []byte {
 	if size <= 0 {
 		return nil
 	}
-	pixels := make([]uint32, size*size)
-	renderPremulBGRA(pixels, size, status, scanPhase)
-	out := make([]byte, len(pixels)*4)
-	for i, v := range pixels {
-		j := i * 4
-		out[j] = byte(v)
-		out[j+1] = byte(v >> 8)
-		out[j+2] = byte(v >> 16)
-		out[j+3] = byte(v >> 24)
+	pal := paletteForStatus(status)
+	aa := 0.28 / float64(size)
+	out := make([]byte, size*size*4)
+	for py := 0; py < size; py++ {
+		row := py * size * 4
+		for px := 0; px < size; px++ {
+			v := packPremulBGRA(samplePixel4x4(px, py, size, aa, pal, scanPhase))
+			j := row + px*4
+			out[j] = byte(v)
+			out[j+1] = byte(v >> 8)
+			out[j+2] = byte(v >> 16)
+			out[j+3] = byte(v >> 24)
+		}
 	}
 	return out
 }
@@ -271,22 +263,30 @@ func shadeDiscBase(x, y, dist, aa float64, pal statusPalette) linColor {
 	return over(bg, linColor{r: pal.cBevel.r, g: pal.cBevel.g, b: pal.cBevel.b, a: edgeLine}, 1.0)
 }
 
-func waveMinDist(p vec2) float64 {
-	d := p.sub(waveOrigin).len() - waveDotR
+func waveDistances(p vec2) (dDot float64, arcs [3]float64, dMin float64) {
+	dDot = p.sub(waveOrigin).len() - waveDotR
+	dMin = dDot
 	for i := 0; i < 3; i++ {
-		if da := sdTaperedArc(p, waveOrigin, waveRadii[i], waveMidAng, waveHalfSpan, wavePeakW[i], waveTipW[i]); da < d {
-			d = da
+		da := sdTaperedArc(p, waveOrigin, waveRadii[i], waveMidAng, waveHalfSpan, wavePeakW[i], waveTipW[i])
+		arcs[i] = da
+		if da < dMin {
+			dMin = da
 		}
 	}
+	return dDot, arcs, dMin
+}
+
+func waveMinDist(p vec2) float64 {
+	_, _, d := waveDistances(p)
 	return d
 }
 
 func shadeWavesAndCore(bg linColor, p vec2, aa float64, pal statusPalette, scanPhase float64) linColor {
-	dDot := p.sub(waveOrigin).len() - waveDotR
-	dWaves := waveMinDist(p)
-	dLip := waveMinDist(vec2{p.x, p.y - 0.022})
-	if dLip < 0.02 && dWaves > -0.02 {
-		bg = over(bg, linColor{r: 1, g: 1, b: 1, a: sdfCov(dLip, aa) * 0.24}, 1.0)
+	dDot, arcs, dWaves := waveDistances(p)
+	if dWaves > -0.02 {
+		if dLip := waveMinDist(vec2{p.x, p.y - 0.022}); dLip < 0.02 {
+			bg = over(bg, linColor{r: 1, g: 1, b: 1, a: sdfCov(dLip, aa) * 0.24}, 1.0)
+		}
 	}
 
 	obs := lerpLin(pal.bgTop, pal.glyphDark, clamp01((p.y+0.8)/1.6))
@@ -301,8 +301,7 @@ func shadeWavesAndCore(bg linColor, p vec2, aa float64, pal statusPalette, scanP
 		phase = scanPhase - math.Floor(scanPhase)
 	}
 	for i := 0; i < 3; i++ {
-		da := sdTaperedArc(p, waveOrigin, waveRadii[i], waveMidAng, waveHalfSpan, wavePeakW[i], waveTipW[i])
-		cov := sdfCov(da, aa)
+		cov := sdfCov(arcs[i], aa)
 		if cov <= 0 {
 			continue
 		}

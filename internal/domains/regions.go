@@ -26,18 +26,21 @@ const (
 	maxRegionalHosts    = 8
 	maxRegionalHostLen  = 64
 	regionalCacheTTL    = time.Hour
+	regionalNegCacheTTL = 5 * time.Minute
 	maxSafeRedirects    = 5
 	spclientProbePath   = "/metadata/4/track/3n3Ppam7vgaVa1iaRUc9Lp"
 )
 
 var (
-	regionalHostRe = regexp.MustCompile(`^[a-z]{3}[0-9]{1,2}-(spclient|dealer(\.g2)?)\.spotify\.com$`)
-	apResolveURL   = defaultAPResolveURL
-	regionalNow    = time.Now
+	regionalHostRe        = regexp.MustCompile(`^[a-z]{3}[0-9]{1,2}-(spclient|dealer(\.g2)?)\.spotify\.com$`)
+	allowedAPResolveHosts = map[string]struct{}{"apresolve.spotify.com": {}}
+	apResolveURL          = defaultAPResolveURL
+	regionalNow           = time.Now
 
-	regionalMu     sync.Mutex
-	regionalCache  []DomainCheck
-	regionalExpiry time.Time
+	regionalMu        sync.Mutex
+	regionalCache     []DomainCheck
+	regionalExpiry    time.Time
+	regionalFailUntil time.Time
 )
 
 type apResolveResponse struct {
@@ -47,10 +50,11 @@ type apResolveResponse struct {
 }
 
 // FetchRegionalDomains queries apresolve.spotify.com for dynamic regional
-// spclient and dealer hosts, validates and caps them to 8 entries, and caches
-// successful results in memory for 1 hour. Returns nil on error or cancellation.
+// spclient and dealer hosts, validates and caps them to 8 entries, caches
+// successful results for 1 hour, and applies a 5-minute negative cooldown on
+// fetch failure. Returns nil on error, cooldown, or cancellation.
 func FetchRegionalDomains(ctx context.Context, client *http.Client) []DomainCheck {
-	if cached, ok := loadRegionalCache(); ok {
+	if cached, hit := loadRegionalCache(); hit {
 		return cached
 	}
 	if ctx.Err() != nil {
@@ -61,10 +65,14 @@ func FetchRegionalDomains(ctx context.Context, client *http.Client) []DomainChec
 	}
 	body, err := fetchAPResolveBody(ctx, client, apResolveURL)
 	if err != nil {
+		if ctx.Err() == nil {
+			storeRegionalNegativeCache()
+		}
 		return nil
 	}
 	checks := parseRegionalChecks(body)
 	if len(checks) == 0 {
+		storeRegionalNegativeCache()
 		return nil
 	}
 	storeRegionalCache(checks)
@@ -97,8 +105,12 @@ func MergeRegionalChecks(base, regional []DomainCheck) []DomainCheck {
 func loadRegionalCache() ([]DomainCheck, bool) {
 	regionalMu.Lock()
 	defer regionalMu.Unlock()
-	if len(regionalCache) > 0 && regionalNow().Before(regionalExpiry) {
+	now := regionalNow()
+	if len(regionalCache) > 0 && now.Before(regionalExpiry) {
 		return cloneChecks(regionalCache), true
+	}
+	if !regionalFailUntil.IsZero() && now.Before(regionalFailUntil) {
+		return nil, true
 	}
 	return nil, false
 }
@@ -107,6 +119,13 @@ func storeRegionalCache(checks []DomainCheck) {
 	regionalMu.Lock()
 	regionalCache = cloneChecks(checks)
 	regionalExpiry = regionalNow().Add(regionalCacheTTL)
+	regionalFailUntil = time.Time{}
+	regionalMu.Unlock()
+}
+
+func storeRegionalNegativeCache() {
+	regionalMu.Lock()
+	regionalFailUntil = regionalNow().Add(regionalNegCacheTTL)
 	regionalMu.Unlock()
 }
 
@@ -204,6 +223,6 @@ func newSafeAPResolveClient() *http.Client {
 				MinVersion: tls.VersionTLS12,
 			},
 		},
-		CheckRedirect: netutil.CheckRedirect(nil, maxSafeRedirects),
+		CheckRedirect: netutil.CheckRedirect(allowedAPResolveHosts, maxSafeRedirects),
 	}
 }

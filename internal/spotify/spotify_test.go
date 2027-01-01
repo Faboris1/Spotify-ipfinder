@@ -2,12 +2,14 @@ package spotify
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
@@ -208,6 +210,38 @@ func TestStopWith(t *testing.T) {
 		}
 	})
 
+	t.Run("waits briefly after /F for process teardown", func(t *testing.T) {
+		t.Parallel()
+		forceCalled := false
+		postForceChecks := 0
+		err := stopWith(
+			context.Background(),
+			`C:\Windows\System32\taskkill.exe`,
+			2,
+			func(_ context.Context, _ string, args ...string) error {
+				if len(args) > 0 && args[0] == "/F" {
+					forceCalled = true
+				}
+				return nil
+			},
+			func() bool {
+				if !forceCalled {
+					return true
+				}
+				postForceChecks++
+				return postForceChecks < 3
+			},
+			25*time.Millisecond,
+			5*time.Millisecond,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if postForceChecks < 3 {
+			t.Fatalf("expected post-/F waitForExit polling (>=3 checks), got %d", postForceChecks)
+		}
+	})
+
 	t.Run("respects canceled context before and during wait", func(t *testing.T) {
 		t.Parallel()
 		ctx, cancel := context.WithCancel(context.Background())
@@ -356,5 +390,79 @@ func mustWriteRegular(t *testing.T, path string) {
 	}
 	if err := os.WriteFile(path, []byte("exe"), 0755); err != nil {
 		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func buildAppExecLinkBuf(tag, version uint32, fields ...string) []byte {
+	var payload []byte
+	payload = binary.LittleEndian.AppendUint32(payload, version)
+	for _, f := range fields {
+		for _, r := range utf16.Encode([]rune(f)) {
+			payload = binary.LittleEndian.AppendUint16(payload, r)
+		}
+		payload = binary.LittleEndian.AppendUint16(payload, 0)
+	}
+	buf := make([]byte, 0, 8+len(payload))
+	buf = binary.LittleEndian.AppendUint32(buf, tag)
+	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(payload)))
+	buf = binary.LittleEndian.AppendUint16(buf, 0)
+	return append(buf, payload...)
+}
+
+func TestAppExecLinkParserAndAllowlist(t *testing.T) {
+	t.Parallel()
+	buf := buildAppExecLinkBuf(
+		ioReparseTagAppExecLink, 3,
+		"SpotifyAB.SpotifyMusic_zpdnekdrzrea0",
+		"SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+		`C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.0\Spotify.exe`,
+	)
+	pkg, aumid, target, ok := parseAppExecLinkBuffer(buf)
+	if !ok || pkg != "SpotifyAB.SpotifyMusic_zpdnekdrzrea0" || aumid != "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify" || !strings.HasSuffix(target, "Spotify.exe") {
+		t.Fatalf("parseAppExecLinkBuffer = (%q, %q, %q, %v)", pkg, aumid, target, ok)
+	}
+
+	// Reject malformed / wrong tag / wrong version / truncated buffers.
+	for _, bad := range [][]byte{
+		nil,
+		make([]byte, 8),
+		buildAppExecLinkBuf(0xA000000C, 3, "a", "b!c", "d"),
+		buildAppExecLinkBuf(ioReparseTagAppExecLink, 2, "a", "b!c", "d"),
+		buildAppExecLinkBuf(ioReparseTagAppExecLink, 3, "onlyone"),
+		func() []byte {
+			b := buildAppExecLinkBuf(ioReparseTagAppExecLink, 3, "a", "b!c", "d")
+			binary.LittleEndian.PutUint16(b[4:6], 9999)
+			return b
+		}(),
+	} {
+		if _, _, _, ok := parseAppExecLinkBuffer(bad); ok {
+			t.Errorf("expected parseAppExecLinkBuffer rejection for len=%d", len(bad))
+		}
+	}
+
+	if !isSafeAUMID("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify") {
+		t.Error("valid Spotify AUMID rejected")
+	}
+	for _, bad := range []string{"", "no-bang", `a!b"c`, "a!b c", "a..b!c", "a!b/c", strings.Repeat("a", 260) + "!x"} {
+		if isSafeAUMID(bad) {
+			t.Errorf("unsafe AUMID %q accepted", bad)
+		}
+	}
+
+	local := t.TempDir()
+	winApps := filepath.Join(local, "Microsoft", "WindowsApps")
+	alias := filepath.Join(winApps, spotifyExeName)
+	outside := filepath.Join(local, "Other", spotifyExeName)
+	if !isAllowedStoreAlias(alias, local, func(p string) bool { return p == alias }) {
+		t.Error("expected alias inside LOCALAPPDATA\\Microsoft\\WindowsApps to be allowed")
+	}
+	if isAllowedStoreAlias(outside, local, func(string) bool { return true }) {
+		t.Error("must reject alias outside Microsoft\\WindowsApps")
+	}
+	if isAllowedStoreAlias(alias, "", func(string) bool { return true }) {
+		t.Error("must reject alias when localAppData is empty")
+	}
+	if isAllowedStoreAlias(alias, local, func(string) bool { return false }) {
+		t.Error("must reject non-AppExecLink reparse point inside WindowsApps")
 	}
 }

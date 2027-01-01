@@ -27,8 +27,7 @@ func paintOverviewTab(gp *gpGraphics, s *State, lay Layout, slideX float32, now 
 
 func paintHeroCard(gp *gpGraphics, s *State, lay Layout, dx float32, now time.Time) {
 	card := shiftRect(lay.HeroCard, dx, 0)
-	gp.fillRoundRect(card, RadiusCard, ColorBgCard)
-	gp.strokeRoundRect(card, RadiusCard, ColorBorderSubtle, 1.0)
+	gp.fillAndStrokeRoundRect(card, RadiusCard, ColorBgCard, ColorBorderSubtle, 1.0)
 	paintHeroStatusRow(gp, s, card, now)
 	paintHeroIPRow(gp, s, card)
 	paintHeroMetaRow(gp, s, card)
@@ -181,8 +180,7 @@ func updateSubtitle(snap Snapshot) (string, uint32) {
 
 func paintUpdateCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	card := shiftRect(lay.UpdateCard, dx, 0)
-	gp.fillRoundRect(card, RadiusCard, ColorBgUpdateTint)
-	gp.strokeRoundRect(card, RadiusCard, ColorUpdateBorder, 1.0)
+	gp.fillAndStrokeRoundRect(card, RadiusCard, ColorBgUpdateTint, ColorUpdateBorder, 1.0)
 	topPad := float32(10)
 	if card.H < 54 {
 		topPad = 7
@@ -207,16 +205,16 @@ func paintUpdateCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 }
 
 func paintUpdateActionBtn(gp *gpGraphics, s *State, base Rect) {
-	btn := scaleRectCenter(base, s.Anim.PressScale(ControlUpdateApply))
 	if !isUpdateBusy(s.Snap.UpdateState) {
+		btn := scaleRectCenter(base, s.Anim.PressScale(ControlUpdateApply))
 		bg := LerpARGB(ColorBrandGreen, ColorBrandGreenHover, s.Anim.HoverAlpha(ControlUpdateApply))
 		gp.fillRoundRect(btn, RadiusUpdatePill, bg)
 		gp.drawText(i18n.T("flyout.update.btn"), btn, FontSizeBody, 700, ColorTextOnAccent, gpStringAlignCenter)
 		drawFocusIfFocused(gp, s, ControlUpdateApply, btn, RadiusUpdatePill, true)
 		return
 	}
-	gp.fillRoundRect(btn, RadiusUpdatePill, ColorBgActiveTint)
-	gp.strokeRoundRect(btn, RadiusUpdatePill, ColorUpdateBorder, 1.0)
+	btn := base
+	gp.fillAndStrokeRoundRect(btn, RadiusUpdatePill, ColorBgActiveTint, ColorUpdateBorder, 1.0)
 	label := "…"
 	if s.Snap.UpdateState == "downloading" {
 		label = fmt.Sprintf("%d%%", s.Snap.UpdateProgress)
@@ -241,8 +239,7 @@ func paintPendingCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	defer func() { gp.alphaMul = prev }()
 
 	card := shiftRect(lay.PendingCard, dx, 0)
-	gp.fillRoundRect(card, RadiusCard, ColorBgPendingTint)
-	gp.strokeRoundRect(card, RadiusCard, ColorPendingBorder, 1.0)
+	gp.fillAndStrokeRoundRect(card, RadiusCard, ColorBgPendingTint, ColorPendingBorder, 1.0)
 
 	drawIconAlertTriangle(gp, card.X+23, card.Y+19, 14, ColorWarnAmber)
 	gp.drawText(i18n.T("flyout.pending.title"), Rect{card.X + 36, card.Y + 10, 202, 18}, FontSizeBody, 700, ColorWarnAmber, gpStringAlignNear)
@@ -394,8 +391,7 @@ func paintSecondaryPill(gp *gpGraphics, s *State, id ControlID, base Rect, label
 
 func paintActivityCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	card := shiftRect(lay.ActivityCard, dx, 0)
-	gp.fillRoundRect(card, RadiusCard, ColorBgCard)
-	gp.strokeRoundRect(card, RadiusCard, ColorBorderSubtle, 1.0)
+	gp.fillAndStrokeRoundRect(card, RadiusCard, ColorBgCard, ColorBorderSubtle, 1.0)
 
 	logBtn := shiftRect(lay.ActivityOpenLog, dx, 0)
 	gp.drawText(i18n.T("flyout.activity.header"), Rect{card.X + 12, logBtn.Y, 220, logBtn.H}, FontSizeSectionCap, 700, ColorTextMuted, gpStringAlignNear)

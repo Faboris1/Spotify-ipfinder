@@ -5,6 +5,7 @@ package flyout
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -14,7 +15,6 @@ import (
 // Window hosts the native Win32 Spotify Encore Dark tray flyout.
 type Window struct {
 	hwnd                    atomic.Uintptr
-	ownerHwnd               uintptr
 	prevFg                  uintptr
 	state                   *State
 	dpi                     int
@@ -35,6 +35,7 @@ type Window struct {
 	tracking                bool
 	confirmDepth            int
 	inReleaseCapture        bool
+	wheelAccum              int
 	lastMouseX              float32
 	lastMouseY              float32
 	appliedAlpha            int
@@ -61,7 +62,6 @@ func New(ownerHwnd uintptr, cb Callbacks) (*Window, error) {
 		return nil, err
 	}
 	w := &Window{
-		ownerHwnd:    ownerHwnd,
 		dpi:          96,
 		scale:        1.0,
 		winW:         int(LogicalWidth),
@@ -83,6 +83,8 @@ func New(ownerHwnd uintptr, cb Callbacks) (*Window, error) {
 		0, 0, uintptr(w.winW), uintptr(w.winH),
 		ownerHwnd, 0, hInst, 0,
 	)
+	runtime.KeepAlive(cls)
+	runtime.KeepAlive(title)
 	if hwnd == 0 {
 		return nil, fmt.Errorf("CreateWindowExW failed: %v", callErr)
 	}
@@ -110,8 +112,18 @@ func (w *Window) wrapCallbacks(cb Callbacks) Callbacks {
 			if w.closed.Load() {
 				return false
 			}
+			if w.state.ClearPressed() {
+				w.kickAnimation()
+			}
 			w.confirmDepth++
-			defer func() { w.confirmDepth-- }()
+			defer func() {
+				w.confirmDepth--
+				if !w.closed.Load() && w.state.Anim.Visible {
+					if hwnd := w.hwnd.Load(); hwnd != 0 {
+						procSetForegroundWindow.Call(hwnd)
+					}
+				}
+			}()
 			return origConfirm(title, msg)
 		}
 	}
@@ -185,6 +197,9 @@ func (w *Window) Hide() {
 		return
 	}
 	w.state.Anim.StartHide()
+	w.killClockTimer()
+	w.killServersPingTimer()
+	w.lastNotifiedServersTab = false
 	if w.state.Anim.HideDone() {
 		w.finishHide()
 		return
@@ -196,6 +211,7 @@ func (w *Window) Hide() {
 func (w *Window) finishHide() {
 	w.state.Anim.ClearHideDone()
 	w.tracking = false
+	w.wheelAccum = 0
 	w.state.ResetInteraction()
 	w.stopAllTimers()
 	w.appliedAlpha = -1
@@ -207,7 +223,9 @@ func (w *Window) finishHide() {
 	}
 	if w.prevFg != 0 && w.prevFg != hwnd {
 		if ok, _, _ := procIsWindow.Call(w.prevFg); ok != 0 {
-			procSetForegroundWindow.Call(w.prevFg)
+			if vis, _, _ := procIsWindowVisible.Call(w.prevFg); vis != 0 {
+				procSetForegroundWindow.Call(w.prevFg)
+			}
 		}
 		w.prevFg = 0
 	}
@@ -255,6 +273,7 @@ func (w *Window) updateDPI(dpi int) {
 func (w *Window) refreshReducedMotion() {
 	var animEnabled uint32 = 1
 	r, _, _ := procSystemParametersInfoW.Call(spiGetClientAreaAnim, 0, uintptr(unsafe.Pointer(&animEnabled)), 0)
+	runtime.KeepAlive(&animEnabled)
 	if r != 0 {
 		w.state.SetReducedMotion(animEnabled == 0)
 	}
@@ -292,9 +311,13 @@ func (w *Window) syncTimer(needsMore bool, intervalMs uint32) {
 		return
 	}
 	if !w.timerRunning || w.timerMs != intervalMs {
+		wasRunning := w.timerRunning
 		if r, _, _ := procSetTimer.Call(hwnd, flyoutAnimTimerID, uintptr(intervalMs), 0); r != 0 {
 			w.timerRunning = true
 			w.timerMs = intervalMs
+			if !wasRunning {
+				w.lastTick = time.Now()
+			}
 		}
 	}
 }
@@ -380,20 +403,22 @@ func (w *Window) notifyServersShown() {
 	}
 }
 
-func (w *Window) stepTimer(dtSec float64) {
-	busy := w.state.Snap.State == "scanning" || isUpdateBusy(w.state.Snap.UpdateState)
-	needsMore, intervalMs := w.state.Anim.Advance(dtSec, busy)
+func (w *Window) stepTimer(dtSec float64) bool {
+	quickTabActive := w.state.ActiveTab == TabOverview
+	busy := w.state.Snap.State == "scanning" || (quickTabActive && isUpdateBusy(w.state.Snap.UpdateState))
+	needsMore, intervalMs, needsPaint := w.state.Anim.advanceFrame(dtSec, busy, quickTabActive)
 	w.state.ScrollY = float32(w.state.Anim.ScrollY.Current)
 	if w.state.Anim.HideDone() {
 		w.finishHide()
-		return
+		return false
 	}
 	w.applyWindowTransform()
 	if !w.state.Anim.Visible {
 		w.syncTimer(false, 0)
-		return
+		return false
 	}
 	w.syncTimer(needsMore, intervalMs)
+	return needsPaint
 }
 
 func (w *Window) repaintNow() {
@@ -446,6 +471,16 @@ func (w *Window) handleMessage(msg uint32, wParam, lParam uintptr) uintptr {
 	return r
 }
 
+func (w *Window) handleDestroyMsg() {
+	w.closed.Store(true)
+	w.stopAllTimers()
+	w.freeBackbuf()
+	w.destroyWindowIcons()
+	if hwnd := w.hwnd.Swap(0); hwnd != 0 {
+		activeFlyouts.Delete(hwnd)
+	}
+}
+
 func (w *Window) handleLifecycleMsg(msg uint32, wParam, _ uintptr) (bool, uintptr) {
 	switch msg {
 	case wmEraseBkgnd:
@@ -484,14 +519,11 @@ func (w *Window) handleLifecycleMsg(msg uint32, wParam, _ uintptr) (bool, uintpt
 			w.kickAnimation()
 		}
 		return true, 0
+	case wmClose:
+		w.Hide()
+		return true, 0
 	case wmDestroy:
-		w.closed.Store(true)
-		w.stopAllTimers()
-		w.freeBackbuf()
-		w.destroyWindowIcons()
-		if hwnd := w.hwnd.Swap(0); hwnd != 0 {
-			activeFlyouts.Delete(hwnd)
-		}
+		w.handleDestroyMsg()
 		return true, 0
 	}
 	return false, 0
@@ -528,12 +560,13 @@ func (w *Window) handlePaint() {
 		if buf, err := w.ensureBackbuf(); err == nil {
 			now := time.Now()
 			w.lastClockText = w.state.FormatNextCheck(now)
-			if paintStateToDC(buf.hdcMem, w.scale, w.state, now) == nil {
+			if buf.paint(w.scale, w.state, now) == nil {
 				procBitBlt.Call(hdc, 0, 0, uintptr(w.winW), uintptr(w.winH), buf.hdcMem, 0, 0, srcCopy)
 			}
 		}
 	}
 	procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+	runtime.KeepAlive(&ps)
 }
 
 func (w *Window) handleTimerTick(wParam uintptr) {
@@ -547,8 +580,9 @@ func (w *Window) handleTimerTick(wParam uintptr) {
 		} else if dt > 0.050 {
 			dt = 0.050
 		}
-		w.stepTimer(dt)
-		w.repaintNow()
+		if w.stepTimer(dt) {
+			w.repaintNow()
+		}
 	case flyoutClockTimerID:
 		now := time.Now()
 		w.syncClockTimer(now)
@@ -567,6 +601,12 @@ func (w *Window) handleTimerTick(wParam uintptr) {
 
 func (w *Window) handleMouse(msg uint32, wParam, lParam uintptr) uintptr {
 	if w.confirmDepth > 0 {
+		if msg == wmMouseLeave {
+			w.tracking = false
+			if w.state.HandleMouseMove(-1000, -1000, w.scale) {
+				w.kickAnimation()
+			}
+		}
 		return 0
 	}
 	x := float32(int16(lParam & 0xFFFF))
@@ -577,6 +617,7 @@ func (w *Window) handleMouse(msg uint32, wParam, lParam uintptr) uintptr {
 		if !w.tracking {
 			tme := trackMouseEventData{cbSize: uint32(unsafe.Sizeof(trackMouseEventData{})), dwFlags: tmeLeave, hwndTrack: w.hwnd.Load()}
 			procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
+			runtime.KeepAlive(&tme)
 			w.tracking = true
 		}
 		if w.state.HandleMouseMove(x, y, w.scale) {
@@ -605,15 +646,19 @@ func (w *Window) handleMouse(msg uint32, wParam, lParam uintptr) uintptr {
 }
 
 func (w *Window) handleWheelMsg(wParam uintptr) {
-	delta := int16((wParam >> 16) & 0xFFFF)
-	notches := int(delta) / 120
-	if delta != 0 && notches == 0 {
-		if delta > 0 {
-			notches = 1
-		} else {
-			notches = -1
-		}
+	delta := int(int16((wParam >> 16) & 0xFFFF))
+	if delta == 0 {
+		return
 	}
+	if w.wheelAccum != 0 && (delta > 0) != (w.wheelAccum > 0) {
+		w.wheelAccum = 0
+	}
+	w.wheelAccum += delta
+	notches := w.wheelAccum / 120
+	if notches == 0 {
+		return
+	}
+	w.wheelAccum -= notches * 120
 	if w.state.HandleWheel(notches) {
 		w.state.HandleMouseMove(w.lastMouseX, w.lastMouseY, w.scale)
 		w.kickAnimation()

@@ -26,6 +26,10 @@ func (s *State) HandleKey(key KeyCode) bool {
 	case Key3:
 		s.SetTab(TabSettings)
 		return true
+	case KeyEnter, KeySpace:
+		if s.Focused == ControlNone {
+			return false
+		}
 	}
 	s.enableFocusVisible()
 	if !s.dispatchNavKey(key) {
@@ -277,6 +281,7 @@ func (s *State) HandleMouseDown(x, y float32, scale float64) bool {
 	focusChanged := false
 	if s.FocusVisible {
 		s.FocusVisible = false
+		s.Focused = ControlNone
 		s.Anim.SetFocusVisible(false, true)
 		focusChanged = true
 	}
@@ -372,11 +377,18 @@ func (s *State) activateHeaderOrTab(id ControlID) bool {
 }
 
 func (s *State) activateUpdateAction() {
+	if isUpdateBusyState(s.Snap.UpdateState) {
+		return
+	}
 	if s.Snap.LatestReleaseTag != "" && s.CB.InstallUpdate != nil {
 		s.CB.InstallUpdate()
 		return
 	}
 	callIf(s.CB.CheckUpdate)
+}
+
+func isUpdateBusyState(state string) bool {
+	return state == "checking" || state == "downloading" || state == "verifying" || state == "installing" || state == "restarting"
 }
 
 func (s *State) activateOverview(id ControlID) bool {

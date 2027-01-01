@@ -2,14 +2,11 @@ package watchdog
 
 import (
 	"context"
-	"errors"
-	"maps"
 	"slices"
 	"time"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/config"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
-	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
@@ -128,7 +125,7 @@ func (s *Service) finishDiscoverResults(reason string, cfg config.Config, prevSt
 	}
 
 	best := working[0]
-	bestMs := max(0, int(best.Latency.Round(time.Millisecond).Milliseconds()))
+	bestMs := durationToPingMs(best.Latency)
 	discoverMsg := i18n.Tf("watchdog.event_discover_done", len(working), best.IP, bestMs)
 	s.restoreAfterDiscover(prevState, prevStatus, discoverMsg)
 
@@ -142,22 +139,28 @@ func (s *Service) finishDiscoverResults(reason string, cfg config.Config, prevSt
 
 func (s *Service) restoreAfterDiscover(prevState State, prevStatus, discoverMsg string) {
 	s.mu.Lock()
-	switch prevState {
-	case StatePaused, StateNeedsApply, StateCooldown:
+	switch {
+	case !s.cfg.Watchdog.Enabled:
+		s.snap.State = StatePaused
+		s.snap.StatusText = i18n.T("watchdog.status_disabled")
+		s.snap.NextCheckAt = time.Time{}
+	case s.snap.ManualPaused:
+		s.snap.State = StatePaused
+		s.snap.StatusText = i18n.T("watchdog.status_paused")
+		s.snap.NextCheckAt = time.Time{}
+	case prevState == StatePaused || prevState == StateNeedsApply || prevState == StateCooldown:
 		s.snap.State = prevState
 		s.snap.StatusText = prevStatus
-	default:
-		if s.snap.ActiveIP != "" {
-			s.snap.State = StateOK
-			if prevStatus != "" && !isScanningStatus(prevStatus) {
-				s.snap.StatusText = prevStatus
-			} else {
-				s.snap.StatusText = discoverMsg
-			}
+	case s.snap.ActiveIP != "":
+		s.snap.State = StateOK
+		if prevStatus != "" && !isScanningStatus(prevStatus) {
+			s.snap.StatusText = prevStatus
 		} else {
-			s.snap.State = StateStarting
 			s.snap.StatusText = discoverMsg
 		}
+	default:
+		s.snap.State = StateStarting
+		s.snap.StatusText = discoverMsg
 	}
 	ev := s.appendEventLocked(eventOK, discoverMsg)
 	s.mu.Unlock()
@@ -305,12 +308,12 @@ func (s *Service) finishCancelledOrErr(ctx context.Context, err error, scanned i
 func (s *Service) finishFailedScan(reason string, cfg config.Config, msg string, notify bool) ScanSummary {
 	now := s.d.Now()
 	s.mu.Lock()
-	s.lastFailedScan = now
-	s.snap.State = StateError
-	s.snap.StatusText = msg
 	if reason == "watchdog" {
+		s.lastFailedScan = now
 		s.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.FailedScanCooldownSec) * time.Second)
 	}
+	s.snap.State = StateError
+	s.snap.StatusText = msg
 	ev := s.appendEventLocked(eventWarn, msg)
 	s.mu.Unlock()
 	s.dispatchEvent(ev)
@@ -471,272 +474,4 @@ func (s *Service) persistScanOutputs(now time.Time, cfg config.Config, existing,
 	if err := s.d.SaveIPs(s.ipsPath(), existing, workingIPs, cfg.PruneDead); err != nil {
 		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_ips_save_err", err.Error()))
 	}
-}
-
-func newPendingApply(best probe.IPResult, overrides map[string]string, now time.Time) *PendingApply {
-	return &PendingApply{
-		IP:              best.IP,
-		PassedDomains:   slices.Clone(best.PassedDomains),
-		DomainOverrides: maps.Clone(overrides),
-		PassedCount:     best.PassedCount,
-		TotalDomains:    best.TotalDomains,
-		Latency:         best.Latency,
-		FoundAt:         now,
-	}
-}
-
-func (s *Service) storePending(best probe.IPResult, overrides map[string]string, now time.Time, notify bool, text string) {
-	pending := newPendingApply(best, overrides, now)
-	s.mu.Lock()
-	s.snap.PendingApply = pending
-	s.snap.State = StateNeedsApply
-	s.snap.StatusText = text
-	s.snap.NextCheckAt = now.Add(time.Duration(s.cfg.Watchdog.IntervalSec) * time.Second)
-	ev := s.appendEventLocked(eventWarn, i18n.Tf("watchdog.event_pending", best.IP, best.PassedCount, best.TotalDomains))
-	s.mu.Unlock()
-	s.dispatchEvent(ev)
-	if notify {
-		s.notify(i18n.T("watchdog.notify_title"), i18n.Tf("watchdog.notify_pending", best.IP, best.PassedCount, best.TotalDomains))
-	}
-}
-
-func (s *Service) hostsMatches(ip string, passed []string, overrides map[string]string, managed []string) bool {
-	if len(overrides) > 0 && s.d.HostsAlreadyMatchesDomainIPs != nil {
-		return s.d.HostsAlreadyMatchesDomainIPs(s.d.HostsPath, ip, passed, overrides, managed)
-	}
-	if s.d.HostsAlreadyMatches != nil {
-		return s.d.HostsAlreadyMatches(s.d.HostsPath, ip, passed, managed)
-	}
-	if s.d.HostsAlreadyMatchesDomainIPs != nil {
-		return s.d.HostsAlreadyMatchesDomainIPs(s.d.HostsPath, ip, passed, overrides, managed)
-	}
-	return false
-}
-
-func (s *Service) updateHosts(ip string, passed []string, overrides map[string]string, managed []string, keep int, force bool) (bool, error) {
-	bdir, err := s.ensureBackupDirProtected()
-	if err != nil {
-		return false, err
-	}
-	if len(overrides) > 0 && s.d.UpdateHostsDomainIPs != nil {
-		return s.d.UpdateHostsDomainIPs(s.d.HostsPath, bdir, ip, passed, overrides, managed, keep, force)
-	}
-	if s.d.UpdateHosts != nil {
-		return s.d.UpdateHosts(s.d.HostsPath, bdir, ip, passed, managed, keep, force)
-	}
-	if s.d.UpdateHostsDomainIPs != nil {
-		return s.d.UpdateHostsDomainIPs(s.d.HostsPath, bdir, ip, passed, overrides, managed, keep, force)
-	}
-	return false, i18nError("watchdog.err_updater_unavailable")
-}
-
-func (s *Service) elevatedApply(ctx context.Context, ip string, passed []string, overrides map[string]string, managed []string) (bool, error) {
-	if len(overrides) > 0 && s.d.ElevatedApplyDomainIPs != nil {
-		return s.d.ElevatedApplyDomainIPs(ctx, ip, passed, overrides, managed)
-	}
-	if s.d.ElevatedApply != nil {
-		return s.d.ElevatedApply(ctx, ip, passed, managed)
-	}
-	if s.d.ElevatedApplyDomainIPs != nil {
-		return s.d.ElevatedApplyDomainIPs(ctx, ip, passed, overrides, managed)
-	}
-	return false, errNeedsAdmin
-}
-
-func (s *Service) applyIP(ctx context.Context, reason string, best probe.IPResult, overrides map[string]string, cfg config.Config, allowUAC, notify bool) ScanSummary {
-	if reason == "watchdog" {
-		s.mu.Lock()
-		paused := s.snap.ManualPaused
-		s.mu.Unlock()
-		if paused {
-			return ScanSummary{BestIP: best.IP, Message: i18n.T("watchdog.status_paused")}
-		}
-	}
-	managed := domains.AllManagedHosts(cfg.ExtraCDN)
-	isAdmin := s.d.IsAdmin()
-	if !isAdmin && s.hostsMatches(best.IP, best.PassedDomains, overrides, managed) {
-		return s.finishApplySuccess(ctx, reason, best, overrides, cfg, isAdmin, false, notify)
-	}
-	var (
-		changed bool
-		err     error
-	)
-	if isAdmin {
-		changed, err = s.updateHosts(best.IP, best.PassedDomains, overrides, managed, cfg.KeepBackups, false)
-	} else if allowUAC && (s.d.ElevatedApply != nil || s.d.ElevatedApplyDomainIPs != nil) {
-		changed, err = s.elevatedApply(ctx, best.IP, best.PassedDomains, overrides, managed)
-	} else {
-		s.storePending(best, overrides, s.d.Now(), notify, i18n.T("watchdog.status_needs_admin"))
-		return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: true, Message: i18n.T("watchdog.msg_needs_admin_confirm")}
-	}
-
-	if err != nil {
-		return s.handleApplyError(ctx, best, overrides, err, notify)
-	}
-	return s.finishApplySuccess(ctx, reason, best, overrides, cfg, isAdmin, changed, notify)
-}
-
-func (s *Service) handleApplyError(ctx context.Context, best probe.IPResult, overrides map[string]string, err error, notify bool) ScanSummary {
-	if errors.Is(err, elevate.ErrUACCancelled) {
-		s.storePending(best, overrides, s.d.Now(), notify, i18n.T("watchdog.status_uac_cancelled"))
-		return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: true, Message: i18n.T("watchdog.msg_uac_cancelled")}
-	}
-	now := s.d.Now()
-	msg := i18n.Tf("watchdog.event_hosts_update_err", err.Error())
-	pending := newPendingApply(best, overrides, now)
-	s.mu.Lock()
-	s.snap.PendingApply = pending
-	s.snap.State = StateError
-	s.snap.StatusText = msg
-	s.snap.NextCheckAt = now.Add(time.Duration(s.cfg.Watchdog.IntervalSec) * time.Second)
-	ev := s.appendEventLocked(eventErr, msg)
-	s.mu.Unlock()
-	s.dispatchEvent(ev)
-	if notify && ctx.Err() == nil {
-		s.notify(i18n.T("watchdog.notify_title"), msg)
-	}
-	return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: !s.d.IsAdmin(), Message: msg}
-}
-
-func (s *Service) finishApplySuccess(ctx context.Context, reason string, best probe.IPResult, overrides map[string]string, cfg config.Config, isAdmin, changed, notify bool) ScanSummary {
-	if changed && isAdmin {
-		s.flushDNSIfEnabled(ctx, cfg)
-	}
-	s.refreshHostsStatus()
-
-	now := s.d.Now()
-	msg := i18n.Tf("watchdog.msg_applied", best.IP, best.PassedCount, best.TotalDomains)
-	if !changed {
-		msg = i18n.Tf("watchdog.msg_already_active", best.IP, best.PassedCount, best.TotalDomains)
-	}
-
-	s.mu.Lock()
-	if changed || reason == "watchdog" {
-		s.lastSwitchOK = now
-	}
-	s.snap.PendingApply = nil
-	s.snap.CoverFallbackIP = primaryCoverOverrideIP(overrides)
-	s.snap.Failures = 0
-	s.snap.State = StateOK
-	s.snap.StatusText = msg
-	s.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.IntervalSec) * time.Second)
-	ev := s.appendEventLocked(eventOK, msg)
-	s.mu.Unlock()
-	s.dispatchEvent(ev)
-
-	if changed && cfg.Watchdog.AutoRestartSpotify {
-		s.maybeAutoRestartSpotify(ctx)
-	}
-	if notify && ctx.Err() == nil {
-		s.notify(i18n.T("watchdog.notify_title"), msg)
-	}
-	return ScanSummary{
-		BestIP:       best.IP,
-		BestPassed:   best.PassedCount,
-		BestTotal:    best.TotalDomains,
-		BestPing:     best.Latency,
-		HostsChanged: changed,
-		Applied:      true,
-		Message:      msg,
-	}
-}
-
-func (s *Service) maybeAutoRestartSpotify(ctx context.Context) {
-	if s.d.RestartSpotify == nil {
-		return
-	}
-	if s.d.SpotifyRunning != nil && !s.d.SpotifyRunning() {
-		return
-	}
-	err := s.d.RestartSpotify(ctx)
-	if err != nil {
-		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_spotify_restart_err", err.Error()))
-		return
-	}
-	s.recordEvent(eventInfo, i18n.T("watchdog.event_spotify_restarted"))
-}
-
-// ApplyPending applies the currently stored PendingApply IP, prompting for UAC
-// when non-admin and ElevatedApply is configured.
-func (s *Service) ApplyPending(ctx context.Context) (bool, string) {
-	if !s.scanMu.TryLock() {
-		return false, i18n.T("watchdog.msg_busy_op")
-	}
-	defer s.scanMu.Unlock()
-
-	s.mu.Lock()
-	pending := s.snap.PendingApply
-	cfg := s.cfg
-	if pending == nil {
-		s.mu.Unlock()
-		return false, i18n.T("watchdog.msg_no_pending")
-	}
-	s.scanning = true
-	best := probe.IPResult{
-		IP:            pending.IP,
-		PassedDomains: slices.Clone(pending.PassedDomains),
-		PassedCount:   pending.PassedCount,
-		TotalDomains:  pending.TotalDomains,
-		Latency:       pending.Latency,
-	}
-	overrides := maps.Clone(pending.DomainOverrides)
-	s.mu.Unlock()
-	defer s.endScan()
-
-	res := s.applyIP(ctx, "manual", best, overrides, cfg, true, false)
-	s.wake()
-	return res.Applied, res.Message
-}
-
-// ApplySpecificIP verifies ip with CheckSingleIP and applies it using the same
-// admin, UAC, and pending-apply rules as FullScanAndApply.
-func (s *Service) ApplySpecificIP(ctx context.Context, ip string, allowUAC bool) ScanSummary {
-	if !s.scanMu.TryLock() {
-		return ScanSummary{Busy: true, Message: i18n.T("watchdog.msg_busy_op")}
-	}
-	defer s.scanMu.Unlock()
-
-	s.mu.Lock()
-	cfg := s.cfg
-	s.scanning = true
-	s.mu.Unlock()
-	defer s.endScan()
-
-	res, err := s.d.Prober.CheckSingleIP(ctx, ip, domains.DefaultDomains(cfg.ExtraCDN))
-	if err != nil {
-		msg := i18n.Tf("watchdog.event_ip_check_err", err.Error())
-		s.mu.Lock()
-		s.snap.State = StateError
-		s.snap.StatusText = msg
-		ev := s.appendEventLocked(eventErr, msg)
-		s.mu.Unlock()
-		s.dispatchEvent(ev)
-		if ctx.Err() == nil {
-			s.notify(i18n.T("watchdog.notify_title"), msg)
-		}
-		return ScanSummary{BestIP: ip, Message: msg}
-	}
-	summary := ScanSummary{
-		Scanned:    1,
-		BestIP:     res.IP,
-		BestPassed: res.PassedCount,
-		BestTotal:  res.TotalDomains,
-		BestPing:   res.Latency,
-		Results:    []probe.IPResult{res},
-	}
-	if res.PassedCount < cfg.MinPassedDomains {
-		msg := i18n.Tf("watchdog.msg_below_threshold", res.IP, res.PassedCount, res.TotalDomains, cfg.MinPassedDomains)
-		s.recordEvent(eventWarn, msg)
-		summary.Message = msg
-		return summary
-	}
-	summary.Working = 1
-	applied := s.applyIP(ctx, "manual", res, nil, cfg, allowUAC, false)
-	summary.HostsChanged = applied.HostsChanged
-	summary.Applied = applied.Applied
-	summary.Pending = applied.Pending
-	summary.NeedsAdmin = applied.NeedsAdmin
-	summary.Message = applied.Message
-	s.wake()
-	return summary
 }

@@ -138,3 +138,27 @@ func TestAtomicWriteFile_PreservesCustomDACL(t *testing.T) {
 		t.Fatalf("atomicWriteFile dropped SE_DACL_PROTECTED (ctrl=%#x)", ctrl)
 	}
 }
+
+func TestRenameReadOnly_RejectsReparsePoint(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(base, "src.tmp")
+	if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	junc := filepath.Join(base, "junc")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junc, realDir).CombinedOutput(); err != nil {
+		t.Skipf("mklink /J unavailable: %v (%s)", err, string(out))
+	}
+	done, err := renameReadOnly(src, junc)
+	if done || !errors.Is(err, winutil.ErrReparsePoint) {
+		t.Fatalf("renameReadOnly(junction) = (%v, %v); want (false, ErrReparsePoint)", done, err)
+	}
+	if err := pruneRotatingBackups(junc, 1); !errors.Is(err, winutil.ErrReparsePoint) {
+		t.Fatalf("pruneRotatingBackups(junction) = %v; want ErrReparsePoint", err)
+	}
+}

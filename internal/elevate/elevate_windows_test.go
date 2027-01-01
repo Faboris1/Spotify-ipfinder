@@ -42,6 +42,19 @@ func TestRelaunchWith(t *testing.T) {
 		}
 	})
 
+	t.Run("maps ERROR_CANCELLED to ErrUACCancelled", func(t *testing.T) {
+		t.Parallel()
+		execCancel := func(verb, exe, params, cwd string) (uintptr, error) {
+			return 5, syscall.Errno(1223)
+		}
+		if err := relaunchWith(execCancel, okExe, okCwd, nil); !errors.Is(err, ErrUACCancelled) {
+			t.Fatalf("relaunchWith(ERROR_CANCELLED) = %v; want ErrUACCancelled", err)
+		}
+		if err := formatShellExecuteError(0, syscall.Errno(1223)); !errors.Is(err, ErrUACCancelled) {
+			t.Fatalf("formatShellExecuteError(1223) = %v; want ErrUACCancelled", err)
+		}
+	})
+
 	t.Run("returns error when ShellExecuteW code <= 32", func(t *testing.T) {
 		t.Parallel()
 		execFn := func(verb, exe, params, cwd string) (uintptr, error) {

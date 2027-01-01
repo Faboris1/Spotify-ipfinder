@@ -130,7 +130,7 @@ func (m selectModel) View() string {
 		}
 	}
 	var b strings.Builder
-	b.WriteString(FormatWorkingTable(m.theme, rows, m.totalDomains, sel))
+	b.WriteString(formatWorkingTableWithTotal(m.theme, rows, m.totalDomains, sel, len(m.rows)))
 	if !m.done && len(m.rows) > 0 {
 		maxKey := len(m.rows)
 		if maxKey > 9 {

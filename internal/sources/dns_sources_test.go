@@ -126,17 +126,27 @@ func TestBuildAndParseDNSPackets(t *testing.T) {
 	}
 }
 
+func resetSmartBreakers() {
+	smartBreakerMu.Lock()
+	clear(smartBreakers)
+	smartBreakerMu.Unlock()
+}
+
 func TestFetchSmartCandidates(t *testing.T) {
 	origSmart := smartDNSURLs
 	origPool := dnsPoolHosts
 	origDirect := directDNSURLs
 	origLookup := defaultLookup4
+	origNow := smartDNSNow
 	t.Cleanup(func() {
 		smartDNSURLs = origSmart
 		dnsPoolHosts = origPool
 		directDNSURLs = origDirect
 		defaultLookup4 = origLookup
+		smartDNSNow = origNow
+		resetSmartBreakers()
 	})
+	resetSmartBreakers()
 
 	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Accept") != dohJSONContentType {
@@ -205,8 +215,8 @@ func TestFetchSmartCandidates(t *testing.T) {
 	if !slices.Equal(ips, wantIPs) {
 		t.Fatalf("ips = %v; want %v", ips, wantIPs)
 	}
-	if len(warns) != 5 {
-		t.Fatalf("warns = %v; want 5 partial warnings (2 direct + 2 smart oversize + 1 pool)", warns)
+	if len(warns) != 4 {
+		t.Fatalf("warns = %v; want 4 partial warnings (2 direct + 1 collapsed smart oversize + 1 pool)", warns)
 	}
 
 	// Pre-canceled context exits immediately.
@@ -219,6 +229,7 @@ func TestFetchSmartCandidates(t *testing.T) {
 
 	// Nil client (strict HTTPS-only) rejects http:// test endpoints without dialing
 	// and falls back to mocked system DNS for baseline filtering.
+	resetSmartBreakers()
 	directDNSURLs = []string{"http://example.invalid/resolve"}
 	smartDNSURLs = []string{"http://example.invalid/dns-query"}
 	dnsPoolHosts = nil
@@ -231,7 +242,7 @@ func TestFetchSmartCandidates(t *testing.T) {
 		return []netip.Addr{netip.MustParseAddr("35.186.224.25")}, nil
 	}
 	strictIPs, strictWarns := FetchSmartCandidates(context.Background(), nil)
-	if len(strictIPs) != 0 || len(strictWarns) != 4 {
+	if len(strictIPs) != 0 || len(strictWarns) != 3 {
 		t.Fatalf("strict = (%v, %v)", strictIPs, strictWarns)
 	}
 	fallbackMu.Lock()
@@ -337,5 +348,135 @@ func TestDoHJSONErrors(t *testing.T) {
 	}
 	if _, err := queryDoHWire(context.Background(), srv.Client(), srv.URL, "a..b", false); err == nil {
 		t.Error("expected buildDNSQueryA error")
+	}
+}
+
+func TestSmartDNSCircuitBreakerAndCancelCollapse(t *testing.T) {
+	origSmart := smartDNSURLs
+	origPool := dnsPoolHosts
+	origDirect := directDNSURLs
+	origLookup := defaultLookup4
+	origNow := smartDNSNow
+	t.Cleanup(func() {
+		smartDNSURLs = origSmart
+		dnsPoolHosts = origPool
+		directDNSURLs = origDirect
+		defaultLookup4 = origLookup
+		smartDNSNow = origNow
+		resetSmartBreakers()
+	})
+	resetSmartBreakers()
+
+	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	smartDNSNow = func() time.Time { return now }
+
+	if !slices.Contains(smartDNSURLs, "https://dns.astracat.ru/dns-query") {
+		t.Fatal("dns.astracat.ru must remain in smartDNSURLs")
+	}
+
+	var failHits int
+	var failMu sync.Mutex
+	failMode := true
+	flakySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		failMu.Lock()
+		failHits++
+		f := failMode
+		failMu.Unlock()
+		if f {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		resp := buildTestDNSResponse(0, []netip.Addr{netip.MustParseAddr("185.233.200.99")}, false, true)
+		_, _ = w.Write(resp)
+	}))
+	defer flakySrv.Close()
+
+	directDNSURLs = nil
+	dnsPoolHosts = nil
+	defaultLookup4 = func(context.Context, string, string) ([]netip.Addr, error) { return nil, nil }
+	smartDNSURLs = []string{flakySrv.URL}
+
+	// Step 1..4: exponential backoff 5m -> 15m -> 30m -> 60m -> 60m.
+	wantCooldowns := []time.Duration{5 * time.Minute, 15 * time.Minute, 30 * time.Minute, 60 * time.Minute, 60 * time.Minute}
+	for step, cd := range wantCooldowns {
+		failMu.Lock()
+		beforeHits := failHits
+		failMu.Unlock()
+
+		_, warns := FetchSmartCandidates(context.Background(), flakySrv.Client())
+		if len(warns) != 1 || !strings.Contains(warns[0], "cooldown "+formatCooldown(cd)) {
+			t.Fatalf("step %d: warns = %v; want 1 warning with cooldown %s", step, warns, formatCooldown(cd))
+		}
+		failMu.Lock()
+		afterHits := failHits
+		failMu.Unlock()
+		if afterHits != beforeHits+2 {
+			t.Fatalf("step %d: expected 2 host attempts, got %d", step, afterHits-beforeHits)
+		}
+
+		// During cooldown: 0 HTTP requests, 0 warnings.
+		now = now.Add(cd - time.Second)
+		_, skipWarns := FetchSmartCandidates(context.Background(), flakySrv.Client())
+		if len(skipWarns) != 0 {
+			t.Fatalf("step %d during cooldown: expected 0 warnings, got %v", step, skipWarns)
+		}
+		failMu.Lock()
+		duringHits := failHits
+		failMu.Unlock()
+		if duringHits != afterHits {
+			t.Fatalf("step %d during cooldown: expected 0 requests, got %d", step, duringHits-afterHits)
+		}
+		now = now.Add(2 * time.Second)
+	}
+
+	// Half-open probe succeeds -> resets breaker.
+	failMu.Lock()
+	failMode = false
+	failMu.Unlock()
+	ips, warns := FetchSmartCandidates(context.Background(), flakySrv.Client())
+	if len(warns) != 0 || !slices.Equal(ips, []string{"185.233.200.99"}) {
+		t.Fatalf("recovery: ips=%v warns=%v", ips, warns)
+	}
+
+	// Subsequent failure starts back at 5m.
+	failMu.Lock()
+	failMode = true
+	failMu.Unlock()
+	_, warns = FetchSmartCandidates(context.Background(), flakySrv.Client())
+	if len(warns) != 1 || !strings.Contains(warns[0], "cooldown 5m") {
+		t.Fatalf("post-reset failure: warns=%v; want cooldown 5m", warns)
+	}
+
+	// Mid-flight cancellation collapses all warnings into 1 and does not trip breaker.
+	resetSmartBreakers()
+	started := make(chan struct{})
+	var once sync.Once
+	hangSrv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
+		<-r.Context().Done()
+	}))
+	defer hangSrv.Close()
+	directDNSURLs = []string{hangSrv.URL}
+	smartDNSURLs = []string{hangSrv.URL}
+	dnsPoolHosts = []string{"hang.pool.test"}
+	defaultLookup4 = func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan []string, 1)
+	go func() {
+		_, w := FetchSmartCandidates(ctx, hangSrv.Client())
+		done <- w
+	}()
+	<-started
+	cancel()
+	cancelWarns := <-done
+	if len(cancelWarns) != 1 || !strings.Contains(cancelWarns[0], context.Canceled.Error()) {
+		t.Fatalf("cancelWarns = %v; want 1 collapsed cancellation warning", cancelWarns)
+	}
+	if isSmartEndpointOpen(hangSrv.URL, now) {
+		t.Fatal("cancellation must not trip circuit breaker")
 	}
 }

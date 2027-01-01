@@ -2,12 +2,15 @@ package autostart
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 func writeTempExe(t *testing.T, name string) string {
@@ -30,14 +33,14 @@ func TestBuildTaskCommand(t *testing.T) {
 
 func TestResolveSystemDir(t *testing.T) {
 	t.Parallel()
-	if got := resolveSystemDir(func() (string, error) { return `E:\Win\System32`, nil }, `D:\Other`); got != `E:\Win\System32` {
-		t.Errorf("resolveSystemDir API = %q", got)
+	if got := winutil.ResolveSystemDir(func() (string, error) { return `E:\Win\System32`, nil }, `D:\Other`); got != `E:\Win\System32` {
+		t.Errorf("ResolveSystemDir API = %q", got)
 	}
-	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, `D:\Win`); got != filepath.Join(`D:\Win`, "System32") {
-		t.Errorf("resolveSystemDir fallback = %q", got)
+	if got := winutil.ResolveSystemDir(func() (string, error) { return "", errors.New("fail") }, `D:\Win`); got != `D:\Win\System32` {
+		t.Errorf("ResolveSystemDir fallback = %q", got)
 	}
-	if got := resolveSystemDir(func() (string, error) { return "", errors.New("fail") }, ""); got != filepath.Join(`C:\Windows`, "System32") {
-		t.Errorf("resolveSystemDir default = %q", got)
+	if got := winutil.ResolveSystemDir(func() (string, error) { return "", errors.New("fail") }, ""); got != `C:\Windows\System32` {
+		t.Errorf("ResolveSystemDir default = %q", got)
 	}
 }
 
@@ -73,30 +76,105 @@ func TestIsTaskNotFound(t *testing.T) {
 	if isTaskNotFound(nil, nil) {
 		t.Error("nil error must not be task-not-found")
 	}
-	for _, msg := range []string{"ERROR: The system cannot find the file specified.", "Не удается найти указанный файл", "Задача не найдена"} {
+	for _, msg := range []string{
+		"ERROR: The system cannot find the file specified.",
+		"Не удается найти указанный файл",
+		"Задача не найдена",
+		"FEHLER: Das System kann die angegebene Datei nicht finden.",
+		"ERREUR : Le fichier spécifié est introuvable.",
+		"ERROR: 0x80070002",
+	} {
 		if !isTaskNotFound([]byte(msg), errors.New("exit 1")) {
 			t.Errorf("expected not-found for %q", msg)
 		}
 	}
-	if isTaskNotFound([]byte("ERROR: Access is denied."), errors.New("exit 1")) {
-		t.Error("access denied must not be classified as not-found")
+	for _, denied := range []string{
+		"ERROR: Access is denied.",
+		"FEHLER: Zugriff verweigert.",
+		"ERREUR : Accès refusé.",
+		"ERROR: 0x80070005",
+		"ERROR: The RPC server is unavailable.",
+	} {
+		if isTaskNotFound([]byte(denied), errors.New("exit 1")) {
+			t.Errorf("must not classify %q as not-found", denied)
+		}
+	}
+}
+
+func TestBuildTaskXML_ValidationAndEscaping(t *testing.T) {
+	t.Parallel()
+	const testSID = "S-1-5-21-1234567890-2345678901-3456789012-1001"
+	exe := `C:\Program Files\A & B\Spotify-ipfinder.exe`
+	dir := `C:\Program Files\A & B`
+	raw, err := buildTaskXML(exe, dir, testSID)
+	if err != nil {
+		t.Fatalf("buildTaskXML: %v", err)
+	}
+	if !strings.Contains(string(raw), "&amp;") {
+		t.Fatalf("expected XML escaping of &, got:\n%s", string(raw))
+	}
+	var parsed scheduledTaskXML
+	if err := xml.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("xml.Unmarshal: %v", err)
+	}
+	if parsed.Version != "1.2" || parsed.Xmlns != taskSchemaNS {
+		t.Fatalf("unexpected header: version=%q xmlns=%q", parsed.Version, parsed.Xmlns)
+	}
+	if parsed.Settings.DisallowStartIfOnBatteries || parsed.Settings.StopIfGoingOnBatteries {
+		t.Fatalf("battery settings must both be false: %+v", parsed.Settings)
+	}
+	if parsed.Settings.ExecutionTimeLimit != "PT0S" {
+		t.Fatalf("ExecutionTimeLimit = %q; want PT0S", parsed.Settings.ExecutionTimeLimit)
+	}
+	if parsed.Principals.Principal.RunLevel != "HighestAvailable" || parsed.Principals.Principal.UserID != testSID {
+		t.Fatalf("unexpected principal: %+v", parsed.Principals.Principal)
+	}
+	if parsed.Triggers.LogonTrigger.UserID != testSID || !parsed.Triggers.LogonTrigger.Enabled {
+		t.Fatalf("unexpected logon trigger: %+v", parsed.Triggers.LogonTrigger)
+	}
+	if parsed.Actions.Exec.Command != exe || parsed.Actions.Exec.Arguments != "--tray --silent" || parsed.Actions.Exec.WorkingDirectory != dir {
+		t.Fatalf("unexpected exec action: %+v", parsed.Actions.Exec)
+	}
+
+	for _, badSID := range []string{"", "Administrator", "S-1-5", "S-1-5-abc"} {
+		if _, err := buildTaskXML(exe, dir, badSID); err == nil {
+			t.Errorf("expected invalid SID rejection for %q", badSID)
+		}
+	}
+	if _, err := buildTaskXML("", dir, testSID); err == nil {
+		t.Error("expected empty exe rejection")
+	}
+	if _, err := buildTaskXML(exe, "", testSID); err == nil {
+		t.Error("expected empty workingDir rejection")
 	}
 }
 
 func TestManager_QueryCreateDelete(t *testing.T) {
 	t.Parallel()
+	const testSID = "S-1-5-21-100-200-300-1001"
 	src := writeTempExe(t, "src.exe")
 	target := filepath.Join(t.TempDir(), "installed", "Spotify-ipfinder.exe")
 
 	var gotName string
 	var gotArgs []string
+	var capturedXML []byte
+	var capturedXMLPath string
 	m := &Manager{
 		TaskName:      "CustomTask",
 		ExePath:       "schtasks.exe",
 		InstallTarget: target,
 		IsAdmin:       func() bool { return true },
+		UserSID:       func() (string, error) { return testSID, nil },
 		Runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
 			gotName, gotArgs = name, args
+			if len(args) == 6 && args[0] == "/Create" && args[4] == "/XML" {
+				capturedXMLPath = args[5]
+				var rErr error
+				capturedXML, rErr = os.ReadFile(capturedXMLPath)
+				if rErr != nil {
+					t.Errorf("XML file missing during schtasks /Create: %v", rErr)
+				}
+			}
 			return []byte("SUCCESS"), nil
 		},
 	}
@@ -112,9 +190,18 @@ func TestManager_QueryCreateDelete(t *testing.T) {
 	if err := m.createTask(context.Background(), src); err != nil {
 		t.Fatalf("createTask: %v", err)
 	}
-	wantCreate := []string{"/Create", "/F", "/TN", "CustomTask", "/TR", `"` + target + `" --tray --silent`, "/SC", "ONLOGON", "/RL", "HIGHEST"}
-	if !reflect.DeepEqual(gotArgs, wantCreate) {
-		t.Fatalf("create args = %v; want %v", gotArgs, wantCreate)
+	if len(gotArgs) != 6 || gotArgs[0] != "/Create" || gotArgs[1] != "/F" || gotArgs[2] != "/TN" || gotArgs[3] != "CustomTask" || gotArgs[4] != "/XML" {
+		t.Fatalf("create args = %v; want /Create /F /TN CustomTask /XML <tmpXML>", gotArgs)
+	}
+	if _, err := os.Stat(capturedXMLPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temp XML file %s was not removed after createTask: %v", capturedXMLPath, err)
+	}
+	var parsed scheduledTaskXML
+	if err := xml.Unmarshal(capturedXML, &parsed); err != nil {
+		t.Fatalf("invalid generated task XML: %v", err)
+	}
+	if parsed.Actions.Exec.Command != target || parsed.Actions.Exec.WorkingDirectory != filepath.Dir(target) || parsed.Principals.Principal.UserID != testSID {
+		t.Fatalf("unexpected generated task XML: %+v", parsed)
 	}
 	if data, err := os.ReadFile(target); err != nil || string(data) != "exe" {
 		t.Fatalf("installed target = %q, %v", data, err)
@@ -135,6 +222,36 @@ func TestManager_QueryCreateDelete(t *testing.T) {
 	}
 	if _, err := os.Stat(target + ".old"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected target.old removed, got %v", err)
+	}
+}
+
+func TestManager_DeleteTaskSkipsTargetWhenSelfUnknownOrMatches(t *testing.T) {
+	t.Parallel()
+	target := writeTempExe(t, "installed.exe")
+	mErr := &Manager{
+		InstallTarget: target,
+		IsAdmin:       func() bool { return true },
+		Executable:    func() (string, error) { return "", errors.New("exe lookup failed") },
+		Runner:        func(context.Context, string, ...string) ([]byte, error) { return []byte("OK"), nil },
+	}
+	if err := mErr.deleteTask(context.Background()); err != nil {
+		t.Fatalf("deleteTask(selfErr): %v", err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("deleteTask must not delete target when os.Executable() fails: %v", err)
+	}
+
+	mSelf := &Manager{
+		InstallTarget: target,
+		IsAdmin:       func() bool { return true },
+		Executable:    func() (string, error) { return target, nil },
+		Runner:        func(context.Context, string, ...string) ([]byte, error) { return []byte("OK"), nil },
+	}
+	if err := mSelf.deleteTask(context.Background()); err != nil {
+		t.Fatalf("deleteTask(self==target): %v", err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("deleteTask must not delete currently running executable: %v", err)
 	}
 }
 
@@ -200,6 +317,11 @@ func TestManager_ErrorsAndDefaults(t *testing.T) {
 	}
 
 	m.IsAdmin = func() bool { return true }
+	m.UserSID = func() (string, error) { return "", errors.New("sid boom") }
+	if err := m.createTask(context.Background(), src); err == nil || !strings.Contains(err.Error(), "sid boom") {
+		t.Fatalf("sid failure = %v", err)
+	}
+	m.UserSID = func() (string, error) { return "S-1-5-21-1-2-3-1001", nil }
 	m.CopyFile = func(string, string) error { return errors.New("copy boom") }
 	if err := m.createTask(context.Background(), src); err == nil || !strings.Contains(err.Error(), "copy boom") {
 		t.Fatalf("copy failure = %v", err)
@@ -246,7 +368,7 @@ func TestInstallTargetAndPathsEqual(t *testing.T) {
 	t.Parallel()
 	var m Manager
 	_ = m.installTarget()
-	if !pathsEqual(`a/b/../c.exe`, `a/c.exe`) {
+	if !winutil.PathsEqual(`a/b/../c.exe`, `a/c.exe`) {
 		t.Fatal("expected equivalent paths to match")
 	}
 	if err := copyFileAtomic(writeTempExe(t, "s.exe"), filepath.Join(t.TempDir(), "sub", "d.exe")); err != nil {
@@ -257,6 +379,7 @@ func TestInstallTargetAndPathsEqual(t *testing.T) {
 	mSame := &Manager{
 		InstallTarget: same,
 		IsAdmin:       func() bool { return true },
+		UserSID:       func() (string, error) { return "S-1-5-21-1-2-3-1001", nil },
 		CopyFile:      func(string, string) error { return errors.New("must not copy") },
 		Runner:        func(context.Context, string, ...string) ([]byte, error) { return []byte("OK"), nil },
 	}

@@ -9,8 +9,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestIsRunning_Smoke(t *testing.T) {
@@ -26,10 +27,10 @@ func TestFindExecutable_UsesEnv(t *testing.T) {
 	if IsRunning() {
 		t.Skip("a real Spotify process takes priority over APPDATA")
 	}
-	if _, ok := registryExecutablePathFrom(syscall.HKEY_LOCAL_MACHINE); ok {
+	if _, ok := registryExecutablePathFrom(windows.HKEY_LOCAL_MACHINE); ok {
 		t.Skip("a real HKLM Spotify App Paths entry takes priority over APPDATA")
 	}
-	if _, ok := registryExecutablePathFrom(syscall.HKEY_CURRENT_USER); ok {
+	if _, ok := registryExecutablePathFrom(windows.HKEY_CURRENT_USER); ok {
 		t.Skip("a real HKCU Spotify App Paths entry takes priority over APPDATA")
 	}
 	appData := t.TempDir()
@@ -91,31 +92,30 @@ func TestRunningExecutablePath_Smoke(t *testing.T) {
 func TestReadRegistryString(t *testing.T) {
 	t.Parallel()
 	const envKey = `SYSTEM\CurrentControlSet\Control\Session Manager\Environment`
-	got, ok := readRegistryString(syscall.HKEY_LOCAL_MACHINE, envKey, "Path")
+	got, ok := readRegistryString(windows.HKEY_LOCAL_MACHINE, envKey, "Path")
 	if !ok || got == "" {
 		t.Fatalf("readRegistryString(Path) = (%q, %v)", got, ok)
 	}
-	if _, ok := readRegistryString(syscall.HKEY_LOCAL_MACHINE, envKey, "NoSuchValue-xyz"); ok {
+	if _, ok := readRegistryString(windows.HKEY_LOCAL_MACHINE, envKey, "NoSuchValue-xyz"); ok {
 		t.Error("missing value must fail")
 	}
-	if _, ok := readRegistryString(syscall.HKEY_LOCAL_MACHINE, `Software\NoSuchKey-xyz`, ""); ok {
+	if _, ok := readRegistryString(windows.HKEY_LOCAL_MACHINE, `Software\NoSuchKey-xyz`, ""); ok {
 		t.Error("missing key must fail")
 	}
-	if _, ok := readRegistryString(syscall.HKEY_LOCAL_MACHINE, "bad\x00key", ""); ok {
+	if _, ok := readRegistryString(windows.HKEY_LOCAL_MACHINE, "bad\x00key", ""); ok {
 		t.Error("NUL in key must fail")
 	}
-	if _, ok := readRegistryString(syscall.HKEY_LOCAL_MACHINE, envKey, "bad\x00name"); ok {
+	if _, ok := readRegistryString(windows.HKEY_LOCAL_MACHINE, envKey, "bad\x00name"); ok {
 		t.Error("NUL in value name must fail")
 	}
-	// Default value of a key without one reports failure.
-	if _, ok := readRegistryString(syscall.HKEY_LOCAL_MACHINE, envKey, ""); ok {
+	if _, ok := readRegistryString(windows.HKEY_LOCAL_MACHINE, envKey, ""); ok {
 		t.Log("environment key unexpectedly has a default value")
 	}
 }
 
 func TestRegistryExecutablePath_Smoke(t *testing.T) {
 	t.Parallel()
-	for _, root := range []syscall.Handle{syscall.HKEY_LOCAL_MACHINE, syscall.HKEY_CURRENT_USER} {
+	for _, root := range []windows.Handle{windows.HKEY_LOCAL_MACHINE, windows.HKEY_CURRENT_USER} {
 		if path, ok := registryExecutablePathFrom(root); ok && strings.TrimSpace(path) == "" {
 			t.Fatal("registryExecutablePathFrom returned empty path with ok=true")
 		}
@@ -131,14 +131,28 @@ func TestDefaultRunCmd_HiddenTaskkill(t *testing.T) {
 	}
 }
 
-func TestValidateSpotifyExePath_RejectsJunction(t *testing.T) {
+func TestValidateSpotifyExePath_JunctionAndAppExecLink(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	realDir := filepath.Join(base, "real")
 	if err := os.Mkdir(realDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	mustWriteRegular(t, filepath.Join(realDir, spotifyExeName))
+	regExe := filepath.Join(realDir, spotifyExeName)
+	mustWriteRegular(t, regExe)
+	if isAppExecLink(regExe) {
+		t.Fatal("regular file must not be detected as AppExecLink")
+	}
+	if _, ok := readAppExecLinkAUMID(regExe); ok {
+		t.Fatal("regular file must not yield an AppExecLink AUMID")
+	}
+	if isAppExecLink("bad\x00path") || isAppExecLink(filepath.Join(base, "missing.exe")) {
+		t.Fatal("invalid/missing paths must not be detected as AppExecLink")
+	}
+	if _, ok := readAppExecLinkAUMID("bad\x00path"); ok {
+		t.Fatal("NUL path must fail readAppExecLinkAUMID")
+	}
+
 	junc := filepath.Join(base, "junc")
 	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junc, realDir).CombinedOutput(); err != nil {
 		t.Skipf("mklink /J unavailable: %v (%s)", err, string(out))
@@ -146,13 +160,44 @@ func TestValidateSpotifyExePath_RejectsJunction(t *testing.T) {
 	if _, ok := validateSpotifyExePath(filepath.Join(junc, spotifyExeName), os.Lstat); ok {
 		t.Fatal("validateSpotifyExePath must reject junction ancestor")
 	}
+
+	// Junction named Spotify.exe under WindowsApps must still be rejected by real isAppExecLink.
+	local := t.TempDir()
+	winApps := filepath.Join(local, "Microsoft", "WindowsApps")
+	if err := os.MkdirAll(winApps, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	juncExe := filepath.Join(winApps, spotifyExeName)
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", juncExe, realDir).CombinedOutput(); err == nil {
+		if _, ok := validateSpotifyExePathIn(juncExe, local, os.Lstat, isAppExecLink); ok {
+			t.Fatal("junction inside WindowsApps must be rejected by real isAppExecLink")
+		}
+		// Simulated AppExecLink reparse point inside WindowsApps is accepted.
+		if got, ok := validateSpotifyExePathIn(juncExe, local, os.Lstat, func(p string) bool { return p == juncExe }); !ok || got != juncExe {
+			t.Fatalf("allowed Store AppExecLink = (%q, %v); want (%q, true)", got, ok, juncExe)
+		}
+	} else {
+		t.Logf("skip WindowsApps junction check: %v (%s)", err, string(out))
+	}
 }
 
-func TestDefaultLaunchFunc(t *testing.T) {
-	prev := isAdminFn
-	t.Cleanup(func() { isAdminFn = prev })
-	isAdminFn = func() bool { return false }
+func TestDefaultLaunchFunc_ElevatedNonElevatedAndStore(t *testing.T) {
+	prevAdmin := isAdminFn
+	prevDeElev := launchDeElevatedFn
+	prevAlias := isAppExecLinkFn
+	prevAUMID := readStoreAUMIDFn
+	prevWinDir := windowsDirFn
+	t.Cleanup(func() {
+		isAdminFn = prevAdmin
+		launchDeElevatedFn = prevDeElev
+		isAppExecLinkFn = prevAlias
+		readStoreAUMIDFn = prevAUMID
+		windowsDirFn = prevWinDir
+	})
 
+	// Non-elevated desktop launch sets CWD and succeeds for valid binary.
+	isAdminFn = func() bool { return false }
+	isAppExecLinkFn = func(string) bool { return false }
 	whoami := filepath.Join(systemDir(), "whoami.exe")
 	if err := defaultLaunchFunc(whoami); err != nil {
 		t.Fatalf("defaultLaunchFunc(%s): %v", whoami, err)
@@ -160,134 +205,55 @@ func TestDefaultLaunchFunc(t *testing.T) {
 	if err := defaultLaunchFunc(filepath.Join(t.TempDir(), "missing.exe")); err == nil {
 		t.Fatal("expected error launching missing exe")
 	}
-}
 
-func TestLaunchDeElevatedWith(t *testing.T) {
-	t.Parallel()
-	var closed []uintptr
-	makeOK := func() deElevateOps {
-		closed = nil
-		return deElevateOps{
-			getShellWindow:  func() uintptr { return 10 },
-			getWindowPID:    func(uintptr) uint32 { return 20 },
-			verifyShellProc: func(uint32) error { return nil },
-			openProcess:     func(uint32) (uintptr, error) { return 30, nil },
-			openToken:       func(uintptr) (uintptr, error) { return 40, nil },
-			isTokenElevated: func(uintptr) (bool, error) { return false, nil },
-			dupToken:        func(uintptr) (uintptr, error) { return 50, nil },
-			createProcess:   func(uintptr, string) error { return nil },
-			closeHandle:     func(h uintptr) { closed = append(closed, h) },
-		}
+	// Elevated desktop launch delegates to winutil.LaunchDeElevated with exe dir as CWD.
+	isAdminFn = func() bool { return true }
+	var gotExe, gotCwd string
+	var gotArgs []string
+	launchDeElevatedFn = func(exe string, args []string, cwd string) error {
+		gotExe, gotArgs, gotCwd = exe, args, cwd
+		return nil
 	}
-	if err := launchDeElevatedWith(makeOK(), `C:\Spotify\Spotify.exe`); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err := defaultLaunchFunc(`C:\Users\u\AppData\Roaming\Spotify\Spotify.exe`); err != nil {
+		t.Fatalf("elevated desktop defaultLaunchFunc: %v", err)
 	}
-	if len(closed) != 3 {
-		t.Fatalf("expected 3 handles closed, got %v", closed)
+	if gotExe != `C:\Users\u\AppData\Roaming\Spotify\Spotify.exe` || len(gotArgs) != 0 || gotCwd != `C:\Users\u\AppData\Roaming\Spotify` {
+		t.Fatalf("elevated desktop launch args: exe=%q args=%v cwd=%q", gotExe, gotArgs, gotCwd)
 	}
 
-	// Failure cases never fall back.
-	cases := []struct {
-		name string
-		mod  func(*deElevateOps)
-	}{
-		{"no shell window", func(o *deElevateOps) { o.getShellWindow = func() uintptr { return 0 } }},
-		{"no pid", func(o *deElevateOps) { o.getWindowPID = func(uintptr) uint32 { return 0 } }},
-		{"non-explorer shell", func(o *deElevateOps) { o.verifyShellProc = func(uint32) error { return errors.New("not explorer") } }},
-		{"openProcess fail", func(o *deElevateOps) { o.openProcess = func(uint32) (uintptr, error) { return 0, errors.New("op") } }},
-		{"openToken fail", func(o *deElevateOps) { o.openToken = func(uintptr) (uintptr, error) { return 0, errors.New("ot") } }},
-		{"token elevation query fail", func(o *deElevateOps) {
-			o.isTokenElevated = func(uintptr) (bool, error) { return false, errors.New("elev err") }
-		}},
-		{"shell token is elevated", func(o *deElevateOps) { o.isTokenElevated = func(uintptr) (bool, error) { return true, nil } }},
-		{"dupToken fail", func(o *deElevateOps) { o.dupToken = func(uintptr) (uintptr, error) { return 0, errors.New("dt") } }},
-		{"createProcess fail", func(o *deElevateOps) { o.createProcess = func(uintptr, string) error { return errors.New("cp") } }},
+	// Elevated Store alias launches via Explorer with shell:AppsFolder\<AUMID>.
+	isAppExecLinkFn = func(string) bool { return true }
+	windowsDirFn = func() (string, error) { return `C:\Windows`, nil }
+	readStoreAUMIDFn = func(string) (string, bool) { return "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", true }
+	const aliasPath = `C:\Users\u\AppData\Local\Microsoft\WindowsApps\Spotify.exe`
+	if err := defaultLaunchFunc(aliasPath); err != nil {
+		t.Fatalf("elevated Store defaultLaunchFunc: %v", err)
 	}
-	for _, tc := range cases {
-		o := makeOK()
-		tc.mod(&o)
-		if err := launchDeElevatedWith(o, `C:\Spotify\Spotify.exe`); err == nil {
-			t.Errorf("%s: expected error", tc.name)
-		}
+	if gotExe != `C:\Windows\explorer.exe` || gotCwd != `C:\Windows` || len(gotArgs) != 1 || gotArgs[0] != `shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify` {
+		t.Fatalf("elevated Store launch args: exe=%q args=%v cwd=%q", gotExe, gotArgs, gotCwd)
+	}
+
+	// Elevated Store alias falls back to aliasPath when AUMID cannot be read.
+	readStoreAUMIDFn = func(string) (string, bool) { return "", false }
+	if err := defaultLaunchFunc(aliasPath); err != nil {
+		t.Fatalf("elevated Store fallback defaultLaunchFunc: %v", err)
+	}
+	if len(gotArgs) != 1 || gotArgs[0] != aliasPath {
+		t.Fatalf("expected fallback alias arg, got %v", gotArgs)
+	}
+
+	// Failure resolving WindowsDir fails closed.
+	windowsDirFn = func() (string, error) { return "", errors.New("windir fail") }
+	if err := defaultLaunchFunc(aliasPath); err == nil {
+		t.Fatal("expected error when windowsDirFn fails")
 	}
 }
 
-func TestSystemDirAndNonZeroErr(t *testing.T) {
+func TestSessionAndSystemDirHelpers(t *testing.T) {
 	t.Parallel()
 	if sd := systemDir(); sd == "" || !strings.Contains(strings.ToLower(sd), "system32") {
 		t.Fatalf("systemDir = %q", sd)
 	}
-	if err := nonZeroErr(syscall.Errno(0), "fallback"); err == nil || err.Error() != "fallback" {
-		t.Fatalf("nonZeroErr(0) = %v", err)
-	}
-	if err := nonZeroErr(errors.New("real"), "fallback"); err == nil || err.Error() != "real" {
-		t.Fatalf("nonZeroErr(real) = %v", err)
-	}
-}
-
-func TestDeElevateWin32Helpers_SafeChecks(t *testing.T) {
-	t.Parallel()
-	// Invalid handles fail cleanly.
-	if _, err := openProcessLimited(0); err == nil {
-		t.Error("expected openProcessLimited(0) error")
-	}
-	if _, err := openProcessTokenDuplicate(0); err == nil {
-		t.Error("expected openProcessTokenDuplicate(0) error")
-	}
-	if _, err := duplicatePrimaryToken(0); err == nil {
-		t.Error("expected duplicatePrimaryToken(0) error")
-	}
-	if err := createProcessWithToken(0, "bad\x00exe"); err == nil {
-		t.Error("expected NUL error in createProcessWithToken")
-	}
-	if err := createProcessWithToken(0, `C:\nonexistent\Spotify.exe`); err == nil {
-		t.Error("expected invalid-token error in createProcessWithToken")
-	}
-	// Open and duplicate our own process token (no process spawned).
-	hProc, err := openProcessLimited(uint32(os.Getpid()))
-	if err != nil {
-		t.Fatalf("openProcessLimited(self): %v", err)
-	}
-	defer defaultDeElevateOps.closeHandle(hProc)
-
-	tok, err := openProcessTokenDuplicate(hProc)
-	if err != nil {
-		t.Fatalf("openProcessTokenDuplicate(self): %v", err)
-	}
-	defer defaultDeElevateOps.closeHandle(tok)
-
-	primary, err := duplicatePrimaryToken(tok)
-	if err != nil {
-		t.Fatalf("duplicatePrimaryToken(self): %v", err)
-	}
-	defaultDeElevateOps.closeHandle(primary)
-
-	// Verify tokenIsElevated on real process token and invalid handle.
-	elev, err := tokenIsElevated(tok)
-	if err != nil {
-		t.Fatalf("tokenIsElevated(self): %v", err)
-	}
-	if elev != isAdminFn() {
-		t.Errorf("tokenIsElevated(self) = %v; want %v", elev, isAdminFn())
-	}
-	if _, err := tokenIsElevated(0); err == nil {
-		t.Error("expected tokenIsElevated(0) error")
-	}
-	if err := ensureNonElevatedToken(nil, 0); err == nil {
-		t.Error("expected ensureNonElevatedToken(nil) error")
-	}
-
-	// Verify verifyExplorerProcess rejects our own test binary PID.
-	if err := verifyExplorerProcess(uint32(os.Getpid())); err == nil {
-		t.Error("verifyExplorerProcess(self) must reject test binary")
-	}
-	if hwnd := defaultDeElevateOps.getShellWindow(); hwnd != 0 {
-		if pid := defaultDeElevateOps.getWindowPID(hwnd); pid != 0 {
-			_ = verifyExplorerProcess(pid)
-		}
-	}
-
-	// Verify session helpers and canceled defaultStopFunc without spawning taskkill.
 	sid, ok := currentSessionID()
 	if !ok || sid < 0 {
 		t.Fatalf("currentSessionID = (%d, %v)", sid, ok)
@@ -306,15 +272,11 @@ func TestDeElevateWin32Helpers_SafeChecks(t *testing.T) {
 	if err := defaultStopFunc(canceled); !errors.Is(err, context.Canceled) {
 		t.Errorf("defaultStopFunc(canceled) = %v; want context.Canceled", err)
 	}
-	_, _ = FindExecutable()
-}
-
-func TestFindExecutableAndTaskkillSmoke(t *testing.T) {
-	t.Parallel()
 	if got := taskkillPathFromDir(systemDir()); !strings.HasSuffix(strings.ToLower(got), "taskkill.exe") {
 		t.Fatalf("taskkillPathFromDir = %q", got)
 	}
 	if _, ok := findExecutableIn(t.TempDir(), t.TempDir(), os.Lstat); ok {
 		t.Fatal("expected false in empty temp dirs")
 	}
+	_, _ = FindExecutable()
 }

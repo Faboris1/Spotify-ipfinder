@@ -5,6 +5,7 @@ package ui
 import (
 	"io"
 	"os"
+	"runtime"
 	"sync"
 	"unsafe"
 
@@ -33,16 +34,18 @@ func InitConsole() func() {
 	var restores []func()
 
 	if prev, _, _ := procGetConsoleOutputCP.Call(); prev != 0 && prev != utf8CodePage {
-		_, _, _ = procSetConsoleOutputCP.Call(uintptr(utf8CodePage))
-		restores = append(restores, func() {
-			_, _, _ = procSetConsoleOutputCP.Call(prev)
-		})
+		if r1, _, _ := procSetConsoleOutputCP.Call(uintptr(utf8CodePage)); r1 != 0 {
+			restores = append(restores, func() {
+				_, _, _ = procSetConsoleOutputCP.Call(prev)
+			})
+		}
 	}
 	if prev, _, _ := procGetConsoleCP.Call(); prev != 0 && prev != utf8CodePage {
-		_, _, _ = procSetConsoleCP.Call(uintptr(utf8CodePage))
-		restores = append(restores, func() {
-			_, _, _ = procSetConsoleCP.Call(prev)
-		})
+		if r1, _, _ := procSetConsoleCP.Call(uintptr(utf8CodePage)); r1 != 0 {
+			restores = append(restores, func() {
+				_, _, _ = procSetConsoleCP.Call(prev)
+			})
+		}
 	}
 	if fn := enableVT(os.Stdout); fn != nil {
 		restores = append(restores, fn)
@@ -68,6 +71,7 @@ func enableVT(f *os.File) func() {
 	h := f.Fd()
 	var mode uint32
 	r1, _, _ := procGetConsoleMode.Call(h, uintptr(unsafe.Pointer(&mode)))
+	runtime.KeepAlive(f)
 	if r1 == 0 {
 		return nil
 	}
@@ -76,11 +80,13 @@ func enableVT(f *os.File) func() {
 	}
 	next := mode | enableVirtualTerminalProcess
 	r1, _, _ = procSetConsoleMode.Call(h, uintptr(next))
+	runtime.KeepAlive(f)
 	if r1 == 0 {
 		return nil
 	}
 	return func() {
 		_, _, _ = procSetConsoleMode.Call(h, uintptr(mode))
+		runtime.KeepAlive(f)
 	}
 }
 
@@ -92,6 +98,7 @@ func IsTTY(w io.Writer) bool {
 	}
 	var mode uint32
 	r1, _, _ := procGetConsoleMode.Call(f.Fd(), uintptr(unsafe.Pointer(&mode)))
+	runtime.KeepAlive(f)
 	return r1 != 0
 }
 

@@ -4,6 +4,7 @@ package flyout
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -81,6 +82,7 @@ const (
 	wmDestroy        = 0x0002
 	wmActivate       = 0x0006
 	wmPaint          = 0x000F
+	wmClose          = 0x0010
 	wmEraseBkgnd     = 0x0014
 	wmSettingChange  = 0x001A
 	wmSetCursor      = 0x0020
@@ -185,6 +187,8 @@ func registerFlyoutClass() error {
 			lpszClassName: cls,
 		}
 		atom, _, callErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+		runtime.KeepAlive(cls)
+		runtime.KeepAlive(&wc)
 		if atom == 0 && callErr != syscall.Errno(1410) {
 			flyoutClassErr = fmt.Errorf("RegisterClassExW failed: %v", callErr)
 		}
@@ -253,8 +257,12 @@ func mapVK(vk uintptr, shift bool) KeyCode {
 }
 
 func monitorFromPoint(x, y int32) uintptr {
-	packed := uintptr(uint32(x)) | (uintptr(uint32(y)) << 32)
-	mon, _, _ := procMonitorFromPoint.Call(packed, monitorDefaultToNearest)
+	if unsafe.Sizeof(uintptr(0)) == 4 {
+		mon, _, _ := procMonitorFromPoint.Call(uintptr(uint32(x)), uintptr(uint32(y)), monitorDefaultToNearest)
+		return mon
+	}
+	packed := uint64(uint32(x)) | (uint64(uint32(y)) << 32)
+	mon, _, _ := procMonitorFromPoint.Call(uintptr(packed), monitorDefaultToNearest)
 	return mon
 }
 

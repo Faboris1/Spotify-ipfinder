@@ -152,11 +152,15 @@ func (a *trayAdapter) setUpdatePollInFlight(inFlight bool) {
 func (a *trayAdapter) recordPollResultLocked(at time.Time, err error, delay time.Duration) {
 	a.lastUpdateCheckAt = at
 	a.lastUpdateCheckFailed = err != nil
-	var rlErr *updater.RateLimitError
 	if err == nil {
 		a.rateLimitedUntil = time.Time{}
-	} else if errors.As(err, &rlErr) && delay > 0 {
-		a.rateLimitedUntil = at.Add(delay)
+		return
+	}
+	if delay > 0 {
+		nextAt := at.Add(delay)
+		if nextAt.After(a.rateLimitedUntil) {
+			a.rateLimitedUntil = nextAt
+		}
 	}
 }
 
@@ -174,7 +178,7 @@ func (a *trayAdapter) finishAutoPoll(at time.Time, err error, delay time.Duratio
 }
 
 func (a *trayAdapter) shouldWakeForStaleUpdate(snap watchdog.Snapshot, now time.Time, staleAfter time.Duration) bool {
-	if !snap.AutoUpdateCheck || a.checkUpdateBusy.Load() {
+	if !snap.AutoUpdateCheck || a.checkUpdateBusy.Load() || a.updateBusy.Load() {
 		return false
 	}
 	a.updatePollMu.Lock()
@@ -190,7 +194,8 @@ func (a *trayAdapter) shouldWakeForStaleUpdate(snap watchdog.Snapshot, now time.
 		return false
 	}
 	if failed {
-		return true
+		minRetry := a.effectivePollConfig().backoff[0]
+		return lastAt.IsZero() || !now.Before(lastAt.Add(minRetry))
 	}
 	if snap.UpdateCheckedAt.After(lastAt) {
 		lastAt = snap.UpdateCheckedAt
@@ -231,25 +236,70 @@ func (a *trayAdapter) onPowerResume() {
 	}
 }
 
-func (a *trayAdapter) waitUpdateWake(delay time.Duration) bool {
+func (a *trayAdapter) waitUpdateWake(delay time.Duration) (bool, bool) {
 	if delay <= 0 {
 		select {
 		case <-a.ctx.Done():
-			return false
+			return false, false
 		case <-a.updateWakeCh:
-			return true
+			return true, true
 		}
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-a.ctx.Done():
-		return false
+		return false, false
 	case <-a.updateWakeCh:
-		return true
+		return true, true
 	case <-timer.C:
-		return true
+		return true, false
 	}
+}
+
+func (a *trayAdapter) tryBeginAutoPoll() bool {
+	a.updatePollMu.Lock()
+	defer a.updatePollMu.Unlock()
+	if a.updatePollInFlight || a.checkUpdateBusy.Load() || a.updateBusy.Load() {
+		return false
+	}
+	a.updatePollInFlight = true
+	return true
+}
+
+func (a *trayAdapter) pollDeferDelay(cfg updatePollConfig, fromWake bool, loopLastAt, now time.Time) (time.Duration, bool, time.Time, bool) {
+	a.updatePollMu.Lock()
+	lastAt := a.lastUpdateCheckAt
+	failed := a.lastUpdateCheckFailed
+	rlUntil := a.rateLimitedUntil
+	a.updatePollMu.Unlock()
+
+	if !rlUntil.IsZero() && now.Before(rlUntil) {
+		return rlUntil.Sub(now), true, lastAt, false
+	}
+	if a.updateBusy.Load() || a.checkUpdateBusy.Load() {
+		return cfg.pollInterval, true, loopLastAt, false
+	}
+	if !failed && !lastAt.IsZero() {
+		if fromWake && now.Sub(lastAt) <= cfg.staleAfter {
+			rem := lastAt.Add(cfg.pollInterval).Sub(now)
+			if rem <= 0 {
+				rem = cfg.pollInterval
+			}
+			return rem, true, lastAt, true
+		}
+		if !fromWake && lastAt.After(loopLastAt) {
+			if rem := lastAt.Add(cfg.pollInterval).Sub(now); rem > 0 {
+				return rem, true, lastAt, true
+			}
+		}
+	}
+	if failed && !lastAt.IsZero() {
+		if minNext := lastAt.Add(cfg.backoff[0]); now.Before(minNext) {
+			return minNext.Sub(now), true, lastAt, false
+		}
+	}
+	return 0, false, loopLastAt, false
 }
 
 func (a *trayAdapter) runAutoUpdateLoop() {
@@ -259,8 +309,10 @@ func (a *trayAdapter) runAutoUpdateLoop() {
 		delay = 0
 	}
 	errStreak := 0
+	var loopLastAt time.Time
 	for {
-		if !a.waitUpdateWake(delay) {
+		ok, fromWake := a.waitUpdateWake(delay)
+		if !ok {
 			return
 		}
 		if !a.svc.Snapshot().AutoUpdateCheck {
@@ -268,13 +320,25 @@ func (a *trayAdapter) runAutoUpdateLoop() {
 			delay = 0
 			continue
 		}
-		a.setUpdatePollInFlight(true)
+		if deferDelay, deferred, nextLast, resetStreak := a.pollDeferDelay(cfg, fromWake, loopLastAt, a.now()); deferred {
+			delay = deferDelay
+			loopLastAt = nextLast
+			if resetStreak {
+				errStreak = 0
+			}
+			continue
+		}
+		if !a.tryBeginAutoPoll() {
+			delay = cfg.pollInterval
+			continue
+		}
 		_, err := a.svc.CheckForUpdate(a.ctx, true)
 		now := a.now()
 		if a.ctx.Err() != nil {
 			a.setUpdatePollInFlight(false)
 			return
 		}
+		loopLastAt = now
 		if err != nil {
 			a.log.Printf("auto update check error: %v", err)
 			delay, errStreak = nextErrorPollDelay(cfg, err, errStreak, now)
@@ -383,6 +447,16 @@ func (a *trayAdapter) setUpdateStatus(state string, progress int, errMsg string)
 	a.updateMu.Unlock()
 }
 
+func (a *trayAdapter) clearCheckingStatus() {
+	a.updateMu.Lock()
+	if a.updateState == "checking" {
+		a.updateState = ""
+		a.updateProgress = 0
+		a.updateError = ""
+	}
+	a.updateMu.Unlock()
+}
+
 func (a *trayAdapter) updateStatus() (string, int, string) {
 	a.updateMu.RLock()
 	defer a.updateMu.RUnlock()
@@ -458,28 +532,17 @@ func (a *trayAdapter) downloadAndApplyDirect(hooks trayUpdateHooks, targetExe, s
 	if err != nil {
 		return "", false, err
 	}
-	preserveTmpDir := false
-	defer func() {
-		if !preserveTmpDir {
-			_ = os.RemoveAll(tmpDir)
-		}
-	}()
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	a.setUpdateStatus("downloading", 0, "")
 	a.refresh()
 	stagedExe, err := hooks.downloadVerify(a.ctx, asset, tmpDir, a.makeDownloadProgressFn())
 	if err != nil {
-		if errors.Is(err, elevate.ErrWaitTimeout) || errors.Is(err, context.DeadlineExceeded) {
-			preserveTmpDir = true
-		}
 		return "", false, err
 	}
 	a.setUpdateStatus("installing", 100, "")
 	a.refresh()
 	if err := a.applyUpdateDirect(hooks, targetExe, secondaryExe, stagedExe, asset.SHA256); err != nil {
-		if errors.Is(err, elevate.ErrWaitTimeout) || errors.Is(err, context.DeadlineExceeded) {
-			preserveTmpDir = true
-		}
 		return "", false, err
 	}
 	return targetExe, false, nil
@@ -575,31 +638,35 @@ func (a *trayAdapter) runInstallUpdate() {
 }
 
 func (a *trayAdapter) CheckUpdate() {
-	if a.updateBusy.Load() || !a.checkUpdateBusy.CompareAndSwap(false, true) {
+	a.updatePollMu.Lock()
+	if a.updateBusy.Load() || a.updatePollInFlight || !a.checkUpdateBusy.CompareAndSwap(false, true) {
+		a.updatePollMu.Unlock()
 		return
 	}
+	a.updatePollMu.Unlock()
+
 	a.setUpdateStatus("checking", 0, "")
 	a.refresh()
 	started := a.spawn(func() {
 		defer a.checkUpdateBusy.Store(false)
 		info, err := a.svc.CheckForUpdate(a.ctx, false)
-		if !a.updateBusy.Load() {
-			a.setUpdateStatus("", 0, "")
-		}
+		a.clearCheckingStatus()
 		if a.ctx.Err() != nil {
 			return
 		}
+		now := a.now()
 		if err != nil {
 			a.log.Printf("update check error: %v", err)
-			now := a.now()
 			delay, _ := nextErrorPollDelay(a.effectivePollConfig(), err, 0, now)
 			a.recordPollResult(now, err, delay)
+			a.wakeUpdateLoop()
 			msg := formatUpdateCheckError(err)
 			a.svc.RecordUpdateError(msg)
 			a.notify(i18n.T("cli.tray.notify_updates"), msg)
 			return
 		}
-		a.recordPollResult(a.now(), nil, 0)
+		a.recordPollResult(now, nil, 0)
+		a.wakeUpdateLoop()
 		if info.Available {
 			a.notify(i18n.T("cli.tray.notify_update_avail"), info.LatestTag)
 		} else {
@@ -607,6 +674,7 @@ func (a *trayAdapter) CheckUpdate() {
 		}
 	})
 	if !started {
+		a.clearCheckingStatus()
 		a.checkUpdateBusy.Store(false)
 	}
 }
@@ -616,9 +684,12 @@ func (a *trayAdapter) InstallUpdate() {
 		a.notify(i18n.T("cli.step.dry_run"), i18n.T("flyout.update.subtitle"))
 		return
 	}
-	if !a.updateBusy.CompareAndSwap(false, true) {
+	a.updatePollMu.Lock()
+	if a.checkUpdateBusy.Load() || !a.updateBusy.CompareAndSwap(false, true) {
+		a.updatePollMu.Unlock()
 		return
 	}
+	a.updatePollMu.Unlock()
 	if !a.spawn(a.runInstallUpdate) {
 		a.updateBusy.Store(false)
 	}

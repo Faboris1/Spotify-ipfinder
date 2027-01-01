@@ -996,7 +996,8 @@ func TestBrandEmblemRenderedAt144DPI(t *testing.T) {
 		t.Fatalf("scanning header StatusEmblem at 144dpi: emerald=%d obsidian=%d", em, ob)
 	}
 	src := cachedBrandSprite(12, brand.StatusOK, -1)
-	scaled := scalePARGBAlpha(src, 0.5)
+	var scratch gpGraphics
+	scaled := scratch.scalePARGBAlpha(src, 0.5)
 	for i := 0; i < len(scaled); i += 4 {
 		if scaled[i] > scaled[i+3] || scaled[i+1] > scaled[i+3] || scaled[i+2] > scaled[i+3] {
 			t.Fatalf("scalePARGBAlpha violated premultiplied invariant at byte %d", i)

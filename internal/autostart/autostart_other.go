@@ -8,6 +8,9 @@ func platformSupported() bool {
 	return false
 }
 
+func osNotFoundMessages() []string     { return nil }
+func osAccessDeniedMessages() []string { return nil }
+
 func schtasksPath() string {
 	return ""
 }

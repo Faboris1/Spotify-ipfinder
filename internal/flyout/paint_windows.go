@@ -4,6 +4,8 @@ package flyout
 
 import (
 	"fmt"
+	"math"
+	"runtime"
 	"strconv"
 	"time"
 	"unsafe"
@@ -41,6 +43,7 @@ type dibBuffer struct {
 	hbmp   uintptr
 	oldBmp uintptr
 	bits   unsafe.Pointer
+	gp     *gpGraphics
 	width  int
 	height int
 }
@@ -70,6 +73,7 @@ func newDIBBuffer(w, h int) (*dibBuffer, error) {
 		0,
 		0,
 	)
+	runtime.KeepAlive(&bmi)
 	if hbmp == 0 || bits == nil {
 		if hbmp != 0 {
 			procDeleteObject.Call(hbmp)
@@ -78,6 +82,11 @@ func newDIBBuffer(w, h int) (*dibBuffer, error) {
 		return nil, fmt.Errorf("CreateDIBSection failed")
 	}
 	oldBmp, _, _ := procSelectObject.Call(hdc, hbmp)
+	if oldBmp == 0 || oldBmp == ^uintptr(0) {
+		procDeleteObject.Call(hbmp)
+		procDeleteDC.Call(hdc)
+		return nil, fmt.Errorf("SelectObject failed")
+	}
 	return &dibBuffer{
 		hdcMem: hdc,
 		hbmp:   hbmp,
@@ -91,6 +100,10 @@ func newDIBBuffer(w, h int) (*dibBuffer, error) {
 func (d *dibBuffer) close() {
 	if d == nil {
 		return
+	}
+	if d.gp != nil {
+		d.gp.close()
+		d.gp = nil
 	}
 	if d.oldBmp != 0 && d.hdcMem != 0 {
 		procSelectObject.Call(d.hdcMem, d.oldBmp)
@@ -106,13 +119,34 @@ func (d *dibBuffer) close() {
 	}
 }
 
+func (d *dibBuffer) paint(scale float64, s *State, now time.Time) error {
+	if d.gp == nil || math.Abs(d.gp.scale-scale) > 0.001 {
+		if d.gp != nil {
+			d.gp.close()
+			d.gp = nil
+		}
+		gp, err := newGPGraphics(d.hdcMem, scale)
+		if err != nil {
+			return err
+		}
+		d.gp = gp
+	}
+	d.gp.alphaMul = 1
+	paintWithGraphics(d.gp, s, now)
+	return nil
+}
+
 func paintStateToDC(hdc uintptr, scale float64, s *State, now time.Time) error {
 	gp, err := newGPGraphics(hdc, scale)
 	if err != nil {
 		return err
 	}
 	defer gp.close()
+	paintWithGraphics(gp, s, now)
+	return nil
+}
 
+func paintWithGraphics(gp *gpGraphics, s *State, now time.Time) {
 	lay := s.Layout()
 	gp.fillRect(lay.Window, ColorBgCanvas)
 	paintHeader(gp, s, lay)
@@ -133,7 +167,6 @@ func paintStateToDC(hdc uintptr, scale float64, s *State, now time.Time) error {
 
 	// Crisp 1px inset border for Win10 fallback and sharp dark edge separation.
 	gp.strokeRoundRect(Rect{0.5, 0.5, LogicalWidth - 1, LogicalHeight - 1}, RadiusWindow, ColorBorderSubtle, 1.0)
-	return nil
 }
 
 func paintHeader(gp *gpGraphics, s *State, lay Layout) {
@@ -218,7 +251,7 @@ func paintTabBar(gp *gpGraphics, s *State, lay Layout) {
 		i18n.T("flyout.tab.settings"),
 	}
 	ids := [3]ControlID{ControlTabOverview, ControlTabServers, ControlTabSettings}
-	workingCount := len(WorkingServers(s.Snap))
+	workingCount := countWorkingServers(s.Snap)
 
 	for i := 0; i < 3; i++ {
 		tr := lay.TabRects[i]

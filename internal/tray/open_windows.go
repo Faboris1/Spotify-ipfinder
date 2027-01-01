@@ -9,19 +9,18 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 	"unsafe"
 
-	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 	"golang.org/x/sys/windows"
 )
 
 const (
 	allowedRepoPathPrefix = "/Faboris1/Spotify-ipfinder/"
-	logonWithProfile      = 0x00000001
 	swShowNormal          = 1
 )
 
@@ -30,9 +29,7 @@ const (
 // elevated, it launches via Explorer's verified medium-integrity token so
 // browsers, editors, and Explorer never run at High Integrity.
 func OpenTarget(target string) error {
-	return openTargetWith(target, isProcessElevated(), openTargetShellExecute, func(safe string) error {
-		return openTargetDeElevated(defaultOpenDeElevateOps, safe)
-	})
+	return openTargetWith(target, isProcessElevated(), openTargetShellExecute, openTargetDeElevated)
 }
 
 func openTargetWith(target string, elevated bool, shellFn, deElevFn func(string) error) error {
@@ -60,22 +57,12 @@ var (
 			0,
 			swShowNormal,
 		)
+		runtime.KeepAlive(verb)
+		runtime.KeepAlive(target)
 		return ret, callErr
 	}
-	createProcessWithTokenFn = func(token uintptr, exe, cmd, cwd *uint16, si *syscall.StartupInfo, pi *syscall.ProcessInformation) (uintptr, error) {
-		r1, _, callErr := procCreateProcessWithTokenW.Call(
-			token,
-			logonWithProfile,
-			uintptr(unsafe.Pointer(exe)),
-			uintptr(unsafe.Pointer(cmd)),
-			0,
-			0,
-			uintptr(unsafe.Pointer(cwd)),
-			uintptr(unsafe.Pointer(si)),
-			uintptr(unsafe.Pointer(pi)),
-		)
-		return r1, callErr
-	}
+	windowsDirFn       = windows.GetWindowsDirectory
+	launchDeElevatedFn = winutil.LaunchDeElevated
 )
 
 func openTargetShellExecute(safeTarget string) error {
@@ -89,169 +76,27 @@ func openTargetShellExecute(safeTarget string) error {
 	}
 	ret, callErr := shellExecuteFn(verb, tPtr)
 	if ret <= 32 {
-		return fmt.Errorf("tray: ShellExecuteW failed (code %d): %w", ret, callErr)
+		var errno syscall.Errno
+		if callErr != nil && (!errors.As(callErr, &errno) || errno != 0) {
+			return fmt.Errorf("tray: ShellExecuteW failed (code %d): %w", ret, callErr)
+		}
+		return fmt.Errorf("tray: ShellExecuteW failed (code %d)", ret)
 	}
 	return nil
 }
 
-type openDeElevateOps struct {
-	getShellWindow  func() uintptr
-	getWindowPID    func(hwnd uintptr) uint32
-	verifyShellProc func(pid uint32) error
-	openProcess     func(pid uint32) (windows.Handle, error)
-	openToken       func(proc windows.Handle) (windows.Token, error)
-	isElevated      func(token windows.Token) bool
-	dupToken        func(token windows.Token) (windows.Token, error)
-	windowsDir      func() (string, error)
-	createProcess   func(token windows.Token, explorerExe, target, cwd string) error
-	closeHandle     func(h windows.Handle)
-}
-
-var defaultOpenDeElevateOps = openDeElevateOps{
-	getShellWindow: func() uintptr {
-		h, _, _ := procGetShellWindow.Call()
-		return h
-	},
-	getWindowPID: func(hwnd uintptr) uint32 {
-		var pid uint32
-		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		return pid
-	},
-	verifyShellProc: verifyExplorerProcess,
-	openProcess: func(pid uint32) (windows.Handle, error) {
-		return windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	},
-	openToken: func(proc windows.Handle) (windows.Token, error) {
-		var tok windows.Token
-		if err := windows.OpenProcessToken(proc, windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY, &tok); err != nil {
-			return 0, err
-		}
-		return tok, nil
-	},
-	isElevated: func(token windows.Token) bool {
-		return token.IsElevated()
-	},
-	dupToken: func(token windows.Token) (windows.Token, error) {
-		var primary windows.Token
-		err := windows.DuplicateTokenEx(
-			token,
-			windows.MAXIMUM_ALLOWED,
-			nil,
-			windows.SecurityImpersonation,
-			windows.TokenPrimary,
-			&primary,
-		)
-		return primary, err
-	},
-	windowsDir:    windows.GetWindowsDirectory,
-	createProcess: createExplorerProcessWithToken,
-	closeHandle: func(h windows.Handle) {
-		if h != 0 && h != windows.InvalidHandle {
-			_ = windows.CloseHandle(h)
-		}
-	},
-}
-
-func isExplorerImage(imgPath string) bool {
-	return imgPath != "" && strings.EqualFold(filepath.Base(imgPath), "explorer.exe")
-}
-
-func verifyExplorerProcess(pid uint32) error {
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return fmt.Errorf("open shell window process %d: %w", pid, err)
-	}
-	defer func() { _ = windows.CloseHandle(h) }()
-	var buf [windows.MAX_PATH * 2]uint16
-	size := uint32(len(buf))
-	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
-		return fmt.Errorf("query shell window process %d: %w", pid, err)
-	}
-	if !isExplorerImage(windows.UTF16ToString(buf[:size])) {
-		return fmt.Errorf("shell window process %d is not explorer.exe", pid)
-	}
-	return nil
-}
-
-func openTargetDeElevated(ops openDeElevateOps, target string) error {
+func openTargetDeElevated(target string) error {
 	if strings.ContainsRune(target, '"') {
 		return errors.New("tray: target must not contain quotes")
 	}
-	hwnd := ops.getShellWindow()
-	if hwnd == 0 {
-		return errors.New("tray: de-elevate open: shell window not found")
-	}
-	pid := ops.getWindowPID(hwnd)
-	if pid == 0 {
-		return errors.New("tray: de-elevate open: explorer PID not found")
-	}
-	if ops.verifyShellProc != nil {
-		if err := ops.verifyShellProc(pid); err != nil {
-			return fmt.Errorf("tray: de-elevate open: %w", err)
-		}
-	}
-	return launchViaExplorerToken(ops, pid, target)
-}
-
-func launchViaExplorerToken(ops openDeElevateOps, pid uint32, target string) error {
-	hProc, err := ops.openProcess(pid)
-	if err != nil {
-		return fmt.Errorf("tray: de-elevate open: open explorer: %w", err)
-	}
-	defer ops.closeHandle(hProc)
-
-	procTok, err := ops.openToken(hProc)
-	if err != nil {
-		return fmt.Errorf("tray: de-elevate open: open token: %w", err)
-	}
-	defer ops.closeHandle(windows.Handle(procTok))
-
-	if ops.isElevated(procTok) {
-		return errors.New("tray: de-elevate open: explorer token is elevated")
-	}
-	primaryTok, err := ops.dupToken(procTok)
-	if err != nil {
-		return fmt.Errorf("tray: de-elevate open: duplicate token: %w", err)
-	}
-	defer ops.closeHandle(windows.Handle(primaryTok))
-
-	winDir, err := ops.windowsDir()
-	if err != nil || winDir == "" {
+	winDir, err := windowsDirFn()
+	if err != nil || strings.TrimSpace(winDir) == "" {
 		return fmt.Errorf("tray: de-elevate open: windows dir: %w", err)
 	}
+	winDir = strings.TrimSpace(winDir)
 	explorerExe := filepath.Join(winDir, "explorer.exe")
-	if err := ops.createProcess(primaryTok, explorerExe, target, winDir); err != nil {
-		return fmt.Errorf("tray: de-elevate open: launch explorer: %w", err)
-	}
-	return nil
-}
-
-func createExplorerProcessWithToken(token windows.Token, explorerExe, target, cwd string) error {
-	exePtr, err := syscall.UTF16PtrFromString(explorerExe)
-	if err != nil {
-		return err
-	}
-	cmdLine := elevate.FormatArgs([]string{explorerExe, target})
-	cmdPtr, err := syscall.UTF16PtrFromString(cmdLine)
-	if err != nil {
-		return err
-	}
-	cwdPtr, err := syscall.UTF16PtrFromString(cwd)
-	if err != nil {
-		return err
-	}
-	var si syscall.StartupInfo
-	si.Cb = uint32(unsafe.Sizeof(si))
-	var pi syscall.ProcessInformation
-	r1, callErr := createProcessWithTokenFn(uintptr(token), exePtr, cmdPtr, cwdPtr, &si, &pi)
-	if r1 == 0 {
-		return callErr
-	}
-	if pi.Process != 0 && pi.Process != syscall.InvalidHandle {
-		_ = syscall.CloseHandle(pi.Process)
-	}
-	if pi.Thread != 0 && pi.Thread != syscall.InvalidHandle {
-		_ = syscall.CloseHandle(pi.Thread)
+	if err := launchDeElevatedFn(explorerExe, []string{target}, winDir); err != nil {
+		return fmt.Errorf("tray: de-elevate open: %w", err)
 	}
 	return nil
 }
@@ -260,7 +105,7 @@ func validateOpenTarget(target string) (string, error) {
 	if target == "" {
 		return "", fmt.Errorf("tray: empty target")
 	}
-	if hasControlChar(target) {
+	if winutil.HasControlChars(target) {
 		return "", fmt.Errorf("tray: target contains control characters")
 	}
 	if u, err := url.Parse(target); err == nil && len(u.Scheme) > 1 {
@@ -280,6 +125,9 @@ func isSafeRepoPath(p string) bool {
 }
 
 func validateAllowedURL(u *url.URL, raw string) (string, error) {
+	if strings.ContainsRune(raw, '"') {
+		return "", fmt.Errorf("tray: disallowed quote in URL")
+	}
 	if !strings.EqualFold(u.Scheme, "https") {
 		return "", fmt.Errorf("tray: disallowed URL scheme %q", u.Scheme)
 	}
@@ -293,11 +141,11 @@ func validateAllowedURL(u *url.URL, raw string) (string, error) {
 }
 
 func validateLocalTarget(target string) (string, error) {
-	if strings.HasPrefix(target, `\\`) || strings.HasPrefix(target, "//") {
+	if winutil.IsUNCPath(target) {
 		return "", fmt.Errorf("tray: UNC paths are not allowed")
 	}
 	clean := filepath.Clean(target)
-	if strings.HasPrefix(clean, `\\`) || !filepath.IsAbs(clean) {
+	if winutil.IsUNCPath(clean) || !filepath.IsAbs(clean) {
 		return "", fmt.Errorf("tray: target must be a local absolute path")
 	}
 	info, err := os.Lstat(clean)
@@ -319,7 +167,7 @@ func validateLocalTarget(target string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("tray: resolve target: %w", err)
 	}
-	if strings.HasPrefix(resolved, `\\`) || !filepath.IsAbs(resolved) {
+	if winutil.IsUNCPath(resolved) || !filepath.IsAbs(resolved) {
 		return "", fmt.Errorf("tray: resolved path must be local and absolute")
 	}
 	return checkResolvedTarget(resolved)
@@ -349,13 +197,4 @@ func checkResolvedTarget(resolved string) (string, error) {
 		return "", fmt.Errorf("tray: disallowed file extension %q", ext)
 	}
 	return resolved, nil
-}
-
-func hasControlChar(s string) bool {
-	for _, r := range s {
-		if r <= 0x1f || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			return true
-		}
-	}
-	return false
 }

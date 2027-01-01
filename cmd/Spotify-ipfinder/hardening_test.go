@@ -222,7 +222,7 @@ func TestTrayAdapterSpawnShutdownCheckUpdateAndConfigOverlay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lg.Close()
-	a := &trayAdapter{ctx: ctx, cancel: cancel, cfg: cfg, appCfg: appCfg, svc: svc, log: lg, d: d}
+	a := &trayAdapter{ctx: ctx, cancel: cancel, cfg: cfg, svc: svc, log: lg, d: d}
 	_, _ = svc.CheckForUpdate(ctx, false)
 	a.setUpdateStatus("error", 0, "stale failure")
 	a.CheckUpdate()

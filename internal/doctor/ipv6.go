@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/netutil"
 )
 
 const ipv6LookupTimeout = 2 * time.Second
@@ -27,7 +30,11 @@ func isGlobalPublicIPv6(ip net.IP) bool {
 	if ip == nil || ip.To4() != nil {
 		return false
 	}
-	return ip.IsGlobalUnicast() && !ip.IsPrivate()
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	return addr.Is6() && netutil.IsPublicAddr(addr)
 }
 
 func extractAddrIP(addr net.Addr) net.IP {
@@ -119,21 +126,35 @@ func CheckIPv6Leak(
 }
 
 func collectIPv6Records(ctx context.Context, lookupIP6 func(context.Context, string) ([]netip.Addr, error)) IPv6Status {
+	perRecords := make([][]string, len(ipv6CheckHosts))
+	perErr := make([]error, len(ipv6CheckHosts))
+	var wg sync.WaitGroup
+	for i, host := range ipv6CheckHosts {
+		wg.Add(1)
+		go func(idx int, h string) {
+			defer wg.Done()
+			if err := ctx.Err(); err != nil {
+				perErr[idx] = err
+				return
+			}
+			perRecords[idx], perErr[idx] = lookupHostIPv6(ctx, h, lookupIP6)
+		}(i, host)
+	}
+	wg.Wait()
+	return mergeIPv6Records(perRecords, perErr)
+}
+
+func mergeIPv6Records(perRecords [][]string, perErr []error) IPv6Status {
 	status := IPv6Status{HasGlobal: true}
 	seen := make(map[string]struct{})
-	for _, host := range ipv6CheckHosts {
-		if ctx.Err() != nil {
-			status.LookupErrs = append(status.LookupErrs, fmt.Sprintf("%s: %v", host, ctx.Err()))
-			break
-		}
-		records, lookupErr := lookupHostIPv6(ctx, host, lookupIP6)
-		if lookupErr != nil {
-			if !isDNSNotFound(lookupErr) {
-				status.LookupErrs = append(status.LookupErrs, fmt.Sprintf("%s: %v", host, lookupErr))
+	for i, host := range ipv6CheckHosts {
+		if err := perErr[i]; err != nil {
+			if !isDNSNotFound(err) {
+				status.LookupErrs = append(status.LookupErrs, fmt.Sprintf("%s: %v", host, err))
 			}
 			continue
 		}
-		for _, rec := range records {
+		for _, rec := range perRecords[i] {
 			if _, dup := seen[rec]; !dup {
 				seen[rec] = struct{}{}
 				status.SpotifyRecords = append(status.SpotifyRecords, rec)

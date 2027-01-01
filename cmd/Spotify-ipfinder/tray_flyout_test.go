@@ -324,6 +324,13 @@ func TestBuildFlyoutCallbacksAndFactory(t *testing.T) {
 	cb.ToggleNotifications()
 	cb.ToggleAutoUpdate()
 	cb.ToggleLanguage()
+	a.wg.Wait()
+	afterToggles := a.Snapshot()
+	if afterToggles.WatchdogEnabled == before.WatchdogEnabled || afterToggles.ManualPaused == before.ManualPaused ||
+		afterToggles.AutoRestartSpotify == before.AutoRestartSpotify || afterToggles.NotificationsEnabled == before.NotificationsEnabled ||
+		afterToggles.AutoUpdateCheck == before.AutoUpdateCheck {
+		t.Fatalf("expected toggles to flip state: before=%+v after=%+v", before, afterToggles)
+	}
 	cb.ScanNow()
 	cb.LightCheck()
 	cb.ApplyPending()
@@ -335,12 +342,6 @@ func TestBuildFlyoutCallbacksAndFactory(t *testing.T) {
 	cb.CheckUpdate()
 	cb.Elevate()
 	a.closeAndWait()
-	after := a.Snapshot()
-	if after.WatchdogEnabled == before.WatchdogEnabled || after.ManualPaused == before.ManualPaused ||
-		after.AutoRestartSpotify == before.AutoRestartSpotify || after.NotificationsEnabled == before.NotificationsEnabled ||
-		after.AutoUpdateCheck == before.AutoUpdateCheck {
-		t.Fatalf("expected toggles to flip state: before=%+v after=%+v", before, after)
-	}
 	if !elevated {
 		t.Fatal("expected Elevate callback to invoke relaunchWithArgs")
 	}
@@ -588,7 +589,7 @@ func TestTrayAdapterInstallUpdateFlows(t *testing.T) {
 		}
 	})
 
-	t.Run("timeout preserves staging temp dir", func(t *testing.T) {
+	t.Run("timeout cleans up staging temp dir", func(t *testing.T) {
 		var stagedDir string
 		hooks := trayUpdateHooks{
 			fetchAsset: func(context.Context, string) (updater.ReleaseAsset, bool, error) { return asset, true, nil },
@@ -610,8 +611,8 @@ func TestTrayAdapterInstallUpdateFlows(t *testing.T) {
 		if stagedDir == "" {
 			t.Fatal("expected stagedDir captured")
 		}
-		if _, err := os.Stat(stagedDir); err != nil {
-			t.Fatalf("expected tmpDir preserved on ErrWaitTimeout, stat err=%v", err)
+		if _, err := os.Stat(stagedDir); !os.IsNotExist(err) {
+			t.Fatalf("expected tmpDir removed on ErrWaitTimeout, stat err=%v", err)
 		}
 	})
 

@@ -23,9 +23,8 @@ type AnimState struct {
 	HoverTweens map[ControlID]*Tween
 	PressTweens map[ControlID]*Tween
 
-	PendingAlpha  Tween
-	PendingReveal Tween
-	ScrollY       Tween
+	PendingAlpha Tween
+	ScrollY      Tween
 
 	StaggerActive  bool
 	StaggerElapsed float64
@@ -263,13 +262,11 @@ func (a *AnimState) SetPending(visible bool, immediate bool) {
 		dur = PendingShowDur
 		ease = EaseOutCubicKind
 	}
-	if immediate || a.ReducedMotion {
+	if !visible || immediate || a.ReducedMotion {
 		a.PendingAlpha.Snap(target)
-		a.PendingReveal.Snap(target)
 		return
 	}
 	a.PendingAlpha.Retarget(target, dur, ease)
-	a.PendingReveal.Retarget(target, dur, ease)
 }
 
 // SetScrollTarget retargets the Servers tracklist vertical scroll offset.
@@ -331,13 +328,19 @@ func (a *AnimState) SetCTAPhase(phase CTAPhase) {
 	a.CTAElapsed = 0
 	switch phase {
 	case CTALoading:
-		a.CTAErrorMix.Retarget(0, CTALoadingDur, EaseOutCubicKind)
-		a.CTAScale.Retarget(1, CTALoadingDur, EaseOutCubicKind)
-	case CTASuccess:
-		a.CTAErrorMix.Retarget(0, CTALoadingDur, EaseOutCubicKind)
 		if a.ReducedMotion {
+			a.CTAErrorMix.Snap(0)
 			a.CTAScale.Snap(1)
 		} else {
+			a.CTAErrorMix.Retarget(0, CTALoadingDur, EaseOutCubicKind)
+			a.CTAScale.Retarget(1, CTALoadingDur, EaseOutCubicKind)
+		}
+	case CTASuccess:
+		if a.ReducedMotion {
+			a.CTAErrorMix.Snap(0)
+			a.CTAScale.Snap(1)
+		} else {
+			a.CTAErrorMix.Retarget(0, CTALoadingDur, EaseOutCubicKind)
 			a.CTAScale.Snap(0.96)
 			a.CTAScale.Retarget(1, CTASuccessPopDur, EaseOutBackKind)
 		}
@@ -349,8 +352,13 @@ func (a *AnimState) SetCTAPhase(phase CTAPhase) {
 			a.CTAErrorMix.Retarget(1, CTAErrorFlashDur, EaseOutCubicKind)
 		}
 	default:
-		a.CTAErrorMix.Retarget(0, CTASettleDur, EaseOutCubicKind)
-		a.CTAScale.Retarget(1, CTASettleDur, EaseOutCubicKind)
+		if a.ReducedMotion {
+			a.CTAErrorMix.Snap(0)
+			a.CTAScale.Snap(1)
+		} else {
+			a.CTAErrorMix.Retarget(0, CTASettleDur, EaseOutCubicKind)
+			a.CTAScale.Retarget(1, CTASettleDur, EaseOutCubicKind)
+		}
 	}
 }
 
@@ -364,7 +372,11 @@ func (a *AnimState) SetQuickPhase(phase QuickPhase) {
 	switch phase {
 	case QuickChecking:
 		a.QuickPulseTime = 0
-		a.QuickMix.Retarget(0, CTALoadingDur, EaseOutCubicKind)
+		if a.ReducedMotion {
+			a.QuickMix.Snap(0)
+		} else {
+			a.QuickMix.Retarget(0, CTALoadingDur, EaseOutCubicKind)
+		}
 	case QuickOK:
 		if a.ReducedMotion {
 			a.QuickMix.Snap(1)
@@ -439,26 +451,33 @@ func (a *AnimState) EQBars() [3]float64 {
 }
 
 // Advance steps all active tweens and returns whether another frame is needed
-// and the recommended Win32 timer interval (16ms active, 33ms ambient, 0 idle).
+// and the recommended Win32 timer interval (16ms active, 33ms ambient, hold-expiry one-shot, or 0 idle).
 func (a *AnimState) Advance(dtSec float64, scanning bool) (bool, uint32) {
+	needsMore, intervalMs, _ := a.advanceFrame(dtSec, scanning, true)
+	return needsMore, intervalMs
+}
+
+func (a *AnimState) advanceFrame(dtSec float64, scanning, quickVisible bool) (needsMore bool, intervalMs uint32, needsPaint bool) {
 	if dtSec < 0 {
 		dtSec = 0
 	}
-	active := a.advanceCoreTweens(dtSec)
+	winActive, paintActive := a.advanceCoreTweens(dtSec)
 	if a.advanceMapTweens(a.HoverTweens, dtSec) {
-		active = true
+		paintActive = true
 	}
 	if a.advanceMapTweens(a.PressTweens, dtSec) {
-		active = true
+		paintActive = true
 	}
 	if a.advanceStagger(dtSec) {
-		active = true
+		paintActive = true
 	}
-	if a.advanceCTA(dtSec) {
-		active = true
+	ctaDirty, ctaWait := a.advanceCTA(dtSec)
+	if ctaDirty {
+		paintActive = true
 	}
-	if a.advanceQuick(dtSec) {
-		active = true
+	quickDirty, quickWait := a.advanceQuick(dtSec)
+	if quickDirty {
+		paintActive = true
 	}
 	if a.Hiding && !a.WinAlpha.Active && !a.WinDY.Active {
 		a.Visible = false
@@ -469,22 +488,43 @@ func (a *AnimState) Advance(dtSec float64, scanning bool) (bool, uint32) {
 	if eqActive {
 		a.EQTime += dtSec
 	}
-	quickPulse := a.QuickPhase == QuickChecking && !a.ReducedMotion
+	quickPulse := quickVisible && a.QuickPhase == QuickChecking && !a.ReducedMotion
 	if quickPulse {
 		a.QuickPulseTime += dtSec
 	}
-	if active {
-		return true, FrameIntervalActiveMs
+	if winActive || paintActive {
+		return true, FrameIntervalActiveMs, paintActive
 	}
 	if eqActive || quickPulse {
-		return true, FrameIntervalEQMs
+		return true, FrameIntervalEQMs, true
 	}
-	return false, 0
+	if waitMs := minPositiveU32(ctaWait, quickWait); waitMs > 0 {
+		return true, waitMs, false
+	}
+	return false, 0, false
 }
 
-func (a *AnimState) advanceCoreTweens(dtSec float64) bool {
+func minPositiveU32(a, b uint32) uint32 {
+	switch {
+	case a == 0:
+		return b
+	case b == 0:
+		return a
+	case a < b:
+		return a
+	default:
+		return b
+	}
+}
+
+func (a *AnimState) advanceCoreTweens(dtSec float64) (winActive, paintActive bool) {
 	rm := a.ReducedMotion
-	active := false
+	if a.WinAlpha.Advance(dtSec, rm) {
+		winActive = true
+	}
+	if a.WinDY.Advance(dtSec, rm) {
+		winActive = true
+	}
 	// TabFade runs a short 80ms alpha crossfade even under ReducedMotion.
 	if a.TabFade.Active {
 		a.TabFade.Elapsed += dtSec
@@ -493,25 +533,25 @@ func (a *AnimState) advanceCoreTweens(dtSec float64) bool {
 		} else {
 			p := ApplyEase(a.TabFade.Ease, a.TabFade.Elapsed/a.TabFade.Duration)
 			a.TabFade.Current = Lerp(a.TabFade.Start, a.TabFade.Target, p)
-			active = true
+			paintActive = true
 		}
 	}
 	tws := []*Tween{
-		&a.WinAlpha, &a.WinDY, &a.TabIndX, &a.TabIndW, &a.TabSlideX,
-		&a.PendingAlpha, &a.PendingReveal, &a.ScrollY, &a.FocusAlpha,
+		&a.TabIndX, &a.TabIndW, &a.TabSlideX,
+		&a.PendingAlpha, &a.ScrollY, &a.FocusAlpha,
 		&a.CTAScale, &a.CTAErrorMix, &a.QuickMix, &a.UpdateProgressTween,
 	}
 	for _, tw := range tws {
 		if tw.Advance(dtSec, rm) {
-			active = true
+			paintActive = true
 		}
 	}
 	for i := range a.SwitchPos {
 		if a.SwitchPos[i].Advance(dtSec, rm) {
-			active = true
+			paintActive = true
 		}
 	}
-	return active
+	return winActive, paintActive
 }
 
 func (a *AnimState) advanceMapTweens(m map[ControlID]*Tween, dtSec float64) bool {
@@ -543,30 +583,60 @@ func (a *AnimState) advanceStagger(dtSec float64) bool {
 	return true
 }
 
-func (a *AnimState) advanceCTA(dtSec float64) bool {
-	if a.CTAPhase != CTASuccess && a.CTAPhase != CTAError {
-		return false
+func holdWaitMs(remainingSec float64) uint32 {
+	if remainingSec <= 0 {
+		return 0
 	}
-	a.CTAElapsed += dtSec
-	if a.CTAPhase == CTASuccess && a.CTAElapsed >= CTASuccessHold {
-		a.SetCTAPhase(CTAIdle)
-		return a.CTAScale.Active || a.CTAErrorMix.Active
+	ms := uint32(math.Ceil(remainingSec * 1000))
+	if ms < FrameIntervalActiveMs {
+		return FrameIntervalActiveMs
 	}
-	if a.CTAPhase == CTAError && a.CTAElapsed >= CTAErrorHold {
-		a.SetCTAPhase(CTAIdle)
-		return a.CTAScale.Active || a.CTAErrorMix.Active
-	}
-	return true
+	return ms
 }
 
-func (a *AnimState) advanceQuick(dtSec float64) bool {
+func (a *AnimState) advanceCTA(dtSec float64) (dirty bool, waitMs uint32) {
+	if a.CTAPhase != CTASuccess && a.CTAPhase != CTAError {
+		return false, 0
+	}
+	a.CTAElapsed += dtSec
+	hold := CTASuccessHold
+	if a.CTAPhase == CTAError {
+		hold = CTAErrorHold
+	}
+	if a.CTAElapsed >= hold {
+		a.SetCTAPhase(CTAIdle)
+		return true, 0
+	}
+	stillAnimating := a.CTAScale.Active || a.CTAErrorMix.Active
+	if !a.ReducedMotion {
+		if a.CTAPhase == CTASuccess && a.CheckmarkProgress() < 1 {
+			stillAnimating = true
+		}
+		if a.CTAPhase == CTAError && a.CTAElapsed < CTAShakeDur {
+			stillAnimating = true
+		}
+	}
+	if stillAnimating {
+		return true, 0
+	}
+	return false, holdWaitMs(hold - a.CTAElapsed)
+}
+
+func (a *AnimState) advanceQuick(dtSec float64) (dirty bool, waitMs uint32) {
 	if a.QuickPhase != QuickOK && a.QuickPhase != QuickFail {
-		return false
+		return false, 0
 	}
 	a.QuickElapsed += dtSec
 	if a.QuickElapsed >= QuickHoldDur {
 		a.SetQuickPhase(QuickIdle)
-		return a.QuickMix.Active
+		return true, 0
 	}
-	return true
+	stillAnimating := a.QuickMix.Active
+	if !a.ReducedMotion && a.QuickPhase == QuickFail && a.QuickElapsed < QuickShakeDur {
+		stillAnimating = true
+	}
+	if stillAnimating {
+		return true, 0
+	}
+	return false, holdWaitMs(QuickHoldDur - a.QuickElapsed)
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -186,11 +187,8 @@ func TestEnsureAdminOwnedDir_BehaviorAndSeams(t *testing.T) {
 	ops := adminDirOps{
 		checkAncestors: func(string) error { return nil },
 		isElevated:     func() bool { return true },
-		mkdir:          func(string) (bool, error) { return false, nil },
-		secureDir: func(_ string, existed, userRO bool) error {
-			if existed {
-				t.Error("expected existed=false")
-			}
+		mkdir:          func(string, bool) error { return nil },
+		secureDir: func(_ string, userRO bool) error {
 			calledUserRO = userRO
 			return nil
 		},
@@ -203,8 +201,7 @@ func TestEnsureAdminOwnedDir_BehaviorAndSeams(t *testing.T) {
 	}
 
 	// Pre-existing untrusted owner refused.
-	ops.mkdir = func(string) (bool, error) { return true, nil }
-	ops.secureDir = func(string, bool, bool) error { return ErrUntrustedOwner }
+	ops.secureDir = func(string, bool) error { return ErrUntrustedOwner }
 	if err := ensureAdminOwnedDirWith(dir, false, ops); !errors.Is(err, ErrUntrustedOwner) {
 		t.Fatalf("got %v; want ErrUntrustedOwner", err)
 	}
@@ -294,63 +291,111 @@ func TestCopyFileDACL_PreservesProtectedDACL(t *testing.T) {
 	if err := CopyFileDACL(plainSrc, plainDst); err != nil {
 		t.Fatalf("CopyFileDACL(plain): %v", err)
 	}
+	// Junction ancestor rejected internally by CopyFileDACL.
+	juncDir := filepath.Join(dir, "real-sub")
+	if err := os.Mkdir(juncDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	juncSrc := filepath.Join(juncDir, "f.txt")
+	if err := os.WriteFile(juncSrc, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	junc := filepath.Join(dir, "junc-sub")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junc, juncDir).CombinedOutput(); err == nil {
+		if err := CopyFileDACL(filepath.Join(junc, "f.txt"), plainDst); !errors.Is(err, ErrReparsePoint) {
+			t.Errorf("CopyFileDACL(junction src) = %v; want ErrReparsePoint", err)
+		}
+		if err := CopyFileDACL(plainSrc, filepath.Join(junc, "f.txt")); !errors.Is(err, ErrReparsePoint) {
+			t.Errorf("CopyFileDACL(junction dst) = %v; want ErrReparsePoint", err)
+		}
+	} else {
+		t.Logf("skip CopyFileDACL junction check: %v (%s)", err, string(out))
+	}
 }
 
-func TestMkdirTrackExisted_AndOpenDirHandle(t *testing.T) {
+func TestCreateDirRecursive_AndOpenDirHandle(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 
+	// Real CreateDirectory with user-accessible SD so cleanup always succeeds.
+	userSID, err := CurrentUserSID()
+	if err != nil || !strings.HasPrefix(userSID, "S-1-") {
+		t.Fatalf("CurrentUserSID = (%q, %v)", userSID, err)
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + userSID + ")")
+	if err != nil {
+		t.Fatalf("SecurityDescriptorFromString: %v", err)
+	}
+	sa := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+	}
+
 	fresh := filepath.Join(base, "fresh")
-	existed, err := mkdirTrackExisted(fresh)
-	if err != nil || existed {
-		t.Fatalf("mkdirTrackExisted(fresh) = (%v, %v); want (false, nil)", existed, err)
+	if err := createDirRecursiveWith(fresh, func(p string) error { return createDirectoryWithSA(p, sa) }, nil); err != nil {
+		t.Fatalf("createDirRecursiveWith(fresh): %v", err)
 	}
-	existed, err = mkdirTrackExisted(fresh)
-	if err != nil || !existed {
-		t.Fatalf("mkdirTrackExisted(existing) = (%v, %v); want (true, nil)", existed, err)
+	// Existing directory succeeds and does NOT invoke secureCreated for pre-existing ancestors.
+	var secured []string
+	if err := createDirRecursiveWith(fresh, func(p string) error { return createDirectoryWithSA(p, sa) }, func(p string) error {
+		secured = append(secured, p)
+		return nil
+	}); err != nil {
+		t.Fatalf("createDirRecursiveWith(existing): %v", err)
 	}
-	nested := filepath.Join(base, "a", "b")
-	existed, err = mkdirTrackExisted(nested)
-	if err != nil || existed {
-		t.Fatalf("mkdirTrackExisted(nested) = (%v, %v); want (false, nil)", existed, err)
+	if len(secured) != 0 {
+		t.Fatalf("pre-existing dir should not trigger secureCreated: %v", secured)
 	}
-	// If nested already exists under missing-probe path, verify it returns existed=true.
-	existed, err = mkdirTrackExisted(nested)
-	if err != nil || !existed {
-		t.Fatalf("mkdirTrackExisted(existing nested) = (%v, %v); want (true, nil)", existed, err)
+
+	// Nested creation calls secureCreated ONLY on newly-created intermediate ancestors.
+	nested := filepath.Join(base, "a", "b", "c")
+	if err := createDirRecursiveWith(nested, func(p string) error { return createDirectoryWithSA(p, sa) }, func(p string) error {
+		secured = append(secured, p)
+		return nil
+	}); err != nil {
+		t.Fatalf("createDirRecursiveWith(nested): %v", err)
 	}
-	// Raced parent creation via os.MkdirAll fallback must return existed=true if leaf existed.
-	parentOnly := filepath.Join(base, "p", "q")
-	if err := os.MkdirAll(filepath.Dir(parentOnly), 0o700); err != nil {
-		t.Fatal(err)
+	if len(secured) != 2 || secured[0] != filepath.Join(base, "a") || secured[1] != filepath.Join(base, "a", "b") {
+		t.Fatalf("secured ancestors = %v; want [a, a/b]", secured)
 	}
-	existed, err = mkdirTrackExisted(parentOnly)
-	if err != nil || existed {
-		t.Fatalf("mkdirTrackExisted(parentOnly fresh) = (%v, %v); want (false, nil)", existed, err)
-	}
-	// Test injected mkdirTrackExistedWith racing scenario (parent missing on first Mkdir, leaf exists on retry).
+
+	// Test racing scenario (parent missing on first CreateDirectory, leaf raced into existence).
 	calls := 0
-	existed, err = mkdirTrackExistedWith(nested, func(string, os.FileMode) error {
+	err = createDirRecursiveWith(nested, func(string) error {
 		calls++
 		if calls == 1 {
 			return os.ErrNotExist
 		}
-		if calls == 2 {
-			// parent exists
-			return os.ErrExist
-		}
-		// leaf raced into existence
 		return os.ErrExist
-	})
-	if err != nil || !existed || calls != 3 {
-		t.Fatalf("raced mkdirTrackExistedWith = (%v, %v, calls=%d); want (true, nil, 3)", existed, err, calls)
+	}, nil)
+	if err != nil || calls != 3 {
+		t.Fatalf("raced createDirRecursiveWith = (%v, calls=%d); want (nil, 3)", err, calls)
+	}
+
+	// Error in secureCreated aborts creation of child.
+	boom := errors.New("secure ancestor failed")
+	step := 0
+	err = createDirRecursiveWith(filepath.Join(base, "x", "y"), func(string) error {
+		step++
+		if step == 1 {
+			return os.ErrNotExist
+		}
+		return nil
+	}, func(string) error { return boom })
+	if !errors.Is(err, boom) {
+		t.Fatalf("secureCreated error = %v; want boom", err)
 	}
 
 	regularFile := filepath.Join(base, "file.txt")
 	if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mkdirTrackExisted(filepath.Join(regularFile, "sub")); err == nil {
+	if err := createDirectoryWithSA("bad\x00dir", sa); err == nil {
+		t.Error("expected NUL path error in createDirectoryWithSA")
+	}
+	if err := createDirRecursiveWith(filepath.Join(regularFile, "sub"), func(p string) error {
+		return createDirectoryWithSA(p, sa)
+	}, nil); err == nil {
 		t.Error("expected error creating dir under regular file")
 	}
 
@@ -376,18 +421,26 @@ func TestSecureAdminDirHandle_AndApplySDDL_Errors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Capture exact OWNER+DACL+PROTECTED_DACL args via seam.
+	// Capture exact OWNER+DACL+PROTECTED_DACL args via seam, ensuring verifyOwner ALWAYS runs.
+	var verifiedOwner bool
 	var gotInfo windows.SECURITY_INFORMATION
 	var gotOwner *windows.SID
 	var gotDACL *windows.ACL
+	stubVerify := func(windows.Handle, string) error {
+		verifiedOwner = true
+		return nil
+	}
 	stubSet := func(_ windows.Handle, _ windows.SE_OBJECT_TYPE, info windows.SECURITY_INFORMATION, owner, _ *windows.SID, dacl, _ *windows.ACL) error {
 		gotInfo = info
 		gotOwner = owner
 		gotDACL = dacl
 		return nil
 	}
-	if err := secureAdminDirHandleWith(dir, false, true, stubSet); err != nil {
-		t.Fatalf("secureAdminDirHandleWith(existed=false): %v", err)
+	if err := secureAdminDirHandleWith(dir, true, stubVerify, stubSet); err != nil {
+		t.Fatalf("secureAdminDirHandleWith: %v", err)
+	}
+	if !verifiedOwner {
+		t.Fatal("secureAdminDirHandleWith must always invoke verifyOwner")
 	}
 	wantInfo := windows.SECURITY_INFORMATION(windows.OWNER_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
 	if gotInfo != wantInfo {
@@ -400,20 +453,23 @@ func TestSecureAdminDirHandle_AndApplySDDL_Errors(t *testing.T) {
 	if gotDACL == nil {
 		t.Fatal("expected non-nil DACL")
 	}
+	if err := secureAdminDirHandleWith(dir, true, nil, stubSet); err == nil {
+		t.Fatal("expected error for nil verifyOwner")
+	}
 
 	// SetSecurityInfo error propagation.
 	boom := errors.New("set security failed")
 	failSet := func(windows.Handle, windows.SE_OBJECT_TYPE, windows.SECURITY_INFORMATION, *windows.SID, *windows.SID, *windows.ACL, *windows.ACL) error {
 		return boom
 	}
-	if err := secureAdminDirHandleWith(dir, false, false, failSet); !errors.Is(err, boom) {
+	if err := secureAdminDirHandleWith(dir, false, stubVerify, failSet); !errors.Is(err, boom) {
 		t.Fatalf("expected boom error, got %v", err)
 	}
 
-	// Pre-existing non-admin dir fails owner verification on non-elevated runs.
+	// Real verifyHandleOwner always rejects non-admin user-owned dir on non-elevated runs.
 	if !IsElevated() {
-		if err := secureAdminDirHandleWith(dir, true, true, stubSet); !errors.Is(err, ErrUntrustedOwner) {
-			t.Fatalf("secureAdminDirHandleWith(existed=true) = %v; want ErrUntrustedOwner", err)
+		if err := secureAdminDirHandleWith(dir, true, verifyHandleOwner, stubSet); !errors.Is(err, ErrUntrustedOwner) {
+			t.Fatalf("secureAdminDirHandleWith(verifyHandleOwner) = %v; want ErrUntrustedOwner", err)
 		}
 	}
 
@@ -454,7 +510,7 @@ func TestSecureAdminDirHandle_AndApplySDDL_Errors(t *testing.T) {
 	if err := ensureAdminOwnedDirWith(dir, true, adminDirOps{
 		checkAncestors: func(string) error { return nil },
 		isElevated:     func() bool { return true },
-		mkdir:          func(string) (bool, error) { return false, boom },
+		mkdir:          func(string, bool) error { return boom },
 	}); !errors.Is(err, boom) {
 		t.Errorf("expected boom, got %v", err)
 	}

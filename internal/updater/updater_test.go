@@ -90,6 +90,15 @@ func TestFetchLatestAsset(t *testing.T) {
 		}
 	})
 
+	t.Run("body fallback asset header next line", func(t *testing.T) {
+		body := fmt.Sprintf("### SHA-256 (`%s`)\n\n`%s`\n", ExpectedAssetName, hashA)
+		srv := newReleaseServer(t, http.StatusOK, validReleasePayload("v2.3.0", "", body, "", 512))
+		got, avail, err := FetchLatestAsset(context.Background(), srv.Client(), srv.URL, "v2.2.1")
+		if err != nil || !avail || got.SHA256 != hashA {
+			t.Fatalf("got=%+v avail=%v err=%v", got, avail, err)
+		}
+	})
+
 	t.Run("body fallback sha256 label next line", func(t *testing.T) {
 		body := "Notes\nSHA-256:\n\n" + hashB + "\n"
 		srv := newReleaseServer(t, http.StatusOK, validReleasePayload("v2.3.0", "", body, "", 512))

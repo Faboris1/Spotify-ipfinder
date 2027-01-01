@@ -310,7 +310,7 @@ func TestInternetAvailable(t *testing.T) {
 		w.WriteHeader(http.StatusFound)
 	})
 	pool := testCertPool(t, ok200)
-	p := New(Options{Timeout: 2 * time.Second, RootCAs: pool})
+	p := New(Options{Timeout: 2 * time.Second, RootCAs: pool, AllowNonPublic: true})
 	dead := "https://127.0.0.1:1/"
 
 	tests := []struct {
@@ -333,6 +333,40 @@ func TestInternetAvailable(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("default strict SSRF dialer rejects loopback", func(t *testing.T) {
+		pStrict := New(Options{Timeout: 2 * time.Second, RootCAs: pool})
+		if pStrict.InternetAvailable(context.Background(), []string{ok200.URL}) {
+			t.Error("InternetAvailable = true for loopback with AllowNonPublic=false; want false")
+		}
+	})
+}
+
+func TestLightCheckConcurrencyBounded(t *testing.T) {
+	var inFlight, maxInFlight int
+	var mu = make(chan struct{}, 1)
+	srv := newLocalTLSServerWithCert(t, lightHosts, func(w http.ResponseWriter, r *http.Request) {
+		mu <- struct{}{}
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		<-mu
+		time.Sleep(20 * time.Millisecond)
+		mu <- struct{}{}
+		inFlight--
+		<-mu
+		lightTestHandler(w, r)
+	})
+	ip, port := serverHostPort(t, srv)
+	p := New(Options{Port: port, Timeout: 2 * time.Second, Concurrency: 1, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
+	ok, _ := p.LightCheckWithOverrides(context.Background(), ip, domains.LightCheckDomains(), nil)
+	if !ok {
+		t.Fatal("expected LightCheckWithOverrides to pass")
+	}
+	if maxInFlight > 1 {
+		t.Errorf("LightCheckWithOverrides maxInFlight = %d; want <= 1", maxInFlight)
+	}
 }
 
 func TestInternetAvailableCancelled(t *testing.T) {
@@ -347,7 +381,7 @@ func TestInternetAvailableCancelled(t *testing.T) {
 func TestInternetAvailableReturnsEarlyAndCapsTimeout(t *testing.T) {
 	fast := newLocalTLSServer(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	slow := newLocalTLSServer(t, func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
-	p := New(Options{Timeout: 30 * time.Second, RootCAs: testCertPool(t, fast)})
+	p := New(Options{Timeout: 30 * time.Second, RootCAs: testCertPool(t, fast), AllowNonPublic: true})
 
 	start := time.Now()
 	if !p.InternetAvailable(context.Background(), []string{slow.URL, fast.URL}) {
@@ -355,6 +389,17 @@ func TestInternetAvailableReturnsEarlyAndCapsTimeout(t *testing.T) {
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("took %v; want early return once one URL answers", d)
+	}
+
+	// Mid-flight parent cancellation returns promptly via select on ctx.Done().
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start = time.Now()
+	if p.InternetAvailable(ctx, []string{slow.URL}) {
+		t.Fatal("InternetAvailable = true on canceled ctx; want false")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("took %v after ctx cancel; want prompt exit", d)
 	}
 
 	start = time.Now()

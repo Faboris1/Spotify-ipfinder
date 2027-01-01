@@ -7,7 +7,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -24,188 +23,19 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/ui"
 	"github.com/Faboris1/Spotify-ipfinder/internal/updater"
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
-	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const (
-	maxLogBytes           = 2 << 20
-	logRotateRetryBackoff = 30 * time.Second
-	trayLogDirName        = "logs"
-	trayLogFileName       = "spotify-ipfinder.log"
 	elevationMutexRetry   = 20 * time.Second
 	trayUpdateCheckDelay  = 5 * time.Second
 	autostartQueryTimeout = 5 * time.Second
 )
 
-type rotatingLog struct {
-	mu               sync.Mutex
-	path             string
-	maxSize          int64
-	file             *os.File
-	size             int64
-	closed           bool
-	rotateRetryAfter time.Time
-	writeErrs        int
-	errOut           io.Writer
-}
-
-func logFilePath(dataDir string) string {
-	return filepath.Join(dataDir, trayLogDirName, trayLogFileName)
-}
-
-func openRegularAppend(path string) (*os.File, int64, error) {
-	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
-		return nil, 0, errors.New(i18n.Tf("cli.err.log_not_regular", path))
+func durationToPingMs(d time.Duration) int {
+	if d <= 0 {
+		return 0
 	}
-	if rp, rpErr := winutil.IsReparsePoint(path); rpErr != nil && !errors.Is(rpErr, os.ErrNotExist) {
-		return nil, 0, rpErr
-	} else if rp {
-		return nil, 0, errors.New(i18n.Tf("cli.err.log_not_regular", path))
-	}
-	linfo, lerr := os.Lstat(path)
-	if lerr == nil {
-		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-			return nil, 0, errors.New(i18n.Tf("cli.err.log_not_regular", path))
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return nil, 0, lerr
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return nil, 0, err
-	}
-	finfo, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, 0, err
-	}
-	if !finfo.Mode().IsRegular() || (lerr == nil && !os.SameFile(linfo, finfo)) {
-		_ = f.Close()
-		return nil, 0, errors.New(i18n.Tf("cli.err.log_changed", path))
-	}
-	return f, finfo.Size(), nil
-}
-
-func openRotatingLog(path string, maxSize int64) (*rotatingLog, error) {
-	if maxSize <= 0 {
-		maxSize = maxLogBytes
-	}
-	dir := filepath.Dir(path)
-	if err := winutil.CheckNoSymlinkAncestors(dir); err != nil {
-		return nil, errors.New(i18n.Tf("cli.err.log_not_regular", dir))
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	f, size, err := openRegularAppend(path)
-	if err != nil {
-		return nil, err
-	}
-	return &rotatingLog{path: path, maxSize: maxSize, file: f, size: size, errOut: os.Stderr}, nil
-}
-
-func checkBackupRegularOrAbsent(path string) error {
-	if rp, rpErr := winutil.IsReparsePoint(path); rpErr != nil && !errors.Is(rpErr, os.ErrNotExist) {
-		return rpErr
-	} else if rp {
-		return errors.New(i18n.Tf("cli.err.log_not_regular", path))
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return errors.New(i18n.Tf("cli.err.log_not_regular", path))
-	}
-	return nil
-}
-
-func (l *rotatingLog) rotateLocked(now time.Time) error {
-	if l.file != nil {
-		_ = l.file.Close()
-		l.file = nil
-	}
-	backup := l.path + ".1"
-	if err := checkBackupRegularOrAbsent(backup); err == nil {
-		if err := os.Rename(l.path, backup); err == nil {
-			f, openErr := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-			if openErr == nil {
-				l.file = f
-				l.size = 0
-				l.rotateRetryAfter = time.Time{}
-				return nil
-			}
-		}
-	}
-	l.rotateRetryAfter = now.Add(logRotateRetryBackoff)
-	f, size, err := openRegularAppend(l.path)
-	if err != nil {
-		return err
-	}
-	l.file = f
-	l.size = size
-	return nil
-}
-
-func (l *rotatingLog) Printf(format string, args ...any) {
-	if l == nil {
-		return
-	}
-	now := time.Now()
-	clean := ui.SanitizeText(fmt.Sprintf(format, args...))
-	line := fmt.Sprintf("%s %s\n", now.Format(time.RFC3339), clean)
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
-		return
-	}
-	if l.file == nil {
-		f, size, err := openRegularAppend(l.path)
-		if err != nil {
-			l.reportWriteErrLocked(err)
-			return
-		}
-		l.file = f
-		l.size = size
-	}
-	if l.size+int64(len(line)) > l.maxSize && (l.rotateRetryAfter.IsZero() || !now.Before(l.rotateRetryAfter)) {
-		if err := l.rotateLocked(now); err != nil {
-			l.reportWriteErrLocked(err)
-			return
-		}
-	}
-	n, err := l.file.WriteString(line)
-	if err != nil {
-		l.reportWriteErrLocked(err)
-		_ = l.file.Close()
-		l.file = nil
-		return
-	}
-	l.writeErrs = 0
-	l.size += int64(n)
-}
-
-func (l *rotatingLog) reportWriteErrLocked(err error) {
-	l.writeErrs++
-	if l.writeErrs == 1 && l.errOut != nil {
-		_, _ = fmt.Fprintf(l.errOut, "warning: tray log write failed (%q): %v\n", l.path, err)
-	}
-}
-
-func (l *rotatingLog) Close() {
-	if l == nil {
-		return
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.closed = true
-	if l.file != nil {
-		_ = l.file.Close()
-		l.file = nil
-	}
+	return max(1, int(d.Round(time.Millisecond).Milliseconds()))
 }
 
 type trayAdapter struct {
@@ -214,7 +44,6 @@ type trayAdapter struct {
 	cfgMu                 sync.Mutex
 	cfg                   config
 	explicit              map[string]bool
-	appCfg                appcfg.Config
 	dataDir               string
 	logPath               string
 	log                   *rotatingLog
@@ -304,6 +133,14 @@ func (a *trayAdapter) queryAutostart(ctx context.Context) (bool, error) {
 }
 
 func (a *trayAdapter) spawn(fn func()) bool {
+	return a.spawnInternal(fn, true)
+}
+
+func (a *trayAdapter) spawnQuiet(fn func()) bool {
+	return a.spawnInternal(fn, false)
+}
+
+func (a *trayAdapter) spawnInternal(fn func(), refreshAfter bool) bool {
 	a.spawnMu.Lock()
 	if a.closing {
 		a.spawnMu.Unlock()
@@ -319,7 +156,9 @@ func (a *trayAdapter) spawn(fn func()) bool {
 			}
 		}()
 		fn()
-		a.refresh()
+		if refreshAfter {
+			a.refresh()
+		}
 	}()
 	return true
 }
@@ -351,9 +190,7 @@ func mapWatchdogToTray(s watchdog.Snapshot, autostartInstalled bool) tray.StateS
 		out.PendingIP = s.PendingApply.IP
 		out.PendingPassed = s.PendingApply.PassedCount
 		out.PendingTotal = s.PendingApply.TotalDomains
-		if s.PendingApply.Latency > 0 {
-			out.PendingPingMs = int(s.PendingApply.Latency / time.Millisecond)
-		}
+		out.PendingPingMs = durationToPingMs(s.PendingApply.Latency)
 	}
 	return out
 }
@@ -377,7 +214,7 @@ func mapWatchdogChoices(results []storage.ResultEntry, activeIP string) []tray.I
 	for _, r := range results {
 		pingMs := 0
 		if !r.LatencyFailed && r.Latency > 0 {
-			pingMs = int(r.Latency / time.Millisecond)
+			pingMs = durationToPingMs(r.Latency)
 		}
 		hasCovers := slices.Contains(r.PassedDomains, miscCDNHost)
 		out = append(out, tray.IPChoice{
@@ -410,7 +247,7 @@ func (a *trayAdapter) Snapshot() tray.StateSnapshot {
 }
 
 func (a *trayAdapter) ScanNow() {
-	a.spawn(func() {
+	a.spawnQuiet(func() {
 		sum := a.svc.FullScanAndApply(a.ctx, "tray", true, true)
 		a.log.Printf("scan: working=%d applied=%v pending=%v busy=%v msg=%s", sum.Working, sum.Applied, sum.Pending, sum.Busy, sum.Message)
 		if sum.Busy && sum.Message != "" {
@@ -427,26 +264,24 @@ func (a *trayAdapter) LightCheck() {
 	a.refresh()
 	started := a.spawn(func() {
 		defer a.quickBusy.Store(false)
-		ok, msg, lat := a.svc.RunManualLightCheck(a.ctx)
-		a.log.Printf("light check: ok=%v latency=%s msg=%s", ok, lat.Round(time.Millisecond), msg)
+		ok, ip, lat := a.svc.RunManualLightCheck(a.ctx)
+		a.log.Printf("light check: ok=%v latency=%s ip=%s", ok, lat.Round(time.Millisecond), ip)
 		if ok {
-			ms := int(lat.Round(time.Millisecond).Milliseconds())
-			if lat > 0 && ms < 1 {
-				ms = 1
-			}
-			a.setQuickState("ok", ms)
+			a.setQuickState("ok", durationToPingMs(lat))
 			return
 		}
 		a.setQuickState("fail", 0)
 		a.notify(i18n.T("cli.tray.notify_check"), i18n.T("watchdog.event_quick_fail"))
 	})
 	if !started {
+		a.setQuickState("", 0)
 		a.quickBusy.Store(false)
+		a.refresh()
 	}
 }
 
 func (a *trayAdapter) ApplyPending() {
-	a.spawn(func() {
+	a.spawnQuiet(func() {
 		ok, msg := a.svc.ApplyPending(a.ctx)
 		a.log.Printf("apply pending: ok=%v msg=%s", ok, msg)
 		if msg != "" {
@@ -456,7 +291,7 @@ func (a *trayAdapter) ApplyPending() {
 }
 
 func (a *trayAdapter) PickIP(ip string) {
-	a.spawn(func() {
+	a.spawnQuiet(func() {
 		sum := a.svc.ApplySpecificIP(a.ctx, ip, true)
 		a.log.Printf("pick ip %s: applied=%v msg=%s", ip, sum.Applied, sum.Message)
 		if (sum.Busy || sum.Scanned > 0) && sum.Message != "" {
@@ -466,23 +301,23 @@ func (a *trayAdapter) PickIP(ip string) {
 }
 
 func (a *trayAdapter) ToggleWatchdog() {
-	a.spawn(func() { a.svc.ToggleWatchdog() })
+	a.spawnQuiet(func() { a.svc.ToggleWatchdog() })
 }
 
 func (a *trayAdapter) TogglePause() {
-	a.spawn(func() { a.svc.TogglePause() })
+	a.spawnQuiet(func() { a.svc.TogglePause() })
 }
 
 func (a *trayAdapter) ToggleAutoRestart() {
-	a.spawn(func() { a.svc.ToggleAutoRestart() })
+	a.spawnQuiet(func() { a.svc.ToggleAutoRestart() })
 }
 
 func (a *trayAdapter) ToggleNotifications() {
-	a.spawn(func() { a.svc.ToggleNotifications() })
+	a.spawnQuiet(func() { a.svc.ToggleNotifications() })
 }
 
 func (a *trayAdapter) ToggleAutoUpdate() {
-	a.spawn(func() {
+	a.spawnQuiet(func() {
 		if a.svc.ToggleAutoUpdate() {
 			a.wakeUpdateLoop()
 		}
@@ -490,7 +325,7 @@ func (a *trayAdapter) ToggleAutoUpdate() {
 }
 
 func (a *trayAdapter) RestartSpotify() {
-	a.spawn(func() {
+	a.spawnQuiet(func() {
 		if err := a.svc.RestartSpotify(a.ctx); err != nil {
 			a.log.Printf("restart spotify error: %v", err)
 			a.notify(i18n.T("cli.tray.notify_spotify"), i18n.Tf("cli.tray.notify_spotify_err", err))
@@ -501,7 +336,7 @@ func (a *trayAdapter) RestartSpotify() {
 }
 
 func (a *trayAdapter) RemoveHosts() {
-	a.spawn(func() {
+	a.spawnQuiet(func() {
 		if err := a.svc.RemoveHosts(a.ctx, true); err != nil {
 			a.log.Printf("remove hosts error: %v", err)
 			if !errors.Is(err, elevate.ErrUACCancelled) {
@@ -515,7 +350,7 @@ func (a *trayAdapter) RemoveHosts() {
 }
 
 func (a *trayAdapter) RestoreHosts() {
-	a.spawn(func() {
+	a.spawnQuiet(func() {
 		if err := a.svc.RestoreHosts(a.ctx, true); err != nil {
 			a.log.Printf("restore hosts error: %v", err)
 			if !errors.Is(err, elevate.ErrUACCancelled) {
@@ -524,7 +359,11 @@ func (a *trayAdapter) RestoreHosts() {
 			return
 		}
 		a.log.Printf("restore hosts completed")
-		a.notify(i18n.T("cli.tray.notify_hosts"), i18n.T("cli.tray.notify_hosts_restored"))
+		msg := a.svc.Snapshot().StatusText
+		if msg == "" {
+			msg = i18n.T("cli.tray.notify_hosts_restored")
+		}
+		a.notify(i18n.T("cli.tray.notify_hosts"), msg)
 	})
 }
 
@@ -566,9 +405,9 @@ func (a *trayAdapter) ToggleAutostart() {
 
 func (a *trayAdapter) ToggleLanguage() {
 	a.spawn(func() {
-		next := a.svc.ToggleLanguage()
+		a.svc.ToggleLanguage()
 		a.cfgMu.Lock()
-		a.cfg.Lang = string(next)
+		a.cfg.Lang = string(i18n.Current())
 		if a.explicit == nil {
 			a.explicit = make(map[string]bool)
 		}
@@ -717,6 +556,9 @@ func runTray(ctx context.Context, cfg config, explicit map[string]bool, appCfg a
 	cancel()
 	wd.Stop()
 	adapter.closeAndWait()
+	if adapter.releaseChecker != nil {
+		adapter.releaseChecker.Close()
+	}
 	if err != nil {
 		return reportTrayError(logger, d, i18n.Tf("cli.tray.start_err", err))
 	}
@@ -747,9 +589,8 @@ func initTrayAdapter(ctx context.Context, cancel context.CancelFunc, cfg config,
 		func(ev watchdog.Event) { logger.Printf("event [%s]: %s", strings.TrimSpace(ev.Level), ev.Message) },
 	)
 	wd := watchdog.NewWatchdog(svc, d.now)
-	svc.SetWakeFunc(wd.Wake)
 	adapter = &trayAdapter{
-		ctx: ctx, cancel: cancel, cfg: cfg, explicit: explicit, appCfg: appCfg,
+		ctx: ctx, cancel: cancel, cfg: cfg, explicit: explicit,
 		dataDir: d.baseDir, logPath: logPath, log: logger, svc: svc,
 		releaseChecker: checker, updateWakeCh: make(chan struct{}, 1), d: d,
 	}

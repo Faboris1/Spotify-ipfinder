@@ -56,6 +56,7 @@ func LoadResultsJSON(path string) (ResultsSnapshot, error) {
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return ResultsSnapshot{}, fmt.Errorf("parse results file %s: %w", path, err)
 	}
+	snap.TotalDomains = max(snap.TotalDomains, 0)
 	if len(snap.Results) > 0 {
 		filtered := make([]ResultEntry, 0, len(snap.Results))
 		for _, entry := range snap.Results {
@@ -64,6 +65,9 @@ func LoadResultsJSON(path string) (ResultsSnapshot, error) {
 				continue
 			}
 			entry.IP = canonical
+			entry.PassedCount = max(entry.PassedCount, 0)
+			entry.TotalDomains = max(entry.TotalDomains, 0)
+			entry.Latency = max(entry.Latency, 0)
 			filtered = append(filtered, entry)
 		}
 		snap.Results = filtered

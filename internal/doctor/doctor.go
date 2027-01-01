@@ -16,7 +16,11 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/spotify"
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
+	"github.com/Faboris1/Spotify-ipfinder/internal/updater"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
+
+var checkNoSymlinkAncestors = winutil.CheckNoSymlinkAncestors
 
 const (
 	ipsFileName      = "ips.txt"
@@ -134,7 +138,13 @@ func defaultCheckIPv6(ctx context.Context, hostsActive bool) IPv6Status {
 }
 
 func defaultCheckUpdate(ctx context.Context, currentVersion string) (ReleaseInfo, bool, error) {
-	return CheckLatestRelease(ctx, nil, LatestReleaseAPIURL, currentVersion)
+	checker := updater.NewReleaseChecker()
+	defer checker.Close()
+	asset, avail, err := checker.CheckLatest(ctx, currentVersion)
+	if err != nil {
+		return ReleaseInfo{}, false, err
+	}
+	return ReleaseInfo{TagName: asset.Tag, HTMLURL: asset.ReleaseURL}, avail, nil
 }
 
 // checkDirWritable verifies write access to dir (or its immediate parent when
@@ -160,9 +170,12 @@ func checkDirWritable(dir string) bool {
 
 func resolveWritableProbeDir(dir string) (string, bool) {
 	clean := filepath.Clean(dir)
-	info, err := os.Stat(clean)
+	if err := checkNoSymlinkAncestors(clean); err != nil {
+		return "", false
+	}
+	info, err := os.Lstat(clean)
 	if err == nil {
-		return clean, info.IsDir()
+		return clean, info.Mode()&os.ModeSymlink == 0 && info.IsDir()
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return "", false
@@ -171,8 +184,8 @@ func resolveWritableProbeDir(dir string) (string, bool) {
 	if parent == clean {
 		return "", false
 	}
-	pinfo, perr := os.Stat(parent)
-	if perr != nil || !pinfo.IsDir() {
+	pinfo, perr := os.Lstat(parent)
+	if perr != nil || pinfo.Mode()&os.ModeSymlink != 0 || !pinfo.IsDir() {
 		return "", false
 	}
 	return parent, true

@@ -44,10 +44,16 @@ func TestIsPublicAddr(t *testing.T) {
 		{name: "discard prefix", addr: "100::1", want: false},
 		{name: "teredo", addr: "2001:0000:4136:e378:8000:63bf:3fff:fdd2", want: false},
 		{name: "benchmarking", addr: "2001:2::1", want: false},
+		{name: "orchidv1", addr: "2001:10::1", want: false},
 		{name: "orchidv2", addr: "2001:20::1", want: false},
 		{name: "documentation 2001:db8", addr: "2001:db8::1", want: false},
 		{name: "6to4", addr: "2002:7f00:0001::1", want: false},
 		{name: "documentation 3fff", addr: "3fff::1", want: false},
+		{name: "ipv4-compatible loopback", addr: "::127.0.0.1", want: false},
+		{name: "deprecated site-local", addr: "fec0::1", want: false},
+		{name: "srv6 non-2000", addr: "5f00::1", want: false},
+		{name: "below 2000::/3", addr: "1fff::1", want: false},
+		{name: "above 2000::/3", addr: "4000::1", want: false},
 	}
 
 	for _, tt := range tests {
@@ -195,13 +201,55 @@ func TestNewSafeDialContextAllowsConfiguredEnvProxy(t *testing.T) {
 		time.Second,
 	)
 
-	for _, allowed := range []string{"127.0.0.1:10809", "127.0.0.1:8080", "127.0.0.1:1080"} {
-		if _, err := dialFn(context.Background(), "tcp", allowed); err != nil {
-			t.Errorf("expected configured proxy %s to be allowed, got: %v", allowed, err)
+	if _, err := dialFn(context.Background(), "tcp", "127.0.0.1:10809"); err != nil {
+		t.Errorf("expected configured HTTPS_PROXY to be allowed, got: %v", err)
+	}
+	for _, rejected := range []string{"127.0.0.1:8080", "127.0.0.1:1080", "127.0.0.1:9999"} {
+		if _, err := dialFn(context.Background(), "tcp", rejected); err == nil {
+			t.Errorf("expected %s to be rejected when not HTTPS_PROXY", rejected)
 		}
 	}
-	if _, err := dialFn(context.Background(), "tcp", "127.0.0.1:9999"); err == nil {
-		t.Error("expected non-proxy loopback port 9999 to be rejected")
+
+	// Lowercase https_proxy fallback when HTTPS_PROXY is unset.
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "http://127.0.0.1:10810")
+	if _, err := dialFn(context.Background(), "tcp", "127.0.0.1:10810"); err != nil {
+		t.Errorf("expected lowercase https_proxy fallback to be allowed, got: %v", err)
+	}
+}
+
+func TestNewSafeDialContextBoundsLookupAndCapsDialAttempts(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+
+	var lookupSawDeadline bool
+	var dialCount int
+	addrs := make([]netip.Addr, maxDialAttempts+4)
+	for i := range addrs {
+		addrs[i] = netip.AddrFrom4([4]byte{1, 1, 1, byte(i + 1)})
+	}
+	dialFn := NewSafeDialContext(
+		func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+			if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 150*time.Millisecond {
+				lookupSawDeadline = true
+			}
+			return addrs, nil
+		},
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			dialCount++
+			return nil, errors.New("dial failed")
+		},
+		100*time.Millisecond,
+	)
+
+	if _, err := dialFn(context.Background(), "tcp", "many.example:443"); err == nil {
+		t.Fatal("expected dial failure")
+	}
+	if !lookupSawDeadline {
+		t.Error("expected DNS lookup bounded by perAttempt deadline")
+	}
+	if dialCount != maxDialAttempts {
+		t.Errorf("dialCount = %d; want cap %d", dialCount, maxDialAttempts)
 	}
 }
 
@@ -248,6 +296,9 @@ func TestCheckRedirect(t *testing.T) {
 	if err := cb(req, []*http.Request{{}}); err != nil {
 		t.Fatalf("unexpected error for allowed redirect: %v", err)
 	}
+	if err := cb(makeReq("https://api.github.com:443/next"), []*http.Request{{}}); err != nil {
+		t.Fatalf("unexpected error for allowed redirect with explicit port 443: %v", err)
+	}
 	for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
 		if got := req.Header.Get(h); got != "" {
 			t.Errorf("expected header %s stripped, got %q", h, got)
@@ -265,6 +316,7 @@ func TestCheckRedirect(t *testing.T) {
 		"https://user:pass@api.github.com/a",
 		"https:///no-host",
 		"https://evil.example/a",
+		"https://api.github.com:8443/a",
 		"https://127.0.0.1/a",
 		"https://[64:ff9b::127.0.0.1]/a",
 	}

@@ -24,6 +24,8 @@ import (
 const (
 	// LatestReleaseAPIURL is the GitHub REST endpoint for the latest release metadata.
 	LatestReleaseAPIURL = "https://api.github.com/repos/Faboris1/Spotify-ipfinder/releases/latest"
+	// LatestReleaseRedirectURL is the GitHub web redirect URL for the latest release tag.
+	LatestReleaseRedirectURL = "https://github.com/Faboris1/Spotify-ipfinder/releases/latest"
 	// ExpectedAssetName is the required release asset filename.
 	ExpectedAssetName = "Spotify-ipfinder.exe"
 	// MaxDownloadBytes is the hard safety cap for downloaded update binaries (50 MiB).
@@ -34,6 +36,7 @@ const (
 	apiTimeout, downloadTimeout       = 10 * time.Second, 2 * time.Minute
 	maxReleaseBodyBytes, maxRedirects = 128 << 10, 5
 	githubRepoPathPrefix              = "/Faboris1/Spotify-ipfinder/"
+	githubTagPathPrefix               = "/Faboris1/Spotify-ipfinder/releases/tag/"
 	githubDownloadPrefix              = "/Faboris1/Spotify-ipfinder/releases/download/"
 	userAgent, githubAcceptHeader     = "Spotify-ipfinder", "application/vnd.github+json"
 	progressMinStepBytes, copyBufSize = 64 << 10, 32 << 10
@@ -96,14 +99,22 @@ func FetchLatestAsset(ctx context.Context, client *http.Client, apiURL, currentV
 		client, tr = newSafeClient(apiTimeout, checkSafeAPIRedirect)
 		defer tr.CloseIdleConnections()
 	}
-	rel, _, _, err := fetchReleaseConditional(ctx, client, apiURL, "")
+	res, err := fetchReleaseConditional(ctx, client, apiURL, "", "", time.Now())
 	if err != nil {
 		return ReleaseAsset{}, false, err
 	}
-	return buildReleaseAsset(rel, currentVersion)
+	return buildReleaseAsset(res.rel, currentVersion)
 }
 
-func fetchReleaseConditional(ctx context.Context, client *http.Client, apiURL, ifNoneMatch string) (releaseResponse, string, bool, error) {
+type conditionalFetchResult struct {
+	rel          releaseResponse
+	etag         string
+	lastModified string
+	notModified  bool
+	exhaustedAt  time.Time
+}
+
+func fetchReleaseConditional(ctx context.Context, client *http.Client, apiURL, ifNoneMatch, ifModifiedSince string, now time.Time) (conditionalFetchResult, error) {
 	if client.Timeout == 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, apiTimeout)
@@ -111,32 +122,49 @@ func fetchReleaseConditional(ctx context.Context, client *http.Client, apiURL, i
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
-		return releaseResponse{}, "", false, fmt.Errorf("build release request: %w", err)
+		return conditionalFetchResult{}, fmt.Errorf("build release request: %w", err)
 	}
 	req.Header.Set("Accept", githubAcceptHeader)
 	req.Header.Set("User-Agent", userAgent)
 	if ifNoneMatch != "" {
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
+	if ifModifiedSince != "" {
+		req.Header.Set("If-Modified-Since", ifModifiedSince)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return releaseResponse{}, "", false, fmt.Errorf("fetch latest release: %w", err)
+		return conditionalFetchResult{}, fmt.Errorf("fetch latest release: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	return handleReleaseHTTPResponse(resp, now)
+}
+
+func handleReleaseHTTPResponse(resp *http.Response, now time.Time) (conditionalFetchResult, error) {
 	etag := strings.TrimSpace(resp.Header.Get("ETag"))
+	lastMod := strings.TrimSpace(resp.Header.Get("Last-Modified"))
+	exhaustedAt := parseExhaustedResetAt(resp, now)
 	if resp.StatusCode == http.StatusNotModified {
 		drainBody(resp.Body)
-		return releaseResponse{}, etag, true, nil
+		return conditionalFetchResult{etag: etag, lastModified: lastMod, notModified: true, exhaustedAt: exhaustedAt}, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		drainBody(resp.Body)
-		if rlErr := parseRateLimitError(resp, time.Now()); rlErr != nil {
-			return releaseResponse{}, "", false, rlErr
+		var body []byte
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+			body, _ = io.ReadAll(io.LimitReader(resp.Body, maxDrainBytes))
+		} else {
+			drainBody(resp.Body)
 		}
-		return releaseResponse{}, "", false, fmt.Errorf("unexpected release API status: %d", resp.StatusCode)
+		if rlErr := parseRateLimitError(resp, body, now); rlErr != nil {
+			return conditionalFetchResult{}, rlErr
+		}
+		return conditionalFetchResult{}, fmt.Errorf("unexpected release API status: %d", resp.StatusCode)
 	}
 	rel, err := decodeReleaseBody(resp.Body)
-	return rel, etag, false, err
+	if err != nil {
+		return conditionalFetchResult{}, err
+	}
+	return conditionalFetchResult{rel: rel, etag: etag, lastModified: lastMod, exhaustedAt: exhaustedAt}, nil
 }
 
 func decodeReleaseBody(r io.Reader) (releaseResponse, error) {
@@ -230,18 +258,19 @@ func extractBodySHA256(body, assetName string) (string, error) {
 	for i, line := range lines {
 		lower := strings.ToLower(line)
 		if strings.Contains(lower, assetLower) {
-			addUnique(&primary, findHex64Tokens(lower))
+			tokens := findHex64Tokens(lower)
+			if len(tokens) == 0 {
+				tokens = nextNonEmptyLineHex64(lines, i+1)
+			}
+			addUnique(&primary, tokens)
 			continue
 		}
 		if !strings.Contains(lower, "sha-256") && !strings.Contains(lower, "sha256") {
 			continue
 		}
 		tokens := findHex64Tokens(lower)
-		for j := i + 1; j < len(lines) && len(tokens) == 0; j++ {
-			if t := strings.TrimSpace(lines[j]); t != "" {
-				tokens = findHex64Tokens(strings.ToLower(t))
-				break
-			}
+		if len(tokens) == 0 {
+			tokens = nextNonEmptyLineHex64(lines, i+1)
 		}
 		addUnique(&fallback, tokens)
 	}
@@ -258,6 +287,15 @@ func extractBodySHA256(body, assetName string) (string, error) {
 		return fallback[0], nil
 	}
 	return "", nil
+}
+
+func nextNonEmptyLineHex64(lines []string, start int) []string {
+	for j := start; j < len(lines); j++ {
+		if t := strings.TrimSpace(lines[j]); t != "" {
+			return findHex64Tokens(strings.ToLower(t))
+		}
+	}
+	return nil
 }
 
 func findHex64Tokens(s string) []string {
@@ -292,6 +330,9 @@ func DownloadAndVerify(ctx context.Context, client *http.Client, asset ReleaseAs
 	}
 	if asset.Size < 0 || asset.Size > MaxDownloadBytes {
 		return "", fmt.Errorf("invalid asset size: %d", asset.Size)
+	}
+	if err := checkNoSymAncest(destDir); err != nil {
+		return "", fmt.Errorf("destination directory unsafe: %w", err)
 	}
 	info, err := os.Lstat(destDir)
 	if err != nil {

@@ -34,7 +34,7 @@ func (a *trayAdapter) effectivePingPollConfig() pingPollConfig {
 
 // ScanOnly runs a discovery-only scan without modifying hosts or restarting Spotify.
 func (a *trayAdapter) ScanOnly() {
-	a.spawn(func() {
+	a.spawnQuiet(func() {
 		sum := a.svc.FullScanOnly(a.ctx, "tray-servers")
 		a.log.Printf("scan only: working=%d busy=%v msg=%s", sum.Working, sum.Busy, sum.Message)
 		if sum.Busy && sum.Message != "" {
@@ -50,7 +50,7 @@ func (a *trayAdapter) triggerPingRefresh(minAge time.Duration) {
 	if !a.pingRefreshBusy.CompareAndSwap(false, true) {
 		return
 	}
-	started := a.spawn(func() {
+	started := a.spawnQuiet(func() {
 		defer a.pingRefreshBusy.Store(false)
 		if a.svc.RefreshWorkingPings(a.ctx, minAge) {
 			a.log.Printf("ping refresh: updated working IPs (minAge=%s)", minAge)
@@ -82,12 +82,14 @@ func (a *trayAdapter) runPingRefreshLoop() {
 			if !a.pingRefreshBusy.CompareAndSwap(false, true) {
 				continue
 			}
-			updated := a.svc.RefreshWorkingPings(a.ctx, cfg.bgMinAge)
-			a.pingRefreshBusy.Store(false)
-			if updated {
-				a.log.Printf("ping refresh (bg): updated working IPs")
-				a.refresh()
-			}
+			a.runBackgroundPingRefresh(cfg.bgMinAge)
 		}
+	}
+}
+
+func (a *trayAdapter) runBackgroundPingRefresh(minAge time.Duration) {
+	defer a.pingRefreshBusy.Store(false)
+	if a.svc.RefreshWorkingPings(a.ctx, minAge) {
+		a.log.Printf("ping refresh (bg): updated working IPs")
 	}
 }

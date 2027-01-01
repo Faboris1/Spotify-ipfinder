@@ -361,24 +361,19 @@ func createOnceFile(path string, data []byte, perm os.FileMode) error {
 	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
 		return err
 	}
+	err := createExclusiveFile(path, data, perm)
+	if errors.Is(err, os.ErrExist) {
+		return verifyExistingOrigBackup(path)
+	}
+	return err
+}
+
+func createExclusiveFile(path string, data []byte, perm os.FileMode) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return verifyExistingOrigBackup(path)
-		}
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return err
-	}
-	if err := f.Close(); err != nil {
+	if err := writeSyncClose(f, data, path); err != nil {
 		_ = os.Remove(path)
 		return err
 	}
@@ -565,11 +560,12 @@ var (
 	sinkholeV4Zero = netip.MustParseAddr("0.0.0.0")
 	sinkholeV4Loop = netip.MustParseAddr("127.0.0.1")
 	sinkholeV6Zero = netip.MustParseAddr("::")
+	sinkholeV6Loop = netip.MustParseAddr("::1")
 )
 
 func isSinkholeAddr(addr netip.Addr) bool {
 	addr = addr.Unmap()
-	return addr == sinkholeV4Zero || addr == sinkholeV4Loop || addr == sinkholeV6Zero
+	return addr == sinkholeV4Zero || addr == sinkholeV4Loop || addr == sinkholeV6Zero || addr == sinkholeV6Loop
 }
 
 func isSinkholeIP(token string) bool {
@@ -633,11 +629,29 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("replace %s: %w", path, err)
 	}
 	if runtime.GOOS == "windows" && hadTarget && origPerm&0200 == 0 {
-		if err := os.Chmod(path, origPerm); err != nil {
-			return fmt.Errorf("restore read-only mode on %s: %w", path, err)
-		}
+		restoreReadOnlyPerm(path, origPerm)
 	}
 	return nil
+}
+
+var (
+	chmodRestoreFn   = os.Chmod
+	warnChmodRestore = func(path string, err error) {
+		fmt.Fprintf(os.Stderr, "warning: restore read-only mode on %s: %v\n", path, err)
+	}
+	replaceRetryDelays = []time.Duration{
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		150 * time.Millisecond,
+		200 * time.Millisecond,
+		300 * time.Millisecond,
+	}
+)
+
+func restoreReadOnlyPerm(path string, origPerm os.FileMode) {
+	if err := chmodRestoreFn(path, origPerm); err != nil && warnChmodRestore != nil {
+		warnChmodRestore(path, err)
+	}
 }
 
 func writeSyncClose(f *os.File, data []byte, tmpPath string) error {
@@ -673,7 +687,7 @@ func checkReplaceTarget(dst string) (os.FileMode, bool, error) {
 }
 
 func replaceWithRetry(src, dst string) error {
-	const attempts = 4
+	attempts := len(replaceRetryDelays) + 1
 	var lastErr error
 	for i := 0; i < attempts; i++ {
 		if _, _, err := checkReplaceTarget(dst); err != nil {
@@ -691,14 +705,19 @@ func replaceWithRetry(src, dst string) error {
 				lastErr = retryErr
 			}
 		}
-		if i < attempts-1 {
-			time.Sleep(time.Duration(25*(i+1)) * time.Millisecond)
+		if i < len(replaceRetryDelays) {
+			time.Sleep(replaceRetryDelays[i])
 		}
 	}
 	return lastErr
 }
 
 func renameReadOnly(src, dst string) (bool, error) {
+	if rp, err := winutil.IsReparsePoint(dst); err != nil {
+		return false, err
+	} else if rp {
+		return false, fmt.Errorf("refusing to modify reparse point %s: %w", dst, winutil.ErrReparsePoint)
+	}
 	info, err := os.Lstat(dst)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return false, nil

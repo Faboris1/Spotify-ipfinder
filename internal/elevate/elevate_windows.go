@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -63,6 +64,10 @@ func defaultShellExecute(verb, exe, params, cwd string) (uintptr, error) {
 		uintptr(unsafe.Pointer(cwdPtr)),
 		uintptr(swShowNormal),
 	)
+	runtime.KeepAlive(verbPtr)
+	runtime.KeepAlive(exePtr)
+	runtime.KeepAlive(paramsPtr)
+	runtime.KeepAlive(cwdPtr)
 	return ret, callErr
 }
 
@@ -114,6 +119,9 @@ func shellExecuteErrorMessage(code uintptr) string {
 }
 
 func formatShellExecuteError(code uintptr, callErr error) error {
+	if errors.Is(callErr, errorCancelled) {
+		return ErrUACCancelled
+	}
 	msg := shellExecuteErrorMessage(code)
 	var errno syscall.Errno
 	hasRealErr := callErr != nil && (!errors.As(callErr, &errno) || errno != 0)

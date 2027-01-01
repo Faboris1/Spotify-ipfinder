@@ -60,6 +60,7 @@ type Service struct {
 	domainIPs         map[string]string
 	scanning          bool
 	scanGen           uint64
+	updateGen         uint64
 	lastPingRefreshAt time.Time
 	lastSwitchOK      time.Time
 	lastFailedScan    time.Time
@@ -234,7 +235,24 @@ func (s *Service) origBackupPath() string {
 	return filepath.Join(bdir, hosts.OrigBackupName)
 }
 
-// SetWakeFunc registers a callback invoked whenever state changes require the
+func durationToPingMs(d time.Duration) int {
+	if d <= 0 {
+		return 0
+	}
+	return max(1, int(d.Round(time.Millisecond).Milliseconds()))
+}
+
+func (s *Service) beginBusyOp() func() {
+	s.mu.Lock()
+	s.scanning = true
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		s.scanning = false
+		s.mu.Unlock()
+	}
+}
+
 // background Watchdog loop to wake up immediately.
 func (s *Service) SetWakeFunc(fn func()) {
 	s.mu.Lock()
@@ -369,7 +387,7 @@ func (s *Service) RunLightCheck(ctx context.Context) (bool, string, time.Duratio
 		ok, latency = s.d.Prober.LightCheck(ctx, ip, domains.LightCheckDomains())
 	}
 	if latency > 0 {
-		ms := max(1, int(latency.Round(time.Millisecond).Milliseconds()))
+		ms := durationToPingMs(latency)
 		s.mu.Lock()
 		s.snap.LastPingMs = ms
 		s.snap.PingHistory = append(s.snap.PingHistory, ms)
@@ -390,10 +408,7 @@ func (s *Service) RunManualLightCheck(ctx context.Context) (bool, string, time.D
 		if target == "" {
 			target = "DNS"
 		}
-		ms := int(latency.Round(time.Millisecond).Milliseconds())
-		if latency > 0 && ms < 1 {
-			ms = 1
-		}
+		ms := durationToPingMs(latency)
 		s.recordEvent(eventOK, i18n.Tf("watchdog.event_quick_ok", target, ms))
 	} else {
 		s.recordEvent(eventWarn, i18n.T("watchdog.event_quick_fail"))
@@ -432,6 +447,7 @@ func (s *Service) RemoveHosts(ctx context.Context, allowUAC bool) error {
 		return i18nError("watchdog.msg_busy_op")
 	}
 	defer s.scanMu.Unlock()
+	defer s.beginBusyOp()()
 
 	s.mu.Lock()
 	cfg := s.cfg
@@ -472,6 +488,7 @@ func (s *Service) RestoreHosts(ctx context.Context, allowUAC bool) error {
 		return i18nError("watchdog.msg_busy_op")
 	}
 	defer s.scanMu.Unlock()
+	defer s.beginBusyOp()()
 
 	s.mu.Lock()
 	cfg := s.cfg
@@ -500,10 +517,14 @@ func (s *Service) RestoreHosts(ctx context.Context, allowUAC bool) error {
 }
 
 func (s *Service) restoreHostsAdmin() (bool, string, error) {
-	if _, err := s.ensureBackupDirProtected(); err != nil {
+	bdir, err := s.ensureBackupDirProtected()
+	if err != nil {
 		return false, "", err
 	}
-	origPath := s.origBackupPath()
+	if bdir == "" {
+		return false, "", errProtectedBackupDirUnset
+	}
+	origPath := filepath.Join(bdir, hosts.OrigBackupName)
 	info, statErr := os.Lstat(origPath)
 	if statErr == nil {
 		if !info.Mode().IsRegular() {
@@ -569,6 +590,7 @@ func (s *Service) RecordUpdateError(msg string) {
 // ClearLatestRelease clears any cached release tag/URL and emits an update if changed.
 func (s *Service) ClearLatestRelease() {
 	s.mu.Lock()
+	s.updateGen++
 	changed := s.snap.LatestReleaseTag != "" || s.snap.LatestReleaseURL != ""
 	s.snap.LatestReleaseTag = ""
 	s.snap.LatestReleaseURL = ""
@@ -578,6 +600,28 @@ func (s *Service) ClearLatestRelease() {
 	}
 }
 
+func (s *Service) commitUpdateInfo(gen uint64, info UpdateInfo, now time.Time) (isNew bool, stale bool, ev *Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.updateGen != gen {
+		return false, true, nil
+	}
+	s.snap.UpdateCheckedAt = now
+	if !info.Available || info.LatestTag == "" {
+		s.snap.LatestReleaseTag = ""
+		s.snap.LatestReleaseURL = ""
+		return false, false, nil
+	}
+	isNew = info.LatestTag != s.snap.LatestReleaseTag
+	s.snap.LatestReleaseTag = info.LatestTag
+	s.snap.LatestReleaseURL = info.ReleaseURL
+	if isNew {
+		e := s.appendEventLocked(eventInfo, i18n.Tf("watchdog.event_update_available", info.LatestTag))
+		ev = &e
+	}
+	return isNew, false, ev
+}
+
 // CheckForUpdate checks for a newer release, records it in Snapshot, clears
 // stale release info when no update is available, and notifies once per tag
 // when notify is true and NotificationsEnabled is set.
@@ -585,31 +629,19 @@ func (s *Service) CheckForUpdate(ctx context.Context, notify bool) (UpdateInfo, 
 	if s.d.CheckUpdate == nil {
 		return UpdateInfo{}, nil
 	}
+	s.mu.Lock()
+	s.updateGen++
+	gen := s.updateGen
+	s.mu.Unlock()
+
 	info, err := s.d.CheckUpdate(ctx)
 	if err != nil {
 		return UpdateInfo{}, err
 	}
-	now := s.d.Now()
-	if !info.Available || info.LatestTag == "" {
-		s.mu.Lock()
-		s.snap.LatestReleaseTag = ""
-		s.snap.LatestReleaseURL = ""
-		s.snap.UpdateCheckedAt = now
-		s.mu.Unlock()
-		s.emitUpdate()
+	isNew, stale, ev := s.commitUpdateInfo(gen, info, s.d.Now())
+	if stale {
 		return info, nil
 	}
-	var ev *Event
-	s.mu.Lock()
-	isNew := info.LatestTag != s.snap.LatestReleaseTag
-	s.snap.LatestReleaseTag = info.LatestTag
-	s.snap.LatestReleaseURL = info.ReleaseURL
-	s.snap.UpdateCheckedAt = now
-	if isNew {
-		e := s.appendEventLocked(eventInfo, i18n.Tf("watchdog.event_update_available", info.LatestTag))
-		ev = &e
-	}
-	s.mu.Unlock()
 	if ev != nil {
 		s.dispatchEvent(*ev)
 	}

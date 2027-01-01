@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -159,13 +158,14 @@ func runPlainLanguagePicker(ctx context.Context, in io.Reader, out io.Writer, t 
 	RenderHeader(out, t, appName, version, langPickerHeader)
 	RenderMenu(out, t, langMenuItems())
 	fmt.Fprintln(out)
-	reader := bufio.NewReader(in)
 	for attempt := 0; attempt < langPickerMaxTry; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return "", err
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
 		}
 		RenderPrompt(out, t, langPickerPrompt)
-		line, err := reader.ReadString('\n')
+		line, err := readLineCtx(ctx, in)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return "", err
 		}
@@ -184,6 +184,49 @@ func runPlainLanguagePicker(ctx context.Context, in io.Reader, out io.Writer, t 
 		RenderStepWarn(out, t, langPickerInvalid)
 	}
 	return "", ErrCancelled
+}
+
+func readLineCtx(ctx context.Context, in io.Reader) (string, error) {
+	if ctx == nil || ctx.Done() == nil {
+		return readLineByteByByte(nil, in)
+	}
+	type result struct {
+		line string
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		line, err := readLineByteByByte(ctx, in)
+		ch <- result{line: line, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		return res.line, res.err
+	}
+}
+
+func readLineByteByByte(ctx context.Context, in io.Reader) (string, error) {
+	var b strings.Builder
+	var buf [1]byte
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return b.String(), err
+			}
+		}
+		n, err := in.Read(buf[:])
+		if n > 0 {
+			b.WriteByte(buf[0])
+			if buf[0] == '\n' {
+				return b.String(), nil
+			}
+		}
+		if err != nil {
+			return b.String(), err
+		}
+	}
 }
 
 func parseLangChoice(raw string) (lang i18n.Lang, cancelled, ok bool) {

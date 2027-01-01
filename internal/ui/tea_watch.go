@@ -335,7 +335,7 @@ func formatWatchScheduleRow(t Theme, s watchdog.Snapshot, now time.Time) string 
 }
 
 func formatWatchCountdown(s watchdog.Snapshot, now time.Time) string {
-	if s.ManualPaused || s.State == watchdog.StatePaused {
+	if !s.WatchdogEnabled || s.ManualPaused || s.State == watchdog.StatePaused {
 		return i18n.T("ui.watch.paused")
 	}
 	if s.NextCheckAt.IsZero() {
@@ -346,6 +346,9 @@ func formatWatchCountdown(s watchdog.Snapshot, now time.Time) string {
 		return i18n.T("ui.watch.now")
 	}
 	sec := int(diff.Round(time.Second).Seconds())
+	if sec <= 0 {
+		return i18n.T("ui.watch.now")
+	}
 	if sec < 60 {
 		return i18n.Tf("ui.watch.in_sec", sec)
 	}

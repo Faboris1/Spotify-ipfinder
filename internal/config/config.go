@@ -108,7 +108,7 @@ func (c Config) Normalize() Config {
 	c.ListURLs = normalizeListURLs(c.ListURLs)
 	w := &c.Watchdog
 	w.IntervalSec = clamp(w.IntervalSec, 5, maxIntervalSec)
-	w.FailThreshold = max(w.FailThreshold, 1)
+	w.FailThreshold = clamp(w.FailThreshold, 1, 100)
 	w.RetryOnFailSec = clamp(w.RetryOnFailSec, 5, maxIntervalSec)
 	w.OfflineRetrySec = clamp(w.OfflineRetrySec, 10, maxIntervalSec)
 	w.CooldownSec = clamp(w.CooldownSec, 0, maxIntervalSec)
@@ -123,11 +123,16 @@ func (c Config) EffectiveLang() i18n.Lang {
 
 func normalizeListURLs(raw []string) []string {
 	filtered := make([]string, 0, min(len(raw), maxListURLs))
+	seen := make(map[string]struct{}, min(len(raw), maxListURLs))
 	for _, entry := range raw {
 		trimmed := strings.TrimSpace(entry)
 		if !isValidListURL(trimmed) {
 			continue
 		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
 		filtered = append(filtered, trimmed)
 		if len(filtered) >= maxListURLs {
 			break
@@ -162,8 +167,8 @@ func ResolveDataDir(explicit string, allowWrites bool) string {
 }
 
 func resolveDataDir(explicit string, allowWrites bool, exeDir func() (string, error)) string {
-	if explicit != "" {
-		return filepath.Clean(explicit)
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return filepath.Clean(trimmed)
 	}
 	dir, err := exeDir()
 	if allowWrites {
@@ -263,6 +268,17 @@ func Load(path string, createIfMissing bool) (Config, error) {
 }
 
 func openRegularFile(path string) (*os.File, error) {
+	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
+		return nil, fmt.Errorf("refusing symlink or reparse-point ancestor for config %s: %w", path, err)
+	}
+	if reparse, err := winutil.IsReparsePoint(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("inspect config %s: %w", path, err)
+	} else if reparse {
+		return nil, fmt.Errorf("refusing reparse point config %s: %w", path, winutil.ErrReparsePoint)
+	}
 	linfo, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -311,8 +327,15 @@ func readConfig(path string, f *os.File) (Config, error) {
 }
 
 func checkReplaceTarget(dst string) error {
-	if reparse, err := winutil.IsReparsePoint(dst); err == nil && reparse {
-		return fmt.Errorf("refusing to replace reparse point config %s", dst)
+	if err := winutil.CheckNoSymlinkAncestors(dst); err != nil {
+		return fmt.Errorf("refusing symlink or reparse-point ancestor for config %s: %w", dst, err)
+	}
+	if reparse, err := winutil.IsReparsePoint(dst); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("inspect config %s: %w", dst, err)
+		}
+	} else if reparse {
+		return fmt.Errorf("refusing to replace reparse point config %s: %w", dst, winutil.ErrReparsePoint)
 	}
 	info, err := os.Lstat(dst)
 	if err != nil {
