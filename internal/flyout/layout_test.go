@@ -107,10 +107,33 @@ func TestAllTabLayoutsAndInvariants(t *testing.T) {
 		t.Fatalf("settings util bar edge mismatch: dock=%+v quit=%+v", st.UtilDock, st.UtilQuitBtn)
 	}
 
-	// Verify scrollbar visibility threshold (> 8 rows).
+	// Verify scrollbar visibility threshold (> 8 rows) and rescan button placement.
+	sEmpty := ComputeLayout(Snapshot{}, TabServers, 0)
+	if sEmpty.ServersRescanBtn != (Rect{}) || sEmpty.ServersRescanHit != (Rect{}) {
+		t.Fatalf("empty servers must not expose rescan button: btn=%+v hit=%+v", sEmpty.ServersRescanBtn, sEmpty.ServersRescanHit)
+	}
 	s8 := ComputeLayout(Snapshot{Servers: makeServers(8)}, TabServers, 0)
 	if s8.ScrollbarVisible || s8.MaxScrollY != 0 {
 		t.Fatalf("8 rows must not show scrollbar")
+	}
+	if s8.ServersRescanBtn != (Rect{366, 102, 24, 24}) || s8.ServersRescanHit != (Rect{362, 98, 32, 32}) {
+		t.Fatalf("rescan button geometry mismatch: btn=%+v hit=%+v", s8.ServersRescanBtn, s8.ServersRescanHit)
+	}
+	iconRightEdge := s8.ServersRescanBtn.X + s8.ServersRescanBtn.W/2 + 6
+	if iconRightEdge != LogicalWidth-OuterMargin {
+		t.Fatalf("rescan 12px icon right edge = %v, want %v (16px from right border)", iconRightEdge, LogicalWidth-OuterMargin)
+	}
+	if s8.ServersRescanHit.W < 24 || s8.ServersRescanHit.H < 24 {
+		t.Fatalf("rescan hit target below 24x24: %+v", s8.ServersRescanHit)
+	}
+	if s8.ServersRescanHit.Y < PersistentChromeHeight || s8.ServersRescanHit.Y+s8.ServersRescanHit.H > ServerListTop {
+		t.Fatalf("rescan hit target overlaps tab bar or viewport: %+v", s8.ServersRescanHit)
+	}
+	if s8.ServersRescanHit.X+s8.ServersRescanHit.W > LogicalWidth {
+		t.Fatalf("rescan hit target overflows window right edge: %+v", s8.ServersRescanHit)
+	}
+	if ht, ok := s8.HitTest(378, 114); !ok || ht.ID != ControlServersRescan {
+		t.Fatalf("expected HitTest on ControlServersRescan, got (%+v, %v)", ht, ok)
 	}
 	s14 := ComputeLayout(Snapshot{Servers: makeServers(14)}, TabServers, 100)
 	if !s14.ScrollbarVisible || s14.MaxScrollY != 14*48-ServerListHeight {

@@ -107,6 +107,8 @@ const (
 	processPerMonitorDPIAware       = 2
 	spiGetClientAreaAnim            = 0x1042
 	flyoutAnimTimerID               = 1
+	flyoutClockTimerID              = 2
+	flyoutServersPingTimerID        = 3
 
 	vkTab    = 0x09
 	vkReturn = 0x0D

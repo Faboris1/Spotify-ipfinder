@@ -473,4 +473,126 @@ func TestFormatNextCheck(t *testing.T) {
 	if got := s.FormatNextCheck(now); !strings.Contains(got, "2") || !strings.Contains(got, "15") {
 		t.Fatalf("2m15s = %q", got)
 	}
+	// Ceil rounding: 59.9s -> 60s (1m), 59.0s -> 59s, 0.2s -> 1s.
+	s.Snap.NextCheckAt = now.Add(59*time.Second + 900*time.Millisecond)
+	if got := s.FormatNextCheck(now); got != i18n.Tf("flyout.hero.next_min", 1) {
+		t.Fatalf("59.9s = %q, want %q", got, i18n.Tf("flyout.hero.next_min", 1))
+	}
+	s.Snap.NextCheckAt = now.Add(59 * time.Second)
+	if got := s.FormatNextCheck(now); got != i18n.Tf("flyout.hero.next_sec", 59) {
+		t.Fatalf("59.0s = %q, want %q", got, i18n.Tf("flyout.hero.next_sec", 59))
+	}
+	s.Snap.NextCheckAt = now.Add(200 * time.Millisecond)
+	if got := s.FormatNextCheck(now); got != i18n.Tf("flyout.hero.next_sec", 1) {
+		t.Fatalf("0.2s = %q, want %q", got, i18n.Tf("flyout.hero.next_sec", 1))
+	}
+}
+
+func TestNextCountdownDelay(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	s := NewState(Callbacks{})
+
+	// Inactive when zero time, paused, non-Overview tab, failures>0, or expired.
+	if _, ok := s.NextCountdownDelay(now); ok {
+		t.Fatal("expected false for zero NextCheckAt")
+	}
+	s.Snap.NextCheckAt = now.Add(59 * time.Second)
+	s.Snap.ManualPaused = true
+	if _, ok := s.NextCountdownDelay(now); ok {
+		t.Fatal("expected false when ManualPaused")
+	}
+	s.Snap.ManualPaused = false
+	s.ActiveTab = TabServers
+	if _, ok := s.NextCountdownDelay(now); ok {
+		t.Fatal("expected false outside TabOverview")
+	}
+	s.ActiveTab = TabOverview
+	s.Snap.Failures = 1
+	s.Snap.FailThreshold = 3
+	if _, ok := s.NextCountdownDelay(now); ok {
+		t.Fatal("expected false when Failures > 0 and FailThreshold > 0")
+	}
+	s.Snap.Failures = 0
+	s.Snap.NextCheckAt = now
+	if _, ok := s.NextCountdownDelay(now); ok {
+		t.Fatal("expected false when expired")
+	}
+
+	// Exact second boundary: 59.0s -> 1020ms.
+	s.Snap.NextCheckAt = now.Add(59 * time.Second)
+	d, ok := s.NextCountdownDelay(now)
+	if !ok || d != 1020*time.Millisecond {
+		t.Fatalf("59.0s delay = (%v, %v), want (1.02s, true)", d, ok)
+	}
+	// Fractional: 59.9s -> 920ms.
+	s.Snap.NextCheckAt = now.Add(59*time.Second + 900*time.Millisecond)
+	d, ok = s.NextCountdownDelay(now)
+	if !ok || d != 920*time.Millisecond {
+		t.Fatalf("59.9s delay = (%v, %v), want (920ms, true)", d, ok)
+	}
+	// Lower clamp: 10ms -> 50ms.
+	s.Snap.NextCheckAt = now.Add(10 * time.Millisecond)
+	d, ok = s.NextCountdownDelay(now)
+	if !ok || d != 50*time.Millisecond {
+		t.Fatalf("10ms delay = (%v, %v), want (50ms, true)", d, ok)
+	}
+}
+
+func TestServersScanCallbacksAndFocusOrder(t *testing.T) {
+	var scanNow, scanOnly int
+	s := NewState(Callbacks{
+		ScanNow:  func() { scanNow++ },
+		ScanOnly: func() { scanOnly++ },
+	})
+	s.SyncSnapshot(Snapshot{State: "ok", Servers: nil})
+	s.SetTab(TabServers)
+
+	// Empty CTA prefers ScanOnly.
+	s.Focused = ControlServersEmptyCTA
+	s.HandleKey(KeyEnter)
+	if scanOnly != 1 || scanNow != 0 {
+		t.Fatalf("empty CTA: scanOnly=%d scanNow=%d, want 1, 0", scanOnly, scanNow)
+	}
+
+	// Populated list includes ControlServersRescan immediately before row 0.
+	s.SyncSnapshot(Snapshot{State: "ok", Servers: makeServers(3)})
+	focus := s.FocusableControls()
+	rescanIdx := indexOfControl(focus, ControlServersRescan)
+	row0Idx := indexOfControl(focus, ControlServerRowBase)
+	if rescanIdx < 0 || row0Idx != rescanIdx+1 {
+		t.Fatalf("expected ControlServersRescan right before row 0, got %v", focus)
+	}
+	s.Focused = ControlServersRescan
+	s.HandleKey(KeyEnter)
+	if scanOnly != 2 || scanNow != 0 {
+		t.Fatalf("rescan btn: scanOnly=%d scanNow=%d, want 2, 0", scanOnly, scanNow)
+	}
+
+	// ControlPrimaryCTA still calls ScanNow.
+	s.SetTab(TabOverview)
+	s.Focused = ControlPrimaryCTA
+	s.HandleKey(KeyEnter)
+	if scanNow != 1 || scanOnly != 2 {
+		t.Fatalf("primary CTA: scanNow=%d scanOnly=%d, want 1, 2", scanNow, scanOnly)
+	}
+
+	// Suppressed while scanning.
+	s.Snap.State = "scanning"
+	s.SetTab(TabServers)
+	s.Focused = ControlServersRescan
+	s.HandleKey(KeyEnter)
+	s.Focused = ControlServersEmptyCTA
+	s.HandleKey(KeyEnter)
+	if scanOnly != 2 || scanNow != 1 {
+		t.Fatalf("scan while scanning: scanOnly=%d scanNow=%d, want 2, 1", scanOnly, scanNow)
+	}
+
+	// Fallback to ScanNow when ScanOnly is nil.
+	s.Snap.State = "ok"
+	s.CB.ScanOnly = nil
+	s.Focused = ControlServersRescan
+	s.HandleKey(KeyEnter)
+	if scanNow != 2 {
+		t.Fatalf("fallback scanNow=%d, want 2", scanNow)
+	}
 }

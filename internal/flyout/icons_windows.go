@@ -251,3 +251,42 @@ func drawIconExternalArrow(gp *gpGraphics, cx, cy, size float32, argb uint32) {
 func drawIconSignalEmpty(gp *gpGraphics, cx, cy, size float32, argb uint32) {
 	drawLucideIcon(gp, lucideRadio, cx, cy, size, argb)
 }
+
+func drawIconSignalScanning(gp *gpGraphics, cx, cy, size float32, eqTime float64, reducedMotion bool) {
+	if gp == nil || size <= 0 {
+		return
+	}
+	if reducedMotion {
+		drawLucideIcon(gp, lucideRadio, cx, cy, size, ColorBrandGreenHover)
+		return
+	}
+	const period = 1.6
+	phase := math.Mod(eqTime/period, 1.0)
+	if phase < 0 {
+		phase += 1.0
+	}
+
+	layers := lucideRadioLayerCommands()
+	fadeIns := [3][2]float64{{0.00, 0.18}, {0.20, 0.38}, {0.40, 0.58}}
+	for i := 0; i < 3; i++ {
+		w := radarCumulativeWeight(phase, fadeIns[i][0], fadeIns[i][1])
+		drawSVGCommands(gp, layers[i], cx, cy, size, LerpARGB(ColorTextMuted, ColorBrandGreenHover, w))
+	}
+}
+
+func radarCumulativeWeight(phase, fadeInStart, fadeInEnd float64) float64 {
+	const (
+		fadeOutStart = 0.72
+		fadeOutEnd   = 0.92
+	)
+	if phase < fadeInStart || phase >= fadeOutEnd {
+		return 0.0
+	}
+	if phase < fadeInEnd {
+		return EaseOutCubic((phase - fadeInStart) / (fadeInEnd - fadeInStart))
+	}
+	if phase < fadeOutStart {
+		return 1.0
+	}
+	return 1.0 - EaseInCubic((phase-fadeOutStart)/(fadeOutEnd-fadeOutStart))
+}

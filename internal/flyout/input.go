@@ -92,6 +92,7 @@ func (s *State) FocusableControls() []ControlID {
 		if len(working) == 0 {
 			ids = append(ids, ControlServersEmptyCTA)
 		} else {
+			ids = append(ids, ControlServersRescan)
 			for i := range working {
 				ids = append(ids, ControlServerRowBase+ControlID(i))
 			}
@@ -384,10 +385,12 @@ func (s *State) activateOverview(id ControlID) bool {
 		s.activateUpdateAction()
 	case ControlPendingApply:
 		callIf(s.CB.ApplyPending)
-	case ControlPrimaryCTA, ControlServersEmptyCTA:
+	case ControlPrimaryCTA:
 		if s.Snap.State != "scanning" {
 			callIf(s.CB.ScanNow)
 		}
+	case ControlServersEmptyCTA, ControlServersRescan:
+		s.activateServersScan()
 	case ControlQuickCheck:
 		callIf(s.CB.LightCheck)
 	case ControlRestartSpotify:
@@ -398,6 +401,17 @@ func (s *State) activateOverview(id ControlID) bool {
 		return false
 	}
 	return true
+}
+
+func (s *State) activateServersScan() {
+	if s.Snap.State == "scanning" {
+		return
+	}
+	if s.CB.ScanOnly != nil {
+		s.CB.ScanOnly()
+		return
+	}
+	callIf(s.CB.ScanNow)
 }
 
 func (s *State) activateSettingsOrUtil(id ControlID) {

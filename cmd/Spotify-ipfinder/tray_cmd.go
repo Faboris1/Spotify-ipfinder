@@ -237,6 +237,8 @@ type trayAdapter struct {
 	lastUpdateCheckAt     time.Time
 	rateLimitedUntil      time.Time
 	resumeWakePending     atomic.Bool
+	pingRefreshBusy       atomic.Bool
+	pingPollCfg           pingPollConfig
 	quickBusy             atomic.Bool
 	quickMu               sync.RWMutex
 	quickState            string
@@ -649,6 +651,7 @@ func startTrayBackground(trayCtx context.Context, adapter *trayAdapter, wd *watc
 	}
 	wd.Start(trayCtx)
 	adapter.spawn(adapter.runAutoUpdateLoop)
+	adapter.spawn(adapter.runPingRefreshLoop)
 }
 
 func openTrayLogger(cfg config, logPath string, loadErr error, stderr io.Writer) (*rotatingLog, func()) {

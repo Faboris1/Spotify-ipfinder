@@ -15,6 +15,58 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 )
 
+type scanProbeOutcome struct {
+	existing    []string
+	candidates  []string
+	localLoadOK bool
+	checks      []domains.DomainCheck
+	results     []probe.IPResult
+	early       *ScanSummary
+}
+
+func (s *Service) runScanProbes(ctx context.Context, reason string, cfg config.Config, notify bool) scanProbeOutcome {
+	candidates, existingIPs, localLoadOK := s.gatherCandidates(ctx, cfg)
+	if len(candidates) == 0 {
+		sum := s.finishFailedScan(reason, cfg, i18n.T("watchdog.msg_no_candidates"), notify)
+		return scanProbeOutcome{early: &sum}
+	}
+
+	alive, err := s.d.Prober.CheckStage1(ctx, candidates)
+	if err != nil {
+		sum := s.finishCancelledOrErr(ctx, err, len(candidates))
+		return scanProbeOutcome{early: &sum}
+	}
+	if err := ctx.Err(); err != nil {
+		sum := s.finishCancelledOrErr(ctx, err, len(candidates))
+		return scanProbeOutcome{early: &sum}
+	}
+	if len(alive) == 0 {
+		sum := s.finishFailedScan(reason, cfg, i18n.T("watchdog.msg_no_alive"), notify)
+		return scanProbeOutcome{early: &sum}
+	}
+
+	checks := domains.DefaultDomains(cfg.ExtraCDN)
+	if s.d.FetchRegionalDomains != nil {
+		checks = domains.MergeRegionalChecks(checks, s.d.FetchRegionalDomains(ctx, nil))
+	}
+	results, err := s.d.Prober.FullCheck(ctx, alive, checks)
+	if err != nil {
+		sum := s.finishCancelledOrErr(ctx, err, len(candidates))
+		return scanProbeOutcome{early: &sum}
+	}
+	if err := ctx.Err(); err != nil {
+		sum := s.finishCancelledOrErr(ctx, err, len(candidates))
+		return scanProbeOutcome{early: &sum}
+	}
+	return scanProbeOutcome{
+		existing:    existingIPs,
+		candidates:  candidates,
+		localLoadOK: localLoadOK,
+		checks:      checks,
+		results:     results,
+	}
+}
+
 // FullScanAndApply performs a single-flight candidate fetch, Stage 1 filter,
 // full domain probe, report persistence, and optional hosts application.
 func (s *Service) FullScanAndApply(ctx context.Context, reason string, allowUAC bool, notify bool) ScanSummary {
@@ -26,34 +78,97 @@ func (s *Service) FullScanAndApply(ctx context.Context, reason string, allowUAC 
 	cfg := s.beginScan(reason)
 	defer s.endScan()
 
-	candidates, existingIPs, localLoadOK := s.gatherCandidates(ctx, cfg)
-	if len(candidates) == 0 {
-		return s.finishFailedScan(reason, cfg, i18n.T("watchdog.msg_no_candidates"), notify)
+	out := s.runScanProbes(ctx, reason, cfg, notify)
+	if out.early != nil {
+		return *out.early
+	}
+	return s.processScanResults(ctx, reason, cfg, out.existing, out.candidates, out.localLoadOK, out.checks, out.results, allowUAC, notify)
+}
+
+// FullScanOnly discovers and persists working IPs without modifying hosts,
+// setting PendingApply, or restarting Spotify.
+func (s *Service) FullScanOnly(ctx context.Context, reason string) ScanSummary {
+	if !s.scanMu.TryLock() {
+		return ScanSummary{Busy: true, Message: i18n.T("watchdog.msg_busy_scan")}
+	}
+	defer s.scanMu.Unlock()
+
+	s.mu.Lock()
+	prevState, prevStatus := s.snap.State, s.snap.StatusText
+	s.mu.Unlock()
+
+	cfg := s.beginScan(reason)
+	defer s.endScan()
+
+	out := s.runScanProbes(ctx, reason, cfg, false)
+	if out.early != nil {
+		return *out.early
+	}
+	return s.finishDiscoverResults(reason, cfg, prevState, prevStatus, out)
+}
+
+func (s *Service) recordScanEntries(now time.Time, entries []storage.ResultEntry) {
+	s.mu.Lock()
+	s.scanGen++
+	s.snap.LastResults = cloneResults(entries)
+	s.lastPingRefreshAt = now
+	s.mu.Unlock()
+}
+
+func (s *Service) finishDiscoverResults(reason string, cfg config.Config, prevState State, prevStatus string, out scanProbeOutcome) ScanSummary {
+	now := s.d.Now()
+	entries, workingIPs, working := toResultEntries(out.results, cfg.MinPassedDomains)
+	s.persistScanOutputs(now, cfg, out.existing, workingIPs, out.localLoadOK, entries, len(out.checks))
+	s.recordScanEntries(now, entries)
+
+	summary := ScanSummary{Scanned: len(out.candidates), Working: len(working), Results: out.results}
+	if len(working) == 0 {
+		summary.Message = s.finishFailedScan(reason, cfg, i18n.T("watchdog.msg_no_working"), false).Message
+		return summary
 	}
 
-	alive, err := s.d.Prober.CheckStage1(ctx, candidates)
-	if err != nil {
-		return s.finishCancelledOrErr(ctx, err, len(candidates))
-	}
-	if err := ctx.Err(); err != nil {
-		return s.finishCancelledOrErr(ctx, err, len(candidates))
-	}
-	if len(alive) == 0 {
-		return s.finishFailedScan(reason, cfg, i18n.T("watchdog.msg_no_alive"), notify)
-	}
+	best := working[0]
+	bestMs := max(0, int(best.Latency.Round(time.Millisecond).Milliseconds()))
+	discoverMsg := i18n.Tf("watchdog.event_discover_done", len(working), best.IP, bestMs)
+	s.restoreAfterDiscover(prevState, prevStatus, discoverMsg)
 
-	checks := domains.DefaultDomains(cfg.ExtraCDN)
-	if s.d.FetchRegionalDomains != nil {
-		checks = domains.MergeRegionalChecks(checks, s.d.FetchRegionalDomains(ctx, nil))
+	summary.BestIP = best.IP
+	summary.BestPassed = best.PassedCount
+	summary.BestTotal = best.TotalDomains
+	summary.BestPing = best.Latency
+	summary.Message = discoverMsg
+	return summary
+}
+
+func (s *Service) restoreAfterDiscover(prevState State, prevStatus, discoverMsg string) {
+	s.mu.Lock()
+	switch prevState {
+	case StatePaused, StateNeedsApply, StateCooldown:
+		s.snap.State = prevState
+		s.snap.StatusText = prevStatus
+	default:
+		if s.snap.ActiveIP != "" {
+			s.snap.State = StateOK
+			if prevStatus != "" && !isScanningStatus(prevStatus) {
+				s.snap.StatusText = prevStatus
+			} else {
+				s.snap.StatusText = discoverMsg
+			}
+		} else {
+			s.snap.State = StateStarting
+			s.snap.StatusText = discoverMsg
+		}
 	}
-	results, err := s.d.Prober.FullCheck(ctx, alive, checks)
-	if err != nil {
-		return s.finishCancelledOrErr(ctx, err, len(candidates))
-	}
-	if err := ctx.Err(); err != nil {
-		return s.finishCancelledOrErr(ctx, err, len(candidates))
-	}
-	return s.processScanResults(ctx, reason, cfg, existingIPs, candidates, localLoadOK, checks, results, allowUAC, notify)
+	ev := s.appendEventLocked(eventOK, discoverMsg)
+	s.mu.Unlock()
+	s.dispatchEvent(ev)
+	s.emitUpdate()
+}
+
+func isScanningStatus(status string) bool {
+	return status == "" ||
+		status == i18n.For(i18n.LangRU, "watchdog.status_scanning") ||
+		status == i18n.For(i18n.LangEN, "watchdog.status_scanning")
 }
 
 func (s *Service) beginScan(reason string) config.Config {
@@ -102,9 +217,7 @@ func (s *Service) restoreFromScanningLocked() {
 		s.snap.StatusText = i18n.T("watchdog.status_pending")
 	default:
 		s.snap.State = StateError
-		if s.snap.StatusText == "" ||
-			s.snap.StatusText == i18n.For(i18n.LangRU, "watchdog.status_scanning") ||
-			s.snap.StatusText == i18n.For(i18n.LangEN, "watchdog.status_scanning") {
+		if isScanningStatus(s.snap.StatusText) {
 			s.snap.StatusText = i18n.T("watchdog.status_interrupted")
 		}
 	}
@@ -220,10 +333,7 @@ func (s *Service) processScanResults(
 	now := s.d.Now()
 	entries, workingIPs, working := toResultEntries(results, cfg.MinPassedDomains)
 	s.persistScanOutputs(now, cfg, existing, workingIPs, localLoadOK, entries, len(checks))
-
-	s.mu.Lock()
-	s.snap.LastResults = cloneResults(entries)
-	s.mu.Unlock()
+	s.recordScanEntries(now, entries)
 
 	summary := ScanSummary{Scanned: len(candidates), Working: len(working), Results: results}
 	if len(working) == 0 {

@@ -13,37 +13,42 @@ import (
 
 // Window hosts the native Win32 Spotify Encore Dark tray flyout.
 type Window struct {
-	hwnd               atomic.Uintptr
-	ownerHwnd          uintptr
-	prevFg             uintptr
-	state              *State
-	dpi                int
-	scale              float64
-	anchorX            int32
-	anchorY            int32
-	baseX              int32
-	baseY              int32
-	winW               int
-	winH               int
-	timerRunning       bool
-	timerMs            uint32
-	tracking           bool
-	confirmDepth       int
-	inReleaseCapture   bool
-	lastMouseX         float32
-	lastMouseY         float32
-	appliedAlpha       int
-	appliedX           int32
-	appliedY           int32
-	appliedW           int
-	appliedH           int
-	backbuf            *dibBuffer
-	hIconSm            uintptr
-	hIconBig           uintptr
-	iconDPI            int
-	lastTick           time.Time
-	lastDeactivateHide time.Time
-	closed             atomic.Bool
+	hwnd                    atomic.Uintptr
+	ownerHwnd               uintptr
+	prevFg                  uintptr
+	state                   *State
+	dpi                     int
+	scale                   float64
+	anchorX                 int32
+	anchorY                 int32
+	baseX                   int32
+	baseY                   int32
+	winW                    int
+	winH                    int
+	timerRunning            bool
+	timerMs                 uint32
+	clockTimerRunning       bool
+	clockTimerMs            uint32
+	lastClockText           string
+	serversPingTimerRunning bool
+	lastNotifiedServersTab  bool
+	tracking                bool
+	confirmDepth            int
+	inReleaseCapture        bool
+	lastMouseX              float32
+	lastMouseY              float32
+	appliedAlpha            int
+	appliedX                int32
+	appliedY                int32
+	appliedW                int
+	appliedH                int
+	backbuf                 *dibBuffer
+	hIconSm                 uintptr
+	hIconBig                uintptr
+	iconDPI                 int
+	lastTick                time.Time
+	lastDeactivateHide      time.Time
+	closed                  atomic.Bool
 }
 
 // New creates a hidden native Win32 flyout window wired to cb.
@@ -162,6 +167,7 @@ func (w *Window) Show(anchorX, anchorY int32) {
 	procSetForegroundWindow.Call(hwnd)
 	w.repaintNow()
 	w.stepTimer(0)
+	w.syncAuxTimers(w.lastTick)
 	if fn := w.state.CB.OnShown; fn != nil {
 		go func() {
 			defer func() { _ = recover() }()
@@ -191,7 +197,7 @@ func (w *Window) finishHide() {
 	w.state.Anim.ClearHideDone()
 	w.tracking = false
 	w.state.ResetInteraction()
-	w.syncTimer(false, 0)
+	w.stopAllTimers()
 	w.appliedAlpha = -1
 	w.appliedW, w.appliedH = 0, 0
 	w.freeBackbuf()
@@ -222,7 +228,7 @@ func (w *Window) Close() {
 	if w == nil || w.closed.Swap(true) {
 		return
 	}
-	w.syncTimer(false, 0)
+	w.stopAllTimers()
 	w.freeBackbuf()
 	if hwnd := w.hwnd.Swap(0); hwnd != 0 {
 		procSendMessageW.Call(hwnd, wmSetIcon, iconSmall, 0)
@@ -293,6 +299,87 @@ func (w *Window) syncTimer(needsMore bool, intervalMs uint32) {
 	}
 }
 
+func (w *Window) syncAuxTimers(now time.Time) {
+	w.syncClockTimer(now)
+	w.syncServersPingTimer()
+}
+
+func (w *Window) stopAllTimers() {
+	w.syncTimer(false, 0)
+	w.killClockTimer()
+	w.killServersPingTimer()
+	w.lastNotifiedServersTab = false
+}
+
+func (w *Window) syncClockTimer(now time.Time) {
+	hwnd := w.hwnd.Load()
+	if hwnd == 0 || w.closed.Load() || !w.state.Anim.Visible || w.state.Anim.Hiding {
+		w.killClockTimer()
+		return
+	}
+	delay, ok := w.state.NextCountdownDelay(now)
+	if !ok {
+		w.killClockTimer()
+		return
+	}
+	intervalMs := uint32(delay.Milliseconds())
+	if !w.clockTimerRunning || w.clockTimerMs != intervalMs {
+		if r, _, _ := procSetTimer.Call(hwnd, flyoutClockTimerID, uintptr(intervalMs), 0); r != 0 {
+			w.clockTimerRunning = true
+			w.clockTimerMs = intervalMs
+		}
+	}
+}
+
+func (w *Window) killClockTimer() {
+	if !w.clockTimerRunning {
+		return
+	}
+	if hwnd := w.hwnd.Load(); hwnd != 0 {
+		procKillTimer.Call(hwnd, flyoutClockTimerID)
+	}
+	w.clockTimerRunning = false
+	w.clockTimerMs = 0
+}
+
+func (w *Window) syncServersPingTimer() {
+	hwnd := w.hwnd.Load()
+	active := hwnd != 0 && !w.closed.Load() && w.state.Anim.Visible && !w.state.Anim.Hiding && w.state.ActiveTab == TabServers
+	if !active {
+		w.killServersPingTimer()
+		w.lastNotifiedServersTab = false
+		return
+	}
+	if !w.serversPingTimerRunning {
+		if r, _, _ := procSetTimer.Call(hwnd, flyoutServersPingTimerID, uintptr(ServersPingIntervalMs), 0); r != 0 {
+			w.serversPingTimerRunning = true
+		}
+	}
+	if !w.lastNotifiedServersTab {
+		w.lastNotifiedServersTab = true
+		w.notifyServersShown()
+	}
+}
+
+func (w *Window) killServersPingTimer() {
+	if !w.serversPingTimerRunning {
+		return
+	}
+	if hwnd := w.hwnd.Load(); hwnd != 0 {
+		procKillTimer.Call(hwnd, flyoutServersPingTimerID)
+	}
+	w.serversPingTimerRunning = false
+}
+
+func (w *Window) notifyServersShown() {
+	if fn := w.state.CB.OnServersShown; fn != nil {
+		go func() {
+			defer func() { _ = recover() }()
+			fn()
+		}()
+	}
+}
+
 func (w *Window) stepTimer(dtSec float64) {
 	busy := w.state.Snap.State == "scanning" || isUpdateBusy(w.state.Snap.UpdateState)
 	needsMore, intervalMs := w.state.Anim.Advance(dtSec, busy)
@@ -326,6 +413,7 @@ func (w *Window) handleRefresh() {
 	}
 	if vis, _, _ := procIsWindowVisible.Call(hwnd); vis != 0 {
 		w.stepTimer(0)
+		w.syncAuxTimers(time.Now())
 		w.repaintNow()
 		return
 	}
@@ -398,7 +486,7 @@ func (w *Window) handleLifecycleMsg(msg uint32, wParam, _ uintptr) (bool, uintpt
 		return true, 0
 	case wmDestroy:
 		w.closed.Store(true)
-		w.syncTimer(false, 0)
+		w.stopAllTimers()
 		w.freeBackbuf()
 		w.destroyWindowIcons()
 		if hwnd := w.hwnd.Swap(0); hwnd != 0 {
@@ -438,7 +526,9 @@ func (w *Window) handlePaint() {
 	hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 	if hdc != 0 {
 		if buf, err := w.ensureBackbuf(); err == nil {
-			if paintStateToDC(buf.hdcMem, w.scale, w.state, time.Now()) == nil {
+			now := time.Now()
+			w.lastClockText = w.state.FormatNextCheck(now)
+			if paintStateToDC(buf.hdcMem, w.scale, w.state, now) == nil {
 				procBitBlt.Call(hdc, 0, 0, uintptr(w.winW), uintptr(w.winH), buf.hdcMem, 0, 0, srcCopy)
 			}
 		}
@@ -447,19 +537,32 @@ func (w *Window) handlePaint() {
 }
 
 func (w *Window) handleTimerTick(wParam uintptr) {
-	if wParam != flyoutAnimTimerID {
-		return
+	switch wParam {
+	case flyoutAnimTimerID:
+		now := time.Now()
+		dt := now.Sub(w.lastTick).Seconds()
+		w.lastTick = now
+		if dt < 0.001 {
+			dt = 0.001
+		} else if dt > 0.050 {
+			dt = 0.050
+		}
+		w.stepTimer(dt)
+		w.repaintNow()
+	case flyoutClockTimerID:
+		now := time.Now()
+		w.syncClockTimer(now)
+		if cur := w.state.FormatNextCheck(now); cur != w.lastClockText {
+			w.lastClockText = cur
+			w.repaintNow()
+		}
+	case flyoutServersPingTimerID:
+		if w.state.Anim.Visible && !w.state.Anim.Hiding && !w.closed.Load() && w.state.ActiveTab == TabServers {
+			w.notifyServersShown()
+		} else {
+			w.syncServersPingTimer()
+		}
 	}
-	now := time.Now()
-	dt := now.Sub(w.lastTick).Seconds()
-	w.lastTick = now
-	if dt < 0.001 {
-		dt = 0.001
-	} else if dt > 0.050 {
-		dt = 0.050
-	}
-	w.stepTimer(dt)
-	w.repaintNow()
 }
 
 func (w *Window) handleMouse(msg uint32, wParam, lParam uintptr) uintptr {
@@ -543,5 +646,6 @@ func (w *Window) kickAnimation() {
 	}
 	w.lastTick = time.Now()
 	w.stepTimer(0)
+	w.syncAuxTimers(w.lastTick)
 	w.repaintNow()
 }

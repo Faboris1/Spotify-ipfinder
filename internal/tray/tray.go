@@ -316,7 +316,11 @@ func formatChoiceLabel(c IPChoice, isBest bool) string {
 	if isBest {
 		b.WriteString("🏆 ")
 	}
-	b.WriteString(i18n.Tf("tray.choice_label", c.IP, c.Passed, c.Total, c.PingMs))
+	if c.PingMs <= 0 {
+		b.WriteString(i18n.Tf("tray.choice_label_no_ping", c.IP, c.Passed, c.Total))
+	} else {
+		b.WriteString(i18n.Tf("tray.choice_label", c.IP, c.Passed, c.Total, c.PingMs))
+	}
 	if c.HasCovers {
 		b.WriteString(" ✅")
 	}

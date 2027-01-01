@@ -905,3 +905,143 @@ func TestGeoBlockEmptyGzipAndLocationShortCircuit(t *testing.T) {
 		}
 	})
 }
+
+func TestMeasurePings(t *testing.T) {
+	t.Run("empty input returns nil", func(t *testing.T) {
+		p := New(Options{})
+		if got := p.MeasurePings(context.Background(), nil); got != nil {
+			t.Fatalf("MeasurePings(nil) = %v; want nil", got)
+		}
+	})
+
+	t.Run("healthy deduplicated and skips non-public", func(t *testing.T) {
+		var hits atomic.Int64
+		srv := newLocalTLSServerWithCert(t, []string{"open.spotify.com"}, func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>Spotify</html>"))
+		})
+		ip, port := serverHostPort(t, srv)
+		p := New(Options{
+			Port:           port,
+			Timeout:        2 * time.Second,
+			Concurrency:    4,
+			RootCAs:        testCertPool(t, srv),
+			AllowNonPublic: true,
+		})
+		got := p.MeasurePings(context.Background(), []string{ip, ip, "invalid", " " + ip + " "})
+		if len(got) != 1 || got[ip] <= 0 {
+			t.Fatalf("MeasurePings = %v; want single positive entry for %s", got, ip)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("hits = %d; want 1 after deduplication", hits.Load())
+		}
+	})
+
+	t.Run("skips disallowed non-public IPs", func(t *testing.T) {
+		var hits atomic.Int64
+		srv := newLocalTLSServerWithCert(t, []string{"open.spotify.com"}, func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		ip, port := serverHostPort(t, srv)
+		p := New(Options{
+			Port:        port,
+			Timeout:     time.Second,
+			Concurrency: 2,
+			RootCAs:     testCertPool(t, srv),
+		})
+		got := p.MeasurePings(context.Background(), []string{ip, "10.0.0.1", "169.254.169.254", "::1", "not-an-ip"})
+		if got != nil {
+			t.Fatalf("MeasurePings = %v; want nil for disallowed/invalid IPs", got)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("hits = %d; want 0", hits.Load())
+		}
+	})
+
+	t.Run("omits 500 and geoblocked responses", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{"500", http.StatusInternalServerError, "err"},
+			{"geoblock", http.StatusOK, "not available in your country"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newLocalTLSServerWithCert(t, []string{"open.spotify.com"}, func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				})
+				ip, port := serverHostPort(t, srv)
+				p := New(Options{
+					Port:           port,
+					Timeout:        2 * time.Second,
+					Concurrency:    2,
+					RootCAs:        testCertPool(t, srv),
+					AllowNonPublic: true,
+				})
+				if got := p.MeasurePings(context.Background(), []string{ip}); got != nil {
+					t.Fatalf("MeasurePings(%s) = %v; want nil", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("context cancelled returns nil before results", func(t *testing.T) {
+		srv := newLocalTLSServerWithCert(t, []string{"open.spotify.com"}, func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		})
+		ip, port := serverHostPort(t, srv)
+		p := New(Options{
+			Port:           port,
+			Timeout:        5 * time.Second,
+			Concurrency:    2,
+			RootCAs:        testCertPool(t, srv),
+			AllowNonPublic: true,
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if got := p.MeasurePings(ctx, []string{ip}); got != nil {
+			t.Fatalf("MeasurePings(canceled) = %v; want nil", got)
+		}
+	})
+
+	t.Run("mid-run cancellation returns nil when no probes succeeded", func(t *testing.T) {
+		started := make(chan struct{})
+		var once sync.Once
+		srv := newLocalTLSServerWithCert(t, []string{"open.spotify.com"}, func(w http.ResponseWriter, r *http.Request) {
+			once.Do(func() { close(started) })
+			<-r.Context().Done()
+		})
+		ip, port := serverHostPort(t, srv)
+		p := New(Options{
+			Port:           port,
+			Timeout:        5 * time.Second,
+			Concurrency:    1,
+			RootCAs:        testCertPool(t, srv),
+			AllowNonPublic: true,
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan map[string]time.Duration, 1)
+		go func() {
+			done <- p.MeasurePings(ctx, []string{ip})
+		}()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for probe")
+		}
+		cancel()
+		select {
+		case got := <-done:
+			if got != nil {
+				t.Fatalf("MeasurePings(mid-cancel) = %v; want nil", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for MeasurePings exit")
+		}
+	})
+}

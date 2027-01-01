@@ -167,8 +167,10 @@ var lucideIconSpecs = [lucideIconCount]svgIconSpec{
 }
 
 var (
-	lucideCacheOnce sync.Once
-	lucideCache     [lucideIconCount][]svgCmd
+	lucideCacheOnce       sync.Once
+	lucideCache           [lucideIconCount][]svgCmd
+	lucideRadioLayersOnce sync.Once
+	lucideRadioLayers     [3][]svgCmd
 )
 
 // lucideIconCommands returns the cached precompiled command slice for id,
@@ -185,6 +187,39 @@ func lucideIconCommands(id lucideIconID) []svgCmd {
 		}
 	})
 	return lucideCache[id]
+}
+
+// lucideRadioLayerCommands returns precompiled command slices for the 3
+// concentric lucideRadio layers: [0] center dot, [1] inner arcs, [2] outer arcs.
+func lucideRadioLayerCommands() [3][]svgCmd {
+	lucideRadioLayersOnce.Do(func() {
+		specs := [3]svgIconSpec{
+			{
+				name:    "radio-dot",
+				circles: []svgCircle{{12, 12, 2}},
+			},
+			{
+				name: "radio-inner",
+				paths: []string{
+					"M16.247 7.761a6 6 0 0 1 0 8.478",
+					"M7.753 16.239a6 6 0 0 1 0-8.478",
+				},
+			},
+			{
+				name: "radio-outer",
+				paths: []string{
+					"M19.075 4.933a10 10 0 0 1 0 14.134",
+					"M4.925 19.067a10 10 0 0 1 0-14.134",
+				},
+			},
+		}
+		for i := range specs {
+			if cmds, err := compileSVGIcon(specs[i]); err == nil {
+				lucideRadioLayers[i] = cmds
+			}
+		}
+	})
+	return lucideRadioLayers
 }
 
 func drawLucideIcon(gp *gpGraphics, id lucideIconID, cx, cy, size float32, argb uint32) {

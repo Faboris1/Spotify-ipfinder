@@ -1,6 +1,7 @@
 package flyout
 
 import (
+	"math"
 	"time"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
@@ -37,6 +38,7 @@ const (
 	ControlOpenLog
 
 	ControlServersEmptyCTA
+	ControlServersRescan
 
 	ControlToggleWatchdog
 	ControlTogglePause
@@ -140,7 +142,9 @@ type Snapshot struct {
 type Callbacks struct {
 	Snapshot            func() Snapshot
 	OnShown             func()
+	OnServersShown      func()
 	ScanNow             func()
+	ScanOnly            func()
 	LightCheck          func()
 	ApplyPending        func()
 	PickIP              func(ip string)
@@ -386,7 +390,7 @@ func (s *State) FormatNextCheck(now time.Time) string {
 	if rem <= 0 {
 		return i18n.T("flyout.hero.next_now")
 	}
-	secs := int(rem.Round(time.Second).Seconds())
+	secs := int(math.Ceil(rem.Seconds()))
 	if secs < 60 {
 		return i18n.Tf("flyout.hero.next_sec", secs)
 	}
@@ -396,4 +400,30 @@ func (s *State) FormatNextCheck(now time.Time) string {
 		return i18n.Tf("flyout.hero.next_min", mins)
 	}
 	return i18n.Tf("flyout.hero.next_min_sec", mins, rest)
+}
+
+// NextCountdownDelay returns the delay until the next 1-second boundary for the
+// Overview countdown clock, or (0, false) when the countdown timer should stop.
+func (s *State) NextCountdownDelay(now time.Time) (time.Duration, bool) {
+	if s.ActiveTab != TabOverview || s.Snap.ManualPaused || s.Snap.NextCheckAt.IsZero() {
+		return 0, false
+	}
+	if s.Snap.Failures > 0 && s.Snap.FailThreshold > 0 {
+		return 0, false
+	}
+	rem := s.Snap.NextCheckAt.Sub(now)
+	if rem <= 0 {
+		return 0, false
+	}
+	d := rem % time.Second
+	if d == 0 {
+		d = time.Second
+	}
+	d += 20 * time.Millisecond
+	if d < 50*time.Millisecond {
+		d = 50 * time.Millisecond
+	} else if d > 1050*time.Millisecond {
+		d = 1050 * time.Millisecond
+	}
+	return d, true
 }

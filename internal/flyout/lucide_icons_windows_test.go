@@ -540,3 +540,34 @@ func TestLucideLicenseFileCleanLF(t *testing.T) {
 		t.Fatal("LICENSE-Lucide.txt missing expected ISC/Lucide header")
 	}
 }
+
+func TestLucideRadioLayersZeroAllocAndIntact(t *testing.T) {
+	if len(lucideIconSpecs[lucideRadio].paths) != 4 || len(lucideIconSpecs[lucideRadio].circles) != 1 {
+		t.Fatalf("lucideIconSpecs[lucideRadio] modified unexpectedly: %+v", lucideIconSpecs[lucideRadio])
+	}
+	l1 := lucideRadioLayerCommands()
+	l2 := lucideRadioLayerCommands()
+	for i := 0; i < 3; i++ {
+		if len(l1[i]) == 0 {
+			t.Fatalf("radio layer %d compiled empty", i)
+		}
+		if &l1[i][0] != &l2[i][0] {
+			t.Fatalf("radio layer %d cache returned distinct slice backing", i)
+		}
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = lucideRadioLayerCommands()
+	})
+	if allocs != 0 {
+		t.Fatalf("lucideRadioLayerCommands allocated %.1f times per run, want 0", allocs)
+	}
+	// Verify animated scanning radar renders without filling the interior dot gap.
+	buf := renderLucideTestDIB(t, 64, func(gp *gpGraphics) {
+		drawIconSignalScanning(gp, 32, 32, 48, 0.25, false)
+	})
+	_, _, _, a := buf.bgraAt(32, 32)
+	if a != 0 {
+		t.Fatalf("scanning radar center (32,32) must stay hollow, got alpha=%d", a)
+	}
+	drawIconSignalScanning(nil, 32, 32, 48, 0.25, false)
+}

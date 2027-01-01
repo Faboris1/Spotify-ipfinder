@@ -544,3 +544,24 @@ func TestStateSnapshotV220FieldsAndRunOptions(t *testing.T) {
 		t.Fatalf("unexpected RunOptions: %+v", opts)
 	}
 }
+
+func TestFormatChoiceLabelNoPing(t *testing.T) {
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
+	for _, lang := range []i18n.Lang{i18n.LangEN, i18n.LangRU} {
+		i18n.Set(lang)
+		gotZero := formatChoiceLabel(IPChoice{IP: "198.51.100.5", Passed: 10, Total: 12, PingMs: 0, Working: true}, true)
+		wantZero := "🏆 198.51.100.5 — 10/12, —"
+		if gotZero != wantZero {
+			t.Errorf("%s PingMs=0: got %q, want %q", lang, gotZero, wantZero)
+		}
+		gotNeg := formatChoiceLabel(IPChoice{IP: "198.51.100.6", Passed: 9, Total: 12, PingMs: -3, Working: true, HasCovers: true}, false)
+		wantNeg := "198.51.100.6 — 9/12, — ✅"
+		if gotNeg != wantNeg {
+			t.Errorf("%s PingMs=-3: got %q, want %q", lang, gotNeg, wantNeg)
+		}
+		gotPos := formatChoiceLabel(IPChoice{IP: "198.51.100.7", Passed: 11, Total: 12, PingMs: 42, Working: true}, false)
+		if strings.Contains(gotPos, ", —") || !strings.Contains(gotPos, "42") {
+			t.Errorf("%s PingMs=42: unexpected label %q", lang, gotPos)
+		}
+	}
+}

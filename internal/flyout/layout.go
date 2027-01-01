@@ -91,6 +91,8 @@ type Layout struct {
 	ActivityRowCount  int
 
 	ServersHeader    Rect
+	ServersRescanBtn Rect
+	ServersRescanHit Rect
 	ServersViewport  Rect
 	ServersRows      []ServerRowLayout
 	ScrollbarTrack   Rect
@@ -266,6 +268,10 @@ func layoutServers(l *Layout, snap Snapshot, scrollY float32) {
 		l.Hits = append(l.Hits, HitTarget{ID: ControlServersEmptyCTA, Rect: l.ServersEmptyCTA, VisualRect: l.ServersEmptyCTA, ServerIndex: -1})
 		return
 	}
+
+	l.ServersRescanBtn = Rect{366, 102, 24, 24}
+	l.ServersRescanHit = Rect{362, 98, 32, 32}
+	l.Hits = append(l.Hits, HitTarget{ID: ControlServersRescan, Rect: l.ServersRescanHit, VisualRect: l.ServersRescanBtn, ServerIndex: -1})
 
 	totalH := float32(len(working)) * ServerRowHeight
 	if totalH > ServerListHeight {

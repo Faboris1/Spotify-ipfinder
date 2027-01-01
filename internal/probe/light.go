@@ -184,3 +184,65 @@ func httpResponds(ctx context.Context, client *http.Client, rawURL string) bool 
 	_ = resp.Body.Close()
 	return resp.StatusCode > 0
 }
+
+// MeasurePings probes each unique allowed IP once against open.spotify.com and
+// returns TCP connect RTTs for healthy responses only.
+func (p *Prober) MeasurePings(ctx context.Context, ips []string) map[string]time.Duration {
+	if len(ips) == 0 || ctx.Err() != nil {
+		return nil
+	}
+	valid := p.dedupeAllowedIPs(ips)
+	if len(valid) == 0 {
+		return nil
+	}
+	jobs := makeIndexJobs(len(valid))
+	rtts := make([]time.Duration, len(valid))
+	var wg sync.WaitGroup
+	for range min(p.opts.Concurrency, len(valid)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if ok, rtt := p.probeDomain(ctx, valid[idx], stage1Check); ok && rtt > 0 {
+					rtts[idx] = rtt
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return collectPingMap(valid, rtts)
+}
+
+func (p *Prober) dedupeAllowedIPs(ips []string) []string {
+	seen := make(map[string]struct{}, len(ips))
+	valid := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		canonical, ok := p.isAllowedIP(ip)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		valid = append(valid, canonical)
+	}
+	return valid
+}
+
+func collectPingMap(ips []string, rtts []time.Duration) map[string]time.Duration {
+	var out map[string]time.Duration
+	for i, rtt := range rtts {
+		if rtt <= 0 {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]time.Duration)
+		}
+		out[ips[i]] = rtt
+	}
+	return out
+}

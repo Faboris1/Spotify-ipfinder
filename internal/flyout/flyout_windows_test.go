@@ -1856,3 +1856,248 @@ func TestOpticalCenteringAndOverviewHarmony(t *testing.T) {
 		}
 	}
 }
+
+func renderServersEmptyScanFrame(t *testing.T, eqTime float64, reduced bool) *image.RGBA {
+	t.Helper()
+	buf, err := newDIBBuffer(int(LogicalWidth), int(LogicalHeight))
+	if err != nil {
+		t.Fatalf("newDIBBuffer: %v", err)
+	}
+	defer buf.close()
+	s := NewState(Callbacks{})
+	snap := Snapshot{State: "scanning", Lang: "EN", Version: "2.3.6"}
+	s.SyncSnapshot(snap)
+	s.SetTab(TabServers)
+	lay := s.Layout()
+	s.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, 0, true)
+	s.SetReducedMotion(reduced)
+	s.Anim.EQTime = eqTime
+	if err := paintStateToDC(buf.hdcMem, 1.0, s, time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("paintStateToDC: %v", err)
+	}
+	return buf.toRGBA()
+}
+
+func countGreenPixels(img *image.RGBA, r Rect) int {
+	n := 0
+	for y := int(r.Y); y < int(r.Y+r.H); y++ {
+		for x := int(r.X); x < int(r.X+r.W); x++ {
+			c := img.RGBAAt(x, y)
+			if c.G >= 120 && int(c.G) > int(c.R)+30 && int(c.G) > int(c.B)+20 {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func TestServersEmptyScanningRadarAnimation(t *testing.T) {
+	// Verify cumulative lifecycle weights: build-up -> hold -> unified fade-out -> pause.
+	if w0, w1, w2 := radarCumulativeWeight(0.15, 0.00, 0.18), radarCumulativeWeight(0.15, 0.20, 0.38), radarCumulativeWeight(0.15, 0.40, 0.58); !(w0 > 0.8 && w1 == 0.0 && w2 == 0.0) {
+		t.Fatalf("phase 0.15 weights = (%.3f, %.3f, %.3f), want (>0.8, 0, 0)", w0, w1, w2)
+	}
+	if w0, w1, w2 := radarCumulativeWeight(0.36, 0.00, 0.18), radarCumulativeWeight(0.36, 0.20, 0.38), radarCumulativeWeight(0.36, 0.40, 0.58); !(w0 == 1.0 && w1 > 0.8 && w2 == 0.0) {
+		t.Fatalf("phase 0.36 weights = (%.3f, %.3f, %.3f), want (1.0, >0.8, 0)", w0, w1, w2)
+	}
+	if w0, w1, w2 := radarCumulativeWeight(0.62, 0.00, 0.18), radarCumulativeWeight(0.62, 0.20, 0.38), radarCumulativeWeight(0.62, 0.40, 0.58); !(w0 == 1.0 && w1 == 1.0 && w2 == 1.0) {
+		t.Fatalf("phase 0.62 weights = (%.3f, %.3f, %.3f), want (1.0, 1.0, 1.0)", w0, w1, w2)
+	}
+	if w0, w1, w2 := radarCumulativeWeight(0.95, 0.00, 0.18), radarCumulativeWeight(0.95, 0.20, 0.38), radarCumulativeWeight(0.95, 0.40, 0.58); !(w0 == 0.0 && w1 == 0.0 && w2 == 0.0) {
+		t.Fatalf("phase 0.95 weights = (%.3f, %.3f, %.3f), want (0, 0, 0)", w0, w1, w2)
+	}
+
+	i18n.Set(i18n.LangEN)
+	radarBox := Rect{150, 164, 100, 100}
+
+	f0 := renderServersEmptyScanFrame(t, 0.25, false) // center dot lit
+	f1 := renderServersEmptyScanFrame(t, 0.58, false) // center + inner lit
+	f2 := renderServersEmptyScanFrame(t, 1.00, false) // all 3 lit
+	f3 := renderServersEmptyScanFrame(t, 1.52, false) // all faded out
+	g0, g1, g2, g3 := countGreenPixels(f0, radarBox), countGreenPixels(f1, radarBox), countGreenPixels(f2, radarBox), countGreenPixels(f3, radarBox)
+	if g0 < 5 {
+		t.Fatalf("expected center emerald pixels at eqTime=0.25, got %d", g0)
+	}
+	if !(g0 < g1 && g1 < g2) {
+		t.Fatalf("expected cumulative green pixel growth across 0.25/0.58/1.00, got (%d, %d, %d)", g0, g1, g2)
+	}
+	if g3 != 0 {
+		t.Fatalf("expected zero green pixels during fade-out pause at eqTime=1.52, got %d", g3)
+	}
+	if d01 := countRectPixelDiffs(f0, f1, radarBox); d01 < 20 {
+		t.Fatalf("expected animated radar diff between 0.25 and 0.58, got %d", d01)
+	}
+	if d12 := countRectPixelDiffs(f1, f2, radarBox); d12 < 20 {
+		t.Fatalf("expected animated radar diff between 0.58 and 1.00, got %d", d12)
+	}
+
+	// Negative eqTime must wrap cleanly without panicking or disappearing.
+	fNeg := renderServersEmptyScanFrame(t, -0.60, false) // wraps to phase=0.625 (all 3 lit)
+	if countGreenPixels(fNeg, radarBox) < 20 {
+		t.Fatalf("expected emerald radar pixels for negative eqTime")
+	}
+
+	// Verify NO outer green circular ripple ring is drawn above/below the hollow center dot
+	// (lucideRadio arcs only occupy the left/right quadrants; vertical rays stay pure canvas).
+	for _, eq := range []float64{0.25, 0.58, 1.00} {
+		fr := renderServersEmptyScanFrame(t, eq, false)
+		for y := 176; y <= 204; y++ {
+			assertPixelClose(t, fr, 200, y, ColorBgCanvas, 2, "no outer radar ripple above center")
+		}
+		for y := 224; y <= 252; y++ {
+			assertPixelClose(t, fr, 200, y, ColorBgCanvas, 2, "no outer radar ripple below center")
+		}
+	}
+
+	// Busy CTA pill uses ColorBgActiveTint instead of bright green.
+	assertPixelClose(t, f0, 120, 375, ColorBgActiveTint, 6, "scanning empty CTA tint")
+
+	// ReducedMotion renders static green lucideRadio regardless of eqTime.
+	rm0 := renderServersEmptyScanFrame(t, 0.0, true)
+	rm1 := renderServersEmptyScanFrame(t, 0.35, true)
+	if countGreenPixels(rm0, radarBox) < 20 {
+		t.Fatalf("expected static green lucideRadio under ReducedMotion")
+	}
+	if d := countRectPixelDiffs(rm0, rm1, radarBox); d != 0 {
+		t.Fatalf("expected zero radar diff under ReducedMotion, got %d", d)
+	}
+}
+
+func TestOverviewCountdownTimerAndServersPingTimer(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	i18n.Set(i18n.LangEN)
+	now := time.Now()
+	snap := sampleRichSnapshot()
+	snap.NextCheckAt = now.Add(45 * time.Second)
+	snap.Servers[0].PingMs = 0
+
+	serversShown := make(chan struct{}, 8)
+	w, err := New(0, Callbacks{
+		Snapshot:       func() Snapshot { return snap },
+		OnServersShown: func() { serversShown <- struct{}{} },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+
+	// Show on Overview with ReducedMotion=true: clock timer MUST still run.
+	w.Show(1600, 1000)
+	w.state.SetReducedMotion(true)
+	w.syncClockTimer(time.Now())
+	if !w.clockTimerRunning {
+		t.Fatal("expected flyoutClockTimerID running on Overview even under ReducedMotion=true")
+	}
+	if w.serversPingTimerRunning {
+		t.Fatal("expected flyoutServersPingTimerID stopped on Overview")
+	}
+	select {
+	case <-serversShown:
+		t.Fatal("OnServersShown must not fire while on Overview")
+	default:
+	}
+
+	// Clock timer tick updates lastClockText without error.
+	w.lastClockText = "stale"
+	w.handleTimerTick(flyoutClockTimerID)
+	if w.lastClockText == "stale" {
+		t.Fatal("expected flyoutClockTimerID tick to refresh lastClockText")
+	}
+
+	// Switching to TabServers stops clock timer, starts 30s ping timer, and fires OnServersShown.
+	w.handleMessage(wmKeyDown, '2', 0)
+	if w.clockTimerRunning {
+		t.Fatal("expected clock timer stopped on TabServers")
+	}
+	if !w.serversPingTimerRunning {
+		t.Fatal("expected flyoutServersPingTimerID running on TabServers")
+	}
+	select {
+	case <-serversShown:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnServersShown did not fire after switching to TabServers")
+	}
+
+	// Timer tick on TabServers fires OnServersShown again.
+	w.handleTimerTick(flyoutServersPingTimerID)
+	select {
+	case <-serversShown:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnServersShown did not fire on flyoutServersPingTimerID tick")
+	}
+
+	// Switching back to TabOverview stops ping timer and restarts clock timer.
+	w.handleMessage(wmKeyDown, '1', 0)
+	if w.serversPingTimerRunning {
+		t.Fatal("expected ping timer stopped after leaving TabServers")
+	}
+	if !w.clockTimerRunning {
+		t.Fatal("expected clock timer restarted on TabOverview")
+	}
+
+	// Hide kills both timers.
+	w.finishHide()
+	if w.clockTimerRunning || w.serversPingTimerRunning {
+		t.Fatalf("finishHide left timers running: clock=%v ping=%v", w.clockTimerRunning, w.serversPingTimerRunning)
+	}
+
+	// Render "—" fallback when PingMs==0, plus rescan button hover & scanning states.
+	buf, err := newDIBBuffer(int(LogicalWidth), int(LogicalHeight))
+	if err != nil {
+		t.Fatalf("newDIBBuffer: %v", err)
+	}
+	defer buf.close()
+	s := NewState(Callbacks{})
+	s.SyncSnapshot(snap)
+	s.SetTab(TabServers)
+	lay := s.Layout()
+	s.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, 0, true)
+	if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
+		t.Fatalf("paint servers rest: %v", err)
+	}
+	restImg := buf.toRGBA()
+	c4 := lay.ServersRows[0].ColPing
+	if sp, ok := measureInkSpan(restImg, int(c4.X), int(c4.Y+4), int(c4.X+c4.W-4), int(c4.Y+c4.H-4), ColorBgActiveTint, 20); !ok || sp.maxX <= sp.minX {
+		t.Fatalf("expected '—' ping fallback ink in row 0 ColPing, got span=%+v ok=%v", sp, ok)
+	}
+
+	s.Hovered = ControlServersRescan
+	s.Anim.HoverTweens[ControlServersRescan] = &Tween{Current: 1, Target: 1}
+	if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
+		t.Fatalf("paint rescan hover: %v", err)
+	}
+	hoverImg := buf.toRGBA()
+	if d := countRectPixelDiffs(restImg, hoverImg, lay.ServersRescanBtn); d < 10 {
+		t.Fatalf("expected rescan icon hover brightening diff, got %d", d)
+	}
+	// Verify NO gray hover box fill inside ServersRescanBtn corners (remains ColorBgCanvas).
+	btn := lay.ServersRescanBtn
+	for _, pt := range [4][2]int{
+		{int(btn.X + 2), int(btn.Y + 2)},
+		{int(btn.X + btn.W - 3), int(btn.Y + 2)},
+		{int(btn.X + 2), int(btn.Y + btn.H - 3)},
+		{int(btn.X + btn.W - 3), int(btn.Y + btn.H - 3)},
+	} {
+		assertPixelClose(t, hoverImg, pt[0], pt[1], ColorBgCanvas, 1, "rescan hover corner must stay canvas")
+	}
+	var restSum, hoverSum int
+	for y := int(btn.Y); y < int(btn.Y+btn.H); y++ {
+		for x := int(btn.X); x < int(btn.X+btn.W); x++ {
+			rc := restImg.RGBAAt(x, y)
+			hc := hoverImg.RGBAAt(x, y)
+			restSum += int(rc.R) + int(rc.G) + int(rc.B)
+			hoverSum += int(hc.R) + int(hc.G) + int(hc.B)
+		}
+	}
+	if hoverSum <= restSum {
+		t.Fatalf("expected rescan icon to brighten on hover: restSum=%d hoverSum=%d", restSum, hoverSum)
+	}
+	s.Snap.State = "scanning"
+	if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
+		t.Fatalf("paint rescan scanning: %v", err)
+	}
+	if countGreenPixels(buf.toRGBA(), lay.ServersRescanBtn) < 5 {
+		t.Fatal("expected green EQ icon in rescan button while scanning")
+	}
+}

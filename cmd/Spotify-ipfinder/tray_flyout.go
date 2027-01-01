@@ -85,7 +85,9 @@ func buildFlyoutCallbacks(a *trayAdapter) flyout.Callbacks {
 	return flyout.Callbacks{
 		Snapshot:            func() flyout.Snapshot { return mapTrayToFlyout(a.Snapshot()) },
 		OnShown:             a.onFlyoutShown,
+		OnServersShown:      a.OnServersShown,
 		ScanNow:             a.ScanNow,
+		ScanOnly:            a.ScanOnly,
 		LightCheck:          a.LightCheck,
 		ApplyPending:        a.ApplyPending,
 		PickIP:              a.PickIP,

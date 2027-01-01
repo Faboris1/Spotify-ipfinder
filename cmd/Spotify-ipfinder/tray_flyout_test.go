@@ -304,7 +304,7 @@ func TestBuildFlyoutCallbacksAndFactory(t *testing.T) {
 	a := &trayAdapter{ctx: ctx, cancel: cancel, cfg: cfg, svc: svc, d: d}
 
 	cb := buildFlyoutCallbacks(a)
-	if cb.Snapshot == nil || cb.OnShown == nil || cb.ScanNow == nil || cb.LightCheck == nil || cb.ApplyPending == nil ||
+	if cb.Snapshot == nil || cb.OnShown == nil || cb.OnServersShown == nil || cb.ScanNow == nil || cb.ScanOnly == nil || cb.LightCheck == nil || cb.ApplyPending == nil ||
 		cb.PickIP == nil || cb.ToggleWatchdog == nil || cb.TogglePause == nil ||
 		cb.ToggleAutoRestart == nil || cb.ToggleNotifications == nil || cb.ToggleAutoUpdate == nil ||
 		cb.RestartSpotify == nil || cb.RemoveHosts == nil || cb.RestoreHosts == nil ||

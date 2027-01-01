@@ -355,8 +355,17 @@ func TestRubikAllLabelsFitLayoutRects(t *testing.T) {
 	emptySnap := snap
 	emptySnap.Servers = nil
 	layOv := ComputeLayout(snap, TabOverview, 0)
+	laySrv := ComputeLayout(snap, TabServers, 0)
 	laySrvEmpty := ComputeLayout(emptySnap, TabServers, 0)
 	laySet := ComputeLayout(snap, TabSettings, 0)
+
+	if laySrv.ServersRescanBtn.W <= 0 || laySrv.ServersRescanBtn.H <= 0 {
+		t.Fatalf("populated Servers tab ServersRescanBtn must have non-zero bounds, got %+v", laySrv.ServersRescanBtn)
+	}
+	colRightEdge := laySrv.ServersHeader.X + laySrv.ServersHeader.W - 22
+	if colRightEdge > laySrv.ServersRescanBtn.X {
+		t.Fatalf("Servers columns right edge %.1f collides with ServersRescanBtn.X %.1f", colRightEdge, laySrv.ServersRescanBtn.X)
+	}
 
 	type labelCheck struct {
 		name      string
@@ -391,6 +400,9 @@ func TestRubikAllLabelsFitLayoutRects(t *testing.T) {
 			{"quick_fail", i18n.T("flyout.quick.fail"), FontSizeBody, 700, layOv.QuickCheckBtn.W, 20},
 			{"restart_spotify", i18n.T("flyout.btn.restart_spotify"), FontSizeBody, 600, layOv.RestartSpotifyBtn.W, 20},
 			{"activity_open_log", i18n.T("flyout.activity.open_log"), FontSizeTimestamp, 600, layOv.ActivityOpenLog.W - 16, 15},
+			{"servers_columns", i18n.T("flyout.servers.columns"), FontSizeTimestamp, 400, laySrv.ServersHeader.W - 200 - 22, 0},
+			{"servers_scanning_title", i18n.T("flyout.servers.scanning_title"), FontSizeBrandTitle, 700, 336, 0},
+			{"servers_scanning_hint", i18n.T("flyout.servers.scanning_hint"), FontSizeBody, 400, 304 * 2, 0},
 			{"servers_empty_cta", i18n.T("flyout.servers.empty_cta"), FontSizeCTA, 700, laySrvEmpty.ServersEmptyCTA.W, 0},
 			{"settings_watchdog", i18n.T("flyout.settings.watchdog"), FontSizeBody, 400, 280, 0},
 			{"settings_pause", i18n.T("flyout.settings.pause"), FontSizeBody, 400, 280, 0},
@@ -417,5 +429,27 @@ func TestRubikAllLabelsFitLayoutRects(t *testing.T) {
 				}
 			})
 		}
+		t.Run(string(lang)+"/servers_scanning_hint_wrap", func(t *testing.T) {
+			words := strings.Fields(i18n.T("flyout.servers.scanning_hint"))
+			lines, cur := 1, ""
+			for _, w := range words {
+				cand := w
+				if cur != "" {
+					cand = cur + " " + w
+				}
+				if gp.measureTextWidth(cand, FontSizeBody, 400) <= 304 {
+					cur = cand
+					continue
+				}
+				if cur == "" {
+					t.Fatalf("word %q alone overflows 304px wrap box", w)
+				}
+				lines++
+				cur = w
+			}
+			if lines > 2 {
+				t.Errorf("servers_scanning_hint wraps to %d lines (>2) in 304px box", lines)
+			}
+		})
 	}
 }

@@ -52,15 +52,18 @@ type Service struct {
 	d      Deps
 	scanMu sync.Mutex
 	saveMu sync.Mutex
+	pingMu sync.Mutex
 
-	mu             sync.Mutex
-	cfg            config.Config
-	snap           Snapshot
-	domainIPs      map[string]string
-	scanning       bool
-	lastSwitchOK   time.Time
-	lastFailedScan time.Time
-	wakeFn         func()
+	mu                sync.Mutex
+	cfg               config.Config
+	snap              Snapshot
+	domainIPs         map[string]string
+	scanning          bool
+	scanGen           uint64
+	lastPingRefreshAt time.Time
+	lastSwitchOK      time.Time
+	lastFailedScan    time.Time
+	wakeFn            func()
 }
 
 func applyDefaults(d Deps) Deps {

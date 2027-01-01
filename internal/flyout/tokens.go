@@ -105,6 +105,8 @@ const (
 	UtilMinPadX       float32 = 8
 
 	MaxSparklineSamples = 18
+
+	ServersPingIntervalMs uint32 = 30000
 )
 
 // Concentric corner radii in logical pixels.
