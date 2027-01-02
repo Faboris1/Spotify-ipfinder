@@ -16,7 +16,20 @@ const (
 	ColorBgUpdateTint    uint32 = 0xFF14261B
 	ColorQuickOKTint     uint32 = 0xFF162D1F
 	ColorQuickFailTint   uint32 = 0xFF2D1619
-	ColorAdminRowTint    uint32 = 0x991A2E22
+
+	ColorSystemChipBg             uint32 = 0xFF222222
+	ColorSystemChipHoverBg        uint32 = 0xFF2C2C2C
+	ColorSystemChipBorder         uint32 = 0xFF2E2E2E
+	ColorSystemChipHoverBorder    uint32 = 0xFF3E3E3E
+	ColorSystemChipFg             uint32 = 0xFFC4C4C4
+	ColorSystemRestoreHoverBg     uint32 = 0xFF2A2122
+	ColorSystemRestoreHoverBorder uint32 = 0x59E57A84
+	ColorSystemRestoreHoverText   uint32 = 0xFFF4EAEB
+	ColorSystemRestoreHoverIcon   uint32 = 0xFFE57A84
+	ColorSystemElevBg             uint32 = 0xFF241D12
+	ColorSystemElevHoverBg        uint32 = 0xFF2F2516
+	ColorSystemElevBorder         uint32 = 0x55F59E0B
+	ColorSystemElevFg             uint32 = 0xFFF5A623
 
 	ColorBorderSubtle  uint32 = 0xFF282828
 	ColorBorderInner   uint32 = 0xFF242424
@@ -91,6 +104,19 @@ const (
 	SwitchThumbOffX     float32 = 3
 	SwitchThumbOnX      float32 = 19
 
+	SystemCardY        float32 = 358
+	SystemCardH        float32 = 120
+	SystemRowHeight    float32 = 56
+	SystemChipHeight   float32 = 28
+	RadiusSystemChip   float32 = 14
+	SystemChipGap      float32 = 6
+	SystemRemoveChipW  float32 = 92
+	SystemRestoreChipW float32 = 114
+	SystemElevChipW    float32 = 104
+	SystemChipIconSize float32 = 12
+	SystemChipIconGap  float32 = 4
+	SystemElevIconGap  float32 = 5
+
 	UtilBarY          float32 = 494
 	UtilBarHeight     float32 = 38
 	UtilBarRadius     float32 = 19
@@ -128,16 +154,18 @@ const (
 
 // Typography sizes in logical pixels (GDI+ UnitPixel).
 const (
-	FontSizeHeroIP      float32 = 20
-	FontSizeBrandTitle  float32 = 16.5
-	FontSizeLatencyHero float32 = 14
-	FontSizeCTA         float32 = 13
-	FontSizeTab         float32 = 13
-	FontSizeRowPrimary  float32 = 13
-	FontSizeBody        float32 = 12
-	FontSizeSectionCap  float32 = 11
-	FontSizeBadge       float32 = 11
-	FontSizeTimestamp   float32 = 11
+	FontSizeHeroIP         float32 = 20
+	FontSizeBrandTitle     float32 = 16.5
+	FontSizeLatencyHero    float32 = 14
+	FontSizeCTA            float32 = 13
+	FontSizeTab            float32 = 13
+	FontSizeRowPrimary     float32 = 13
+	FontSizeSystemRowTitle float32 = 12.5
+	FontSizeBody           float32 = 12
+	FontSizeSystemChip     float32 = 11.5
+	FontSizeSectionCap     float32 = 11
+	FontSizeBadge          float32 = 11
+	FontSizeTimestamp      float32 = 11
 )
 
 // PingColor returns the semantic ARGB color for a latency measurement in ms.

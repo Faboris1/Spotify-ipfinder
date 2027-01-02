@@ -81,50 +81,100 @@ func paintSystemCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	card := shiftRect(lay.SystemCard, dx, 0)
 	gp.fillRoundRect(card, RadiusCard, ColorBgCard)
 	gp.strokeRoundRect(card, RadiusCard, ColorBorderSubtle, 1.0)
-	gp.drawText(i18n.T("flyout.settings.system_header"), Rect{card.X + 12, card.Y + 10, 260, 16}, FontSizeSectionCap, 700, ColorTextMuted, gpStringAlignNear)
+	divY := card.Y + SettingsCardPadV + SystemRowHeight
+	gp.drawLine(card.X+12, divY, card.X+card.W-12, divY, ColorBorderInner, 1.0, false)
+	paintSystemHostsRow(gp, s, lay, dx)
+	paintSystemAdminRow(gp, s, lay, dx)
+}
 
-	rem := scaleRectCenter(shiftRect(lay.RemoveHostsBtn, dx, 0), s.Anim.PressScale(ControlRemoveHosts))
-	remH := s.Anim.HoverAlpha(ControlRemoveHosts)
-	gp.fillRoundRect(rem, RadiusInner, LerpARGB(ColorBgElevated, ColorBgElevatedHover, remH))
-	remFg := LerpARGB(ColorTextSecondary, ColorTextPrimary, remH)
-	remLbl := i18n.T("flyout.settings.remove_hosts")
-	remX, remW := centeredIconLabelX(gp, rem, remLbl, 600)
-	drawIconTrash(gp, remX+7, rem.Y+rem.H/2, 14, remFg)
-	gp.drawText(remLbl, Rect{remX + 20, rem.Y, min32(remW+4, rem.X+rem.W-(remX+20)-6), rem.H}, FontSizeBody, 600, remFg, gpStringAlignNear)
-	drawFocusIfFocused(gp, s, ControlRemoveHosts, rem, RadiusInner, false)
+func paintSystemHostsRow(gp *gpGraphics, s *State, lay Layout, dx float32) {
+	x := lay.SystemCard.X + 16 + dx
+	rowY := lay.SystemCard.Y + SettingsCardPadV
+	gp.drawText(i18n.T("flyout.settings.hosts_title"), Rect{x, rowY + 10, 120, 17}, FontSizeSystemRowTitle, 500, ColorTextPrimary, gpStringAlignNear)
+	gp.drawText(i18n.T("flyout.settings.hosts_sub"), Rect{x, rowY + 29, 120, 15}, FontSizeBadge, 400, ColorTextMutedElev, gpStringAlignNear)
+	paintSystemActionChip(gp, s, ControlRemoveHosts, shiftRect(lay.RemoveHostsBtn, dx, 0), i18n.T("flyout.settings.remove_hosts"), false)
+	paintSystemActionChip(gp, s, ControlRestoreHosts, shiftRect(lay.RestoreHostsBtn, dx, 0), i18n.T("flyout.settings.restore_hosts"), true)
+}
 
-	res := scaleRectCenter(shiftRect(lay.RestoreHostsBtn, dx, 0), s.Anim.PressScale(ControlRestoreHosts))
-	resH := s.Anim.HoverAlpha(ControlRestoreHosts)
-	gp.fillRoundRect(res, RadiusInner, LerpARGB(ColorBgElevated, ColorBgErrorTint, resH))
-	if resH > 0.01 {
-		bA := uint32(math.Round(resH * 255))
-		gp.strokeRoundRect(res, RadiusInner, (bA<<24)|(ColorErrorRed&0x00FFFFFF), 1.0)
+func paintSystemActionChip(gp *gpGraphics, s *State, id ControlID, base Rect, label string, isRestore bool) {
+	r := scaleRectCenter(base, s.Anim.PressScale(id))
+	h := s.Anim.HoverAlpha(id)
+	bg := LerpARGB(ColorSystemChipBg, ColorSystemChipHoverBg, h)
+	border := LerpARGB(ColorSystemChipBorder, ColorSystemChipHoverBorder, h)
+	textFg := LerpARGB(ColorSystemChipFg, ColorTextPrimary, h)
+	iconFg := textFg
+	if isRestore {
+		bg = LerpARGB(ColorSystemChipBg, ColorSystemRestoreHoverBg, h)
+		border = LerpARGB(ColorSystemChipBorder, ColorSystemRestoreHoverBorder, h)
+		textFg = LerpARGB(ColorSystemChipFg, ColorSystemRestoreHoverText, h)
+		iconFg = LerpARGB(ColorSystemChipFg, ColorSystemRestoreHoverIcon, h)
 	}
-	resFg := LerpARGB(ColorTextSecondary, ColorErrorRed, resH)
-	resLbl := i18n.T("flyout.settings.restore_hosts")
-	resX, resW := centeredIconLabelX(gp, res, resLbl, 600)
-	drawIconUndoRestore(gp, resX+7, res.Y+res.H/2, 14, resFg)
-	gp.drawText(resLbl, Rect{resX + 20, res.Y, min32(resW+4, res.X+res.W-(resX+20)-6), res.H}, FontSizeBody, 600, resFg, gpStringAlignNear)
-	drawFocusIfFocused(gp, s, ControlRestoreHosts, res, RadiusInner, false)
-
-	elev := shiftRect(lay.ElevateBtn, dx, 0)
-	if !s.Snap.IsAdmin {
-		elev = scaleRectCenter(elev, s.Anim.PressScale(ControlElevate))
-		eH := s.Anim.HoverAlpha(ControlElevate)
-		gp.fillRoundRect(elev, RadiusInner, LerpARGB(ColorBgPendingTint, 0xFF332816, eH))
-		gp.strokeRoundRect(elev, RadiusInner, ColorPendingBorder, 1.0)
-		eLbl := i18n.T("flyout.settings.elevate")
-		eX, eW := centeredIconLabelX(gp, elev, eLbl, 600)
-		drawIconShield(gp, eX+7, elev.Y+elev.H/2, 14, ColorWarnAmber, false)
-		gp.drawText(eLbl, Rect{eX + 20, elev.Y, min32(eW+4, elev.X+elev.W-(eX+20)-6), elev.H}, FontSizeBody, 600, ColorWarnAmber, gpStringAlignNear)
-		drawFocusIfFocused(gp, s, ControlElevate, elev, RadiusInner, false)
+	gp.fillRoundRect(r, RadiusSystemChip, bg)
+	gp.strokeRoundRect(r, RadiusSystemChip, border, 1.0)
+	tw := gp.measureTextWidth(label, FontSizeSystemChip, 500)
+	startX := r.X + (r.W-(SystemChipIconSize+SystemChipIconGap+tw))/2
+	if minX := r.X + 8; startX < minX {
+		startX = minX
+	}
+	cy := r.Y + r.H/2
+	if isRestore {
+		drawIconUndoRestore(gp, startX+SystemChipIconSize/2, cy, SystemChipIconSize, iconFg)
 	} else {
-		gp.fillRoundRect(elev, RadiusInner, ColorAdminRowTint)
-		aLbl := i18n.T("flyout.settings.admin_active")
-		aX, aW := centeredIconLabelX(gp, elev, aLbl, 600)
-		drawIconShield(gp, aX+7, elev.Y+elev.H/2, 14, ColorBrandGreen, true)
-		gp.drawText(aLbl, Rect{aX + 20, elev.Y, min32(aW+4, elev.X+elev.W-(aX+20)-6), elev.H}, FontSizeBody, 600, ColorBrandGreenHover, gpStringAlignNear)
+		drawIconTrash(gp, startX+SystemChipIconSize/2, cy, SystemChipIconSize, iconFg)
 	}
+	tx := startX + SystemChipIconSize + SystemChipIconGap
+	maxW := min32(tw+4, r.X+r.W-tx-4)
+	if maxW < 0 {
+		maxW = 0
+	}
+	gp.drawText(label, Rect{tx, r.Y, maxW, r.H}, FontSizeSystemChip, 500, textFg, gpStringAlignNear)
+	drawFocusIfFocused(gp, s, id, r, RadiusSystemChip, false)
+}
+
+func paintSystemAdminRow(gp *gpGraphics, s *State, lay Layout, dx float32) {
+	x := lay.SystemCard.X + 16 + dx
+	rowY := lay.SystemCard.Y + SettingsCardPadV + SystemRowHeight
+	subKey := "flyout.settings.admin_sub_required"
+	if s.Snap.IsAdmin {
+		subKey = "flyout.settings.admin_sub_active"
+	}
+	gp.drawText(i18n.T("flyout.settings.admin_title"), Rect{x, rowY + 10, 224, 17}, FontSizeSystemRowTitle, 500, ColorTextPrimary, gpStringAlignNear)
+	gp.drawText(i18n.T(subKey), Rect{x, rowY + 29, 224, 15}, FontSizeBadge, 400, ColorTextMutedElev, gpStringAlignNear)
+	if !s.Snap.IsAdmin {
+		paintSystemElevateChip(gp, s, lay.ElevateBtn, dx)
+		return
+	}
+	lbl := i18n.T("flyout.settings.admin_active")
+	tw := gp.measureTextWidth(lbl, FontSizeBody, 500)
+	rightEdge := lay.SystemCard.X + lay.SystemCard.W - 16 + dx
+	cy := rowY + SystemRowHeight/2
+	dotX := rightEdge - tw - 6 - 3
+	gp.fillEllipse(dotX, cy, 3, 3, ColorBrandGreen)
+	gp.drawText(lbl, Rect{rightEdge - tw - 2, rowY, tw + 4, SystemRowHeight}, FontSizeBody, 500, ColorTextSecondary, gpStringAlignFar)
+}
+
+func paintSystemElevateChip(gp *gpGraphics, s *State, base Rect, dx float32) {
+	r := scaleRectCenter(shiftRect(base, dx, 0), s.Anim.PressScale(ControlElevate))
+	eH := s.Anim.HoverAlpha(ControlElevate)
+	bg := LerpARGB(ColorSystemElevBg, ColorSystemElevHoverBg, eH)
+	border := LerpARGB(ColorSystemElevBorder, ColorPendingBorder, eH)
+	fg := LerpARGB(ColorSystemElevFg, ColorWarnAmberHover, eH)
+	gp.fillRoundRect(r, RadiusSystemChip, bg)
+	gp.strokeRoundRect(r, RadiusSystemChip, border, 1.0)
+	lbl := i18n.T("flyout.settings.elevate")
+	tw := gp.measureTextWidth(lbl, FontSizeSystemChip, 600)
+	startX := r.X + (r.W-(SystemChipIconSize+SystemElevIconGap+tw))/2
+	if minX := r.X + 8; startX < minX {
+		startX = minX
+	}
+	drawIconShield(gp, startX+SystemChipIconSize/2, r.Y+r.H/2, SystemChipIconSize, fg, false)
+	tx := startX + SystemChipIconSize + SystemElevIconGap
+	maxW := min32(tw+4, r.X+r.W-tx-4)
+	if maxW < 0 {
+		maxW = 0
+	}
+	gp.drawText(lbl, Rect{tx, r.Y, maxW, r.H}, FontSizeSystemChip, 600, fg, gpStringAlignNear)
+	drawFocusIfFocused(gp, s, ControlElevate, r, RadiusSystemChip, false)
 }
 
 func paintUtilityBar(gp *gpGraphics, s *State, lay Layout, dx float32) {

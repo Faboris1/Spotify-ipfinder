@@ -348,10 +348,15 @@ func layoutSettings(l *Layout, snap Snapshot) {
 		l.Hits = append(l.Hits, HitTarget{ID: toggleIDs[i], Rect: rowRect})
 	}
 
-	l.SystemCard = Rect{OuterMargin, 352, ContentWidth, 122}
-	l.RemoveHostsBtn = Rect{28, 386, 168, 34}
-	l.RestoreHostsBtn = Rect{204, 386, 168, 34}
-	l.ElevateBtn = Rect{28, 428, 344, 34}
+	l.SystemCard = Rect{OuterMargin, SystemCardY, ContentWidth, SystemCardH}
+	rightEdge := l.SystemCard.X + l.SystemCard.W - 16
+	row1Y := SystemCardY + SettingsCardPadV
+	chip1Y := row1Y + (SystemRowHeight-SystemChipHeight)/2
+	l.RestoreHostsBtn = Rect{rightEdge - SystemRestoreChipW, chip1Y, SystemRestoreChipW, SystemChipHeight}
+	l.RemoveHostsBtn = Rect{l.RestoreHostsBtn.X - SystemChipGap - SystemRemoveChipW, chip1Y, SystemRemoveChipW, SystemChipHeight}
+	row2Y := row1Y + SystemRowHeight
+	chip2Y := row2Y + (SystemRowHeight-SystemChipHeight)/2
+	l.ElevateBtn = Rect{rightEdge - SystemElevChipW, chip2Y, SystemElevChipW, SystemChipHeight}
 	l.Hits = append(l.Hits,
 		HitTarget{ID: ControlRemoveHosts, Rect: l.RemoveHostsBtn},
 		HitTarget{ID: ControlRestoreHosts, Rect: l.RestoreHostsBtn},

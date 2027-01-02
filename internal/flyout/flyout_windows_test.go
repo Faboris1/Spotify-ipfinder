@@ -2102,3 +2102,80 @@ func TestOverviewCountdownTimerAndServersPingTimer(t *testing.T) {
 		t.Fatal("expected green EQ icon in rescan button while scanning")
 	}
 }
+
+func TestSystemCardB2Pixels(t *testing.T) {
+	prevLang := i18n.Current()
+	defer i18n.Set(prevLang)
+
+	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
+	buf, err := newDIBBuffer(int(LogicalWidth), int(LogicalHeight))
+	if err != nil {
+		t.Fatalf("newDIBBuffer: %v", err)
+	}
+	defer buf.close()
+
+	for _, lang := range []i18n.Lang{i18n.LangRU, i18n.LangEN} {
+		i18n.Set(lang)
+		adminSnap := sampleRichSnapshot()
+		adminSnap.IsAdmin = true
+		lay := ComputeLayout(adminSnap, TabSettings, 0)
+
+		s := NewState(Callbacks{})
+		s.SyncSnapshot(adminSnap)
+		s.ActiveTab = TabSettings
+		s.Anim.TabFade.Snap(1)
+		s.Anim.TabSlideX.Snap(0)
+		if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
+			t.Fatalf("paint admin rest (%s): %v", lang, err)
+		}
+		adminImg := buf.toRGBA()
+		assertPixelClose(t, adminImg, int(lay.ElevateBtn.X+6), int(lay.ElevateBtn.Y+4), ColorBgCard, 2, string(lang)+" admin row2 no box")
+		assertPixelClose(t, adminImg, int(lay.RemoveHostsBtn.X+8), int(lay.RemoveHostsBtn.Y+14), ColorSystemChipBg, 3, string(lang)+" remove chip rest")
+		assertPixelClose(t, adminImg, int(lay.RestoreHostsBtn.X+8), int(lay.RestoreHostsBtn.Y+14), ColorSystemChipBg, 3, string(lang)+" restore chip rest")
+		dotBox := Rect{lay.SystemCard.X + lay.SystemCard.W - 120, lay.SystemCard.Y + SettingsCardPadV + SystemRowHeight, 104, SystemRowHeight}
+		if g := countGreenPixels(adminImg, dotBox); g < 6 {
+			t.Fatalf("%s admin rest: expected #1DB954 status dot pixels >= 6 in %+v, got %d", lang, dotBox, g)
+		}
+
+		userSnap := sampleRichSnapshot()
+		userSnap.IsAdmin = false
+		s.SyncSnapshot(userSnap)
+		s.Hovered = ControlRemoveHosts
+		s.Anim.HoverTweens[ControlRemoveHosts] = &Tween{Current: 1, Target: 1}
+		s.Anim.HoverTweens[ControlRestoreHosts] = &Tween{Current: 1, Target: 1}
+		if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
+			t.Fatalf("paint user hover (%s): %v", lang, err)
+		}
+		userImg := buf.toRGBA()
+		assertPixelClose(t, userImg, int(lay.ElevateBtn.X+8), int(lay.ElevateBtn.Y+14), ColorSystemElevBg, 4, string(lang)+" elevate chip rest")
+		assertPixelClose(t, userImg, int(lay.RemoveHostsBtn.X+8), int(lay.RemoveHostsBtn.Y+14), ColorSystemChipHoverBg, 4, string(lang)+" remove chip hover")
+		assertPixelClose(t, userImg, int(lay.RestoreHostsBtn.X+8), int(lay.RestoreHostsBtn.Y+14), ColorSystemRestoreHoverBg, 4, string(lang)+" restore chip hover")
+		resPx := userImg.RGBAAt(int(lay.RestoreHostsBtn.X+8), int(lay.RestoreHostsBtn.Y+14))
+		if resPx.R > 0x70 {
+			t.Fatalf("%s restore hover fill too crimson: RGB(%d,%d,%d)", lang, resPx.R, resPx.G, resPx.B)
+		}
+
+		clear(s.Anim.HoverTweens)
+		s.Hovered = ControlNone
+		s.FocusVisible = true
+		s.Anim.SetFocusVisible(true, true)
+		for _, tc := range []struct {
+			name string
+			id   ControlID
+			r    Rect
+		}{
+			{"remove", ControlRemoveHosts, lay.RemoveHostsBtn},
+			{"restore", ControlRestoreHosts, lay.RestoreHostsBtn},
+			{"elevate", ControlElevate, lay.ElevateBtn},
+		} {
+			s.Focused = tc.id
+			if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
+				t.Fatalf("paint focus %s (%s): %v", tc.name, lang, err)
+			}
+			fImg := buf.toRGBA()
+			ringY := int(tc.r.Y - 2)
+			ringX := int(tc.r.X + tc.r.W/2)
+			assertPixelClose(t, fImg, ringX, ringY, ColorFocusRing, 18, string(lang)+" focus ring "+tc.name)
+		}
+	}
+}

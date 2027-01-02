@@ -86,6 +86,12 @@ func TestWCAGContrastPairs(t *testing.T) {
 		{"red/elevated", ColorErrorRed, ColorBgElevated},
 		{"red/errorTint", ColorErrorRed, ColorBgErrorTint},
 		{"red/quickFailTint", ColorErrorRed, ColorQuickFailTint},
+		{"mutedElev/card", ColorTextMutedElev, ColorBgCard},
+		{"systemChipFg/chipBg", ColorSystemChipFg, ColorSystemChipBg},
+		{"primary/systemChipHoverBg", ColorTextPrimary, ColorSystemChipHoverBg},
+		{"systemRestoreHoverText/restoreHoverBg", ColorSystemRestoreHoverText, ColorSystemRestoreHoverBg},
+		{"systemElevFg/elevBg", ColorSystemElevFg, ColorSystemElevBg},
+		{"warnAmberHover/elevHoverBg", ColorWarnAmberHover, ColorSystemElevHoverBg},
 	}
 	for _, tc := range textPairs {
 		got := ContrastRatio(tc.fg, tc.bg)
@@ -104,6 +110,8 @@ func TestWCAGContrastPairs(t *testing.T) {
 		{"focusRing/canvas", ColorFocusRing, ColorBgCanvas},
 		// #FFFFFF ring sits outside a 2px #121212 gap around #1DB954 CTA (18.73:1).
 		{"focusRingOnGreen/canvasGap", ColorFocusRingOnGreen, ColorBgCanvas},
+		{"systemRestoreHoverIcon/restoreHoverBg", ColorSystemRestoreHoverIcon, ColorSystemRestoreHoverBg},
+		{"brandGreen/cardDot", ColorBrandGreen, ColorBgCard},
 	}
 	for _, tc := range uiPairs {
 		got := ContrastRatio(tc.fg, tc.bg)

@@ -78,10 +78,31 @@ func TestAllTabLayoutsAndInvariants(t *testing.T) {
 		t.Fatalf("overview both mismatch: update=%+v pending=%+v activity=%+v", ovb.UpdateCard, ovb.PendingCard, ovb.ActivityCard)
 	}
 
-	// Verify Settings 6-toggle exact 548px geometry + Concept C segmented dock & Quit pill.
-	st := ComputeLayout(Snapshot{}, TabSettings, 0)
-	if SettingsToggleCount != 6 || st.TogglesCard.H != 236 || st.SystemCard.H != 122 {
+	// Verify Settings 6-toggle exact 548px geometry + B2 System card + Concept C dock & Quit pill.
+	st := ComputeLayout(Snapshot{IsAdmin: false}, TabSettings, 0)
+	if SettingsToggleCount != 6 || st.TogglesCard.H != 236 || st.SystemCard != (Rect{16, 358, 368, 120}) {
 		t.Fatalf("settings mismatch: toggles=%+v system=%+v", st.TogglesCard, st.SystemCard)
+	}
+	if st.SystemCard.Y-(st.TogglesCard.Y+st.TogglesCard.H) != 16 || UtilBarY-(st.SystemCard.Y+st.SystemCard.H) != 16 {
+		t.Fatalf("settings system card vertical gaps must be 16px: toggles=%+v system=%+v utilY=%v", st.TogglesCard, st.SystemCard, UtilBarY)
+	}
+	if st.RemoveHostsBtn != (Rect{156, 376, 92, 28}) || st.RestoreHostsBtn != (Rect{254, 376, 114, 28}) || st.ElevateBtn != (Rect{264, 432, 104, 28}) {
+		t.Fatalf("settings B2 chip rects mismatch: remove=%+v restore=%+v elevate=%+v", st.RemoveHostsBtn, st.RestoreHostsBtn, st.ElevateBtn)
+	}
+	if _, ok := st.HitTest(st.ElevateBtn.X+10, st.ElevateBtn.Y+10); !ok {
+		t.Fatalf("expected ControlElevate hit when !IsAdmin")
+	}
+	stAdmin := ComputeLayout(Snapshot{IsAdmin: true}, TabSettings, 0)
+	for _, ht := range stAdmin.Hits {
+		if ht.ID == ControlElevate {
+			t.Fatalf("ControlElevate must NOT be in Hits when IsAdmin=true")
+		}
+	}
+	if ht, ok := stAdmin.HitTest(stAdmin.RemoveHostsBtn.X+10, stAdmin.RemoveHostsBtn.Y+10); !ok || ht.ID != ControlRemoveHosts {
+		t.Fatalf("expected ControlRemoveHosts hit when IsAdmin=true, got (%+v, %v)", ht, ok)
+	}
+	if ht, ok := stAdmin.HitTest(stAdmin.RestoreHostsBtn.X+10, stAdmin.RestoreHostsBtn.Y+10); !ok || ht.ID != ControlRestoreHosts {
+		t.Fatalf("expected ControlRestoreHosts hit when IsAdmin=true, got (%+v, %v)", ht, ok)
 	}
 	wantDock := Rect{16, 494, 276, 38}
 	wantFolder := Rect{16, 494, 82, 38}
