@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -22,10 +23,14 @@ func TestAuditFixesCLIAndTray(t *testing.T) {
 	if err := validateConfig(config{Concurrency: 4, Timeout: time.Second, Pick: "1.1.1.1", MinPass: 99}); err == nil {
 		t.Fatal("expected --pick with --min-pass 99 to fail validation")
 	}
-	// Case-insensitive default HostsPath comparison in forwardDataDirArgs.
-	fwd := forwardDataDirArgs(config{HostsPath: strings.ToUpper(hosts.DefaultHostsPath)}, nil)
+	// Case-insensitive default HostsPath comparison in forwardDataDirArgs on Windows.
+	defaultHostsArg := hosts.DefaultHostsPath
+	if runtime.GOOS == "windows" {
+		defaultHostsArg = strings.ToUpper(hosts.DefaultHostsPath)
+	}
+	fwd := forwardDataDirArgs(config{HostsPath: defaultHostsArg}, nil)
 	if slices.Contains(fwd, "--hosts-path") {
-		t.Fatalf("expected case-insensitive default hosts path omitted, got %v", fwd)
+		t.Fatalf("expected default hosts path omitted, got %v", fwd)
 	}
 	// buildWatchdogDeps honors d.saveConfig.
 	d, _, _ := newTestDeps(t)

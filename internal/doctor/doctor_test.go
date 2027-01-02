@@ -421,6 +421,10 @@ func TestCheckIPv6Leak(t *testing.T) {
 }
 
 func TestRunDoctorAllInjectedAndConcurrent(t *testing.T) {
+	origElevated := isProcessElevated
+	isProcessElevated = func() bool { return false }
+	t.Cleanup(func() { isProcessElevated = origElevated })
+
 	dir := t.TempDir()
 	hostsFile := filepath.Join(dir, "hosts")
 	started := make(chan struct{}, 3)

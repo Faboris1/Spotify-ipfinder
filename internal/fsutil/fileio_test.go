@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -169,11 +170,25 @@ func TestAtomicWriteFile_RoundTripAndReadOnly(t *testing.T) {
 	}
 	// Verify applyTempSecurity error path cleans up when target vanishes before CopyFileDACL.
 	_ = lockFile.Close()
-	if err := applyTempSecurity(filepath.Join(dir, "missing-src"), filepath.Join(dir, "missing-dst"), AtomicWriteOptions{PreserveDACL: true}, true); err != nil {
-		t.Errorf("missing target during CopyFileDACL should be ignored, got %v", err)
-	}
-	if err := applyTempSecurity(dir, filepath.Join(dir, "missing-dst"), AtomicWriteOptions{PreserveDACL: true}, true); err == nil {
-		t.Error("expected PreserveDACL error when target is a directory")
+	if runtime.GOOS == "windows" {
+		if err := applyTempSecurity(filepath.Join(dir, "missing-src"), filepath.Join(dir, "missing-dst"), AtomicWriteOptions{PreserveDACL: true}, true); err != nil {
+			t.Errorf("missing target during CopyFileDACL should be ignored, got %v", err)
+		}
+		if err := applyTempSecurity(dir, filepath.Join(dir, "missing-dst"), AtomicWriteOptions{PreserveDACL: true}, true); err == nil {
+			t.Error("expected PreserveDACL error when target is a directory")
+		}
+	} else {
+		tmpSec := filepath.Join(dir, "tmp-sec")
+		if err := os.WriteFile(tmpSec, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := applyTempSecurity(target, tmpSec, AtomicWriteOptions{Perm: 0o600}, true); err != nil {
+			t.Errorf("applyTempSecurity(existing tmp): %v", err)
+		}
+		if err := applyTempSecurity(target, filepath.Join(dir, "missing-dst"), AtomicWriteOptions{Perm: 0o600}, true); err == nil {
+			t.Error("expected chmod error for missing temp file on Unix")
+		}
+		_ = os.Remove(tmpSec)
 	}
 	// Verify openAndVerifySameRegular rejects mismatched FileInfo.
 	f, err := os.Open(target)
