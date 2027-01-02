@@ -52,6 +52,42 @@ func TestInteractiveHomeMenuTUI(t *testing.T) {
 		}
 	})
 
+	t.Run("choice 2 returns to menu after enter and exits on EOF", func(t *testing.T) {
+		d, stdout, _ := newTestDeps(t)
+		d.isInputTTY = func() bool { return true }
+		d.theme = ui.Theme{Color: true, Animate: true}
+		d.stdin = strings.NewReader("\n")
+		seq := []string{"2", "0"}
+		calls := 0
+		d.runMenu = func(context.Context, io.Reader, io.Writer, ui.Theme, string, string, string, []ui.MenuItem) (string, error) {
+			ch := seq[calls]
+			calls++
+			return ch, nil
+		}
+		code, skipPause := runWithConfig(context.Background(), config{Concurrency: 32, Timeout: defaultTimeout, MinPass: defaultMinPass}, d)
+		if code != 0 || !skipPause || calls != 2 {
+			t.Fatalf("code=%d skipPause=%v calls=%d; want 0, true, 2", code, skipPause, calls)
+		}
+		out := stdout.String()
+		for _, want := range []string{"Режим --check", "вернуться в меню", "До встречи!"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected %q in stdout:\n%s", want, out)
+			}
+		}
+
+		dEOF, _, _ := newTestDeps(t)
+		dEOF.isInputTTY = func() bool { return true }
+		dEOF.theme = ui.Theme{Color: true, Animate: true}
+		dEOF.stdin = strings.NewReader("")
+		dEOF.runMenu = func(context.Context, io.Reader, io.Writer, ui.Theme, string, string, string, []ui.MenuItem) (string, error) {
+			return "2", nil
+		}
+		codeEOF, skipEOF := runWithConfig(context.Background(), config{Concurrency: 32, Timeout: defaultTimeout, MinPass: defaultMinPass}, dEOF)
+		if codeEOF != 0 || !skipEOF {
+			t.Fatalf("EOF wait: code=%d skipPause=%v; want 0, true", codeEOF, skipEOF)
+		}
+	})
+
 	t.Run("choice 4 cancelled on doctor wait", func(t *testing.T) {
 		d, _, _ := newTestDeps(t)
 		d.isInputTTY = func() bool { return true }

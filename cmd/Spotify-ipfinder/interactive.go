@@ -294,10 +294,6 @@ func dispatchMenuChoice(ctx context.Context, cfg config, explicit map[string]boo
 			return true, c, skip
 		}
 		return true, runApplyAction(ctx, next, appCfg, nextDeps.now(), nextDeps), ctx.Err() != nil
-	case "2":
-		next := cfg
-		next.Check = true
-		return true, runApplyAction(ctx, next, appCfg, nextDeps.now(), nextDeps), false
 	case "3":
 		c, skip := launchTrayFromMenu(cfg, explicit, nextDeps)
 		return true, c, skip
@@ -316,9 +312,7 @@ func dispatchMenuChoice(ctx context.Context, cfg config, explicit map[string]boo
 	}
 }
 
-func showDoctorAndWait(ctx context.Context, cfg config, br *bufio.Reader, d deps) bool {
-	fmt.Fprintln(d.stdout)
-	_ = runDoctor(ctx, cfg, d)
+func waitReturnToMenu(ctx context.Context, br *bufio.Reader, d deps) bool {
 	fmt.Fprintln(d.stdout)
 	ui.RenderPrompt(d.stdout, d.theme, i18n.T("cli.menu.press_enter_return"))
 	var err error
@@ -330,7 +324,29 @@ func showDoctorAndWait(ctx context.Context, cfg config, br *bufio.Reader, d deps
 	return err == nil
 }
 
+func showDoctorAndWait(ctx context.Context, cfg config, br *bufio.Reader, d deps) bool {
+	fmt.Fprintln(d.stdout)
+	_ = runDoctor(ctx, cfg, d)
+	return waitReturnToMenu(ctx, br, d)
+}
+
+func runCheckAndWait(ctx context.Context, cfg config, appCfg appcfg.Config, br *bufio.Reader, d deps) (int, bool) {
+	next := cfg
+	next.Check = true
+	code := runApplyAction(ctx, next, appCfg, d.now(), d)
+	if ctx.Err() != nil {
+		return code, false
+	}
+	return code, waitReturnToMenu(ctx, br, d)
+}
+
 func handleMenuSelection(ctx context.Context, cfg *config, explicit map[string]bool, appCfg *appcfg.Config, choice string, br *bufio.Reader, d deps) (done bool, code int, skipPause bool) {
+	if choice == "2" {
+		if code, ok := runCheckAndWait(ctx, *cfg, *appCfg, br, d); !ok {
+			return true, code, true
+		}
+		return false, 0, false
+	}
 	if choice == "4" {
 		if !showDoctorAndWait(ctx, *cfg, br, d) {
 			return true, 0, true

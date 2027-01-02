@@ -423,12 +423,17 @@ func main() {
 	d := defaultDepsWithConfig(cfg, appCfg, dataDir, loadErr)
 	d.explicitLang = explicit["lang"]
 	code, skipPause := runWithAppConfig(ctx, cfg, explicit, appCfg, d)
-	stop()
-	if !skipPause && ctx.Err() == nil {
-		maybePauseOnExit(d, cfg)
-	}
+	finalizeRun(ctx, stop, skipPause, func() { maybePauseOnExit(d, cfg) })
 	restoreConsole()
 	os.Exit(code)
+}
+
+func finalizeRun(ctx context.Context, stop context.CancelFunc, skipPause bool, pause func()) {
+	interrupted := ctx.Err() != nil
+	stop()
+	if !skipPause && !interrupted {
+		pause()
+	}
 }
 
 func loadCLIConfig(cfg *config, explicit map[string]bool) (appcfg.Config, string, error, error) {

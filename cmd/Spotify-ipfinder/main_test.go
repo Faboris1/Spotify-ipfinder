@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -365,13 +366,16 @@ func TestHomeMenu(t *testing.T) {
 		d, stdout, _ := newTestDeps(t)
 		d.isInputTTY = func() bool { return true }
 		d.isAdmin = func() bool { t.Fatal("choice 2 must not require admin"); return false }
-		d.stdin = strings.NewReader("2\n")
+		d.stdin = strings.NewReader("2\n\n0\n")
 
 		if code := run(context.Background(), []string{"--no-color"}, d); code != 0 {
 			t.Fatalf("exit code = %d, want 0", code)
 		}
-		if !strings.Contains(stdout.String(), "Режим --check") {
-			t.Fatalf("expected check summary:\n%s", stdout.String())
+		out := stdout.String()
+		for _, want := range []string{"Режим --check", "вернуться в меню", "До встречи!"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected %q in output:\n%s", want, out)
+			}
 		}
 	})
 
@@ -957,4 +961,41 @@ func TestMaybePauseDefaultDepsAndResolveBaseDir(t *testing.T) {
 	if got, want := resolveBaseDir(), filepath.Dir(exe); got != want {
 		t.Fatalf("resolveBaseDir() = %q; want %q", got, want)
 	}
+}
+
+func TestFinalizeRunWithNotifyContext(t *testing.T) {
+	t.Run("normal exit calls stop before pause and still pauses", func(t *testing.T) {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		t.Cleanup(stop)
+		paused := false
+		finalizeRun(ctx, stop, false, func() {
+			paused = true
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				t.Fatalf("expected stop() to cancel ctx before pause, got %v", ctx.Err())
+			}
+		})
+		if !paused {
+			t.Fatal("expected pause() to run on normal completion")
+		}
+	})
+
+	t.Run("skipPause skips pause", func(t *testing.T) {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		t.Cleanup(stop)
+		finalizeRun(ctx, stop, true, func() {
+			t.Fatal("pause() must not run when skipPause=true")
+		})
+	})
+
+	t.Run("pre-cancelled context skips pause", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		stopped := false
+		finalizeRun(ctx, func() { stopped = true }, false, func() {
+			t.Fatal("pause() must not run when context was already canceled")
+		})
+		if !stopped {
+			t.Fatal("expected stop() to run even when interrupted")
+		}
+	})
 }
