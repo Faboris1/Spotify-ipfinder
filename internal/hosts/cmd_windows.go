@@ -4,10 +4,11 @@ package hosts
 
 import (
 	"os/exec"
-	"syscall"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 // hideConsoleCmd prevents a console window from flashing for child processes.
 func hideConsoleCmd(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	winutil.HideConsoleCmd(cmd)
 }

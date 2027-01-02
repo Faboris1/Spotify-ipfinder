@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 	"golang.org/x/sys/windows"
 )
 
@@ -31,11 +32,11 @@ func TestIsValidWindowsSID(t *testing.T) {
 		"S-1-5-21-3623811015-3361044348-30300820-1013",
 		"S-1-15-2-1",
 		"S-1-0-0",
-		"S-1-5-" + strings.Repeat("1", maxWindowsSIDLen-len("S-1-5-")),
+		"S-1-5-" + strings.Repeat("1", 184-len("S-1-5-")),
 	}
 	for _, sid := range valid {
-		if !isValidWindowsSID(sid) {
-			t.Errorf("isValidWindowsSID(%q) = false; want true", sid)
+		if !winutil.IsValidSID(sid) {
+			t.Errorf("winutil.IsValidSID(%q) = false; want true", sid)
 		}
 	}
 
@@ -54,11 +55,11 @@ func TestIsValidWindowsSID(t *testing.T) {
 		"S-1-5-21-1)(A;;GA;;;WD",
 		"S-1-5-21-1;WD",
 		"S-1-5-\u0661\u0668",
-		"S-1-5-" + strings.Repeat("1", maxWindowsSIDLen-len("S-1-5-")+1),
+		"S-1-5-" + strings.Repeat("1", 184-len("S-1-5-")+1),
 	}
 	for _, sid := range invalid {
-		if isValidWindowsSID(sid) {
-			t.Errorf("isValidWindowsSID(%q) = true; want false", sid)
+		if winutil.IsValidSID(sid) {
+			t.Errorf("winutil.IsValidSID(%q) = true; want false", sid)
 		}
 	}
 }
@@ -84,12 +85,12 @@ func TestBuildHelperDirSDDL(t *testing.T) {
 
 func TestCurrentUserSID(t *testing.T) {
 	t.Parallel()
-	sid, err := currentUserSID()
+	sid, err := winutil.CurrentUserSID()
 	if err != nil {
-		t.Fatalf("currentUserSID: %v", err)
+		t.Fatalf("CurrentUserSID: %v", err)
 	}
-	if !isValidWindowsSID(sid) {
-		t.Fatalf("currentUserSID() = %q; not a valid SID", sid)
+	if !winutil.IsValidSID(sid) {
+		t.Fatalf("CurrentUserSID() = %q; not a valid SID", sid)
 	}
 }
 
@@ -141,9 +142,9 @@ func assertHelperDirSDDL(t *testing.T, dir, sid string) {
 
 func TestRestrictHelperDirAndRoundTrip(t *testing.T) {
 	t.Parallel()
-	sid, err := currentUserSID()
+	sid, err := winutil.CurrentUserSID()
 	if err != nil {
-		t.Fatalf("currentUserSID: %v", err)
+		t.Fatalf("CurrentUserSID: %v", err)
 	}
 	dir := filepath.Join(t.TempDir(), "job")
 	if err := os.Mkdir(dir, 0700); err != nil {

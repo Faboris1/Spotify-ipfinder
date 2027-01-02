@@ -20,8 +20,8 @@ import (
 )
 
 const (
-	allowedRepoPathPrefix = "/Faboris1/Spotify-ipfinder/"
-	swShowNormal          = 1
+	allowedReleasesPath = "/Faboris1/Spotify-ipfinder/releases"
+	swShowNormal        = 1
 )
 
 // OpenTarget opens an allowlisted GitHub release URL, a local directory, or a
@@ -108,24 +108,23 @@ func validateOpenTarget(target string) (string, error) {
 	if winutil.HasControlChars(target) {
 		return "", fmt.Errorf("tray: target contains control characters")
 	}
-	if u, err := url.Parse(target); err == nil && len(u.Scheme) > 1 {
-		return validateAllowedURL(u, target)
+	trimmed := strings.TrimSpace(target)
+	if u, err := url.Parse(trimmed); err == nil && len(u.Scheme) > 1 {
+		return validateAllowedURL(u, trimmed)
 	}
 	return validateLocalTarget(target)
 }
 
 func isSafeRepoPath(p string) bool {
-	if strings.Contains(p, `\`) || !strings.HasPrefix(p, allowedRepoPathPrefix) {
+	if strings.Contains(p, `\`) || slices.Contains(strings.Split(p, "/"), "..") {
 		return false
 	}
-	if slices.Contains(strings.Split(p, "/"), "..") {
-		return false
-	}
-	return strings.HasPrefix(path.Clean(p), allowedRepoPathPrefix)
+	cleaned := path.Clean(p)
+	return cleaned == allowedReleasesPath || strings.HasPrefix(cleaned, allowedReleasesPath+"/")
 }
 
-func validateAllowedURL(u *url.URL, raw string) (string, error) {
-	if strings.ContainsRune(raw, '"') {
+func validateAllowedURL(u *url.URL, trimmed string) (string, error) {
+	if strings.ContainsRune(trimmed, '"') {
 		return "", fmt.Errorf("tray: disallowed quote in URL")
 	}
 	if !strings.EqualFold(u.Scheme, "https") {
@@ -134,32 +133,39 @@ func validateAllowedURL(u *url.URL, raw string) (string, error) {
 	if !strings.EqualFold(u.Host, "github.com") || u.User != nil || u.Opaque != "" {
 		return "", fmt.Errorf("tray: disallowed URL host")
 	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("tray: disallowed URL query or fragment")
+	}
 	if !isSafeRepoPath(u.Path) {
 		return "", fmt.Errorf("tray: disallowed URL path")
 	}
-	return raw, nil
+	return trimmed, nil
+}
+
+func hasNTFSADS(p string) bool {
+	if idx := strings.IndexByte(p, ':'); idx >= 0 {
+		if idx != 1 || strings.IndexByte(p[2:], ':') >= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func validateLocalTarget(target string) (string, error) {
 	if winutil.IsUNCPath(target) {
 		return "", fmt.Errorf("tray: UNC paths are not allowed")
 	}
+	if hasNTFSADS(target) {
+		return "", fmt.Errorf("tray: NTFS alternate data streams are not allowed")
+	}
 	clean := filepath.Clean(target)
 	if winutil.IsUNCPath(clean) || !filepath.IsAbs(clean) {
 		return "", fmt.Errorf("tray: target must be a local absolute path")
 	}
-	info, err := os.Lstat(clean)
-	if err != nil {
-		return "", fmt.Errorf("tray: stat target: %w", err)
+	if hasNTFSADS(clean) {
+		return "", fmt.Errorf("tray: NTFS alternate data streams are not allowed")
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("tray: symlink targets are not allowed")
-	}
-	if rp, err := winutil.IsReparsePoint(clean); err != nil {
-		return "", fmt.Errorf("tray: check target reparse point: %w", err)
-	} else if rp {
-		return "", fmt.Errorf("tray: reparse point targets are not allowed")
-	}
+	// CheckNoSymlinkAncestors inspects clean itself on iteration 0 and all ancestors.
 	if err := winutil.CheckNoSymlinkAncestors(clean); err != nil {
 		return "", fmt.Errorf("tray: unsafe target ancestor: %w", err)
 	}
@@ -167,7 +173,7 @@ func validateLocalTarget(target string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("tray: resolve target: %w", err)
 	}
-	if winutil.IsUNCPath(resolved) || !filepath.IsAbs(resolved) {
+	if winutil.IsUNCPath(resolved) || !filepath.IsAbs(resolved) || hasNTFSADS(resolved) {
 		return "", fmt.Errorf("tray: resolved path must be local and absolute")
 	}
 	return checkResolvedTarget(resolved)

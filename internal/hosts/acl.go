@@ -11,18 +11,6 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
-func resolveSystemDir(getSysDir func() (string, error), systemRoot string) string {
-	return winutil.ResolveSystemDir(getSysDir, systemRoot)
-}
-
-func windowsHostsPathFromDir(sysDir string) string {
-	return winutil.JoinWindowsPath(sysDir, "drivers", "etc", "hosts")
-}
-
-func ipconfigPathFromDir(sysDir string) string {
-	return winutil.JoinWindowsPath(sysDir, "ipconfig.exe")
-}
-
 // ProtectedIPCDir returns the Admin-owned IPC subdirectory beneath
 // ProtectedBackupDir, or an empty string if ProtectedBackupDir is unavailable.
 func ProtectedIPCDir() string {
@@ -76,8 +64,16 @@ func isProtectedBackupSubpath(path string) bool {
 	if base == "" || strings.TrimSpace(path) == "" {
 		return false
 	}
-	cleanBase := filepath.Clean(base)
-	cleanPath := filepath.Clean(path)
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return false
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	cleanBase := filepath.Clean(absBase)
+	cleanPath := filepath.Clean(absPath)
 	if runtime.GOOS == "windows" {
 		cleanBase = strings.ToLower(cleanBase)
 		cleanPath = strings.ToLower(cleanPath)

@@ -119,7 +119,7 @@ func TestStopWith(t *testing.T) {
 		}
 	})
 
-	t.Run("already exited right after graceful call", func(t *testing.T) {
+	t.Run("already exited skips taskkill", func(t *testing.T) {
 		t.Parallel()
 		var calls []string
 		err := stopWith(
@@ -133,6 +133,33 @@ func TestStopWith(t *testing.T) {
 			func() bool { return false },
 			200*time.Millisecond,
 			5*time.Millisecond,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("calls = %v; want none when Spotify is not running", calls)
+		}
+	})
+
+	t.Run("session negative omits session filter", func(t *testing.T) {
+		t.Parallel()
+		var calls []string
+		checks := 0
+		err := stopWith(
+			context.Background(),
+			`C:\Windows\System32\taskkill.exe`,
+			-1,
+			func(_ context.Context, _ string, args ...string) error {
+				calls = append(calls, strings.Join(args, " "))
+				return nil
+			},
+			func() bool {
+				checks++
+				return checks < 2
+			},
+			200*time.Millisecond,
+			0,
 		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -157,8 +184,8 @@ func TestStopWith(t *testing.T) {
 			25*time.Millisecond,
 			5*time.Millisecond,
 		)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "still running") {
+			t.Fatalf("expected still running error after /F timeout, got: %v", err)
 		}
 		want := []string{"/FI SESSION eq 3 /IM Spotify.exe", "/F /FI SESSION eq 3 /IM Spotify.exe"}
 		if strings.Join(calls, ",") != strings.Join(want, ",") {
@@ -287,10 +314,8 @@ func TestStopWith(t *testing.T) {
 }
 
 func TestRestartWith(t *testing.T) {
-	t.Parallel()
-
+	// Not parallel: subtest mutates global i18n language state (audit H7).
 	t.Run("graceful stop then launch", func(t *testing.T) {
-		t.Parallel()
 		var order []string
 		var launchedPath string
 		err := restartWith(
@@ -342,7 +367,6 @@ func TestRestartWith(t *testing.T) {
 	})
 
 	t.Run("canceled context aborts immediately", func(t *testing.T) {
-		t.Parallel()
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		err := restartWith(
@@ -357,7 +381,6 @@ func TestRestartWith(t *testing.T) {
 	})
 
 	t.Run("stop error propagates", func(t *testing.T) {
-		t.Parallel()
 		err := restartWith(
 			context.Background(),
 			func(_ context.Context) error { return errors.New("stop boom") },
@@ -370,7 +393,6 @@ func TestRestartWith(t *testing.T) {
 	})
 
 	t.Run("launch error propagates", func(t *testing.T) {
-		t.Parallel()
 		err := restartWith(
 			context.Background(),
 			func(_ context.Context) error { return nil },
@@ -443,7 +465,7 @@ func TestAppExecLinkParserAndAllowlist(t *testing.T) {
 	if !isSafeAUMID("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify") {
 		t.Error("valid Spotify AUMID rejected")
 	}
-	for _, bad := range []string{"", "no-bang", `a!b"c`, "a!b c", "a..b!c", "a!b/c", strings.Repeat("a", 260) + "!x"} {
+	for _, bad := range []string{"", "no-bang", "!a", "a!", "a!b!c", `a!b"c`, "a!b c", "a..b!c", "a!b/c", strings.Repeat("a", 260) + "!x"} {
 		if isSafeAUMID(bad) {
 			t.Errorf("unsafe AUMID %q accepted", bad)
 		}

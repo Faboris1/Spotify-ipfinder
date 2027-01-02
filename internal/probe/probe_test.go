@@ -543,7 +543,8 @@ func TestFullCheckConcurrencyBoundAndStage1Canonicalize(t *testing.T) {
 		{Host: "open.spotify.com", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200}},
 		{Host: "api.spotify.com", Path: "/v1/me", Method: http.MethodGet, ExpectedCodes: []int{401}},
 	}
-	res, err := p.FullCheck(context.Background(), []string{ip, ip}, checks)
+	aliasIPs := startLoopbackAliases(t, srv, port, 2)
+	res, err := p.FullCheck(context.Background(), aliasIPs, checks)
 	if err != nil || len(res) != 2 {
 		t.Fatalf("FullCheck: len=%d err=%v", len(res), err)
 	}
@@ -749,7 +750,7 @@ func TestProgressCallbacks(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusUnauthorized)
 	})
-	ip, port := serverHostPort(t, srv)
+	_, port := serverHostPort(t, srv)
 
 	var s1Calls, s1LastDone, s1LastTotal, s1LastAlive atomic.Int64
 	var s2Calls, s2LastDone, s2LastTotal atomic.Int64
@@ -774,7 +775,7 @@ func TestProgressCallbacks(t *testing.T) {
 		},
 	})
 
-	ips := []string{ip, ip, ip, ip}
+	ips := startLoopbackAliases(t, srv, port, 4)
 	alive, err := p.CheckStage1(context.Background(), ips)
 	if err != nil {
 		t.Fatalf("CheckStage1 error: %v", err)
@@ -805,9 +806,28 @@ func TestProgressCallbacks(t *testing.T) {
 	}
 }
 
+func startLoopbackAliases(t *testing.T, primary *httptest.Server, port string, count int) []string {
+	t.Helper()
+	ips := []string{"127.0.0.1"}
+	for i := 2; i <= count; i++ {
+		aliasIP := "127.0.0." + string(rune('0'+i))
+		ln, err := net.Listen("tcp4", aliasIP+":"+port)
+		if err != nil {
+			t.Fatalf("listen %s:%s: %v", aliasIP, port, err)
+		}
+		s := httptest.NewUnstartedServer(primary.Config.Handler)
+		s.Listener = ln
+		s.TLS = primary.TLS
+		s.StartTLS()
+		t.Cleanup(s.Close)
+		ips = append(ips, aliasIP)
+	}
+	return ips
+}
+
 func TestProbeDomainMeasuresTCPConnectRTT(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(250 * time.Millisecond)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	}))
@@ -831,8 +851,8 @@ func TestProbeDomainMeasuresTCPConnectRTT(t *testing.T) {
 	if !ok {
 		t.Fatalf("probeDomain returned ok=false; want true")
 	}
-	if elapsed <= 0 || elapsed >= 80*time.Millisecond {
-		t.Errorf("probeDomain elapsed = %v; want (0, 80ms) measuring TCP connect RTT, not 120ms HTTP sleep", elapsed)
+	if elapsed <= 0 || elapsed >= 150*time.Millisecond {
+		t.Errorf("probeDomain elapsed = %v; want (0, 150ms) measuring TCP connect RTT, not 250ms HTTP sleep", elapsed)
 	}
 }
 
@@ -947,7 +967,7 @@ func TestGeoBlockEmptyGzipAndLocationShortCircuit(t *testing.T) {
 			Body:   io.NopCloser(bytes.NewReader(compressed)),
 		}
 		defer func() { _ = resp.Body.Close() }()
-		if _, err := readGeoBlockBody(resp, maxGeoBlockBodyBytes); err != nil && err != io.ErrUnexpectedEOF {
+		if _, err := readGeoBlockBodyInto(resp, make([]byte, maxGeoBlockBodyBytes)); err != nil && err != io.ErrUnexpectedEOF {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -1091,4 +1111,186 @@ func TestMeasurePings(t *testing.T) {
 			t.Fatal("timed out waiting for MeasurePings exit")
 		}
 	})
+}
+
+func TestStage1ProgressMonotonic(t *testing.T) {
+	const workers = 32
+	const perWorker = 20
+	const total = workers * perWorker
+
+	var prevDone, prevAlive int
+	var calls int
+	p := New(Options{
+		OnStage1Progress: func(done, gotTotal, alive int) {
+			calls++
+			if gotTotal != total {
+				t.Errorf("total = %d; want %d", gotTotal, total)
+			}
+			if done != prevDone+1 {
+				t.Errorf("done jumped from %d to %d", prevDone, done)
+			}
+			if alive < prevAlive || alive > done {
+				t.Errorf("invalid progress snapshot: done=%d alive=%d prevAlive=%d", done, alive, prevAlive)
+			}
+			prevDone = done
+			prevAlive = alive
+		},
+	})
+	var progress stage1Progress
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range perWorker {
+				p.reportStage1(&progress, total, (id+i)%2 == 0)
+			}
+		}(w)
+	}
+	wg.Wait()
+	if calls != total || prevDone != total || prevAlive != total/2 {
+		t.Fatalf("final state: calls=%d done=%d alive=%d; want %d/%d/%d", calls, prevDone, prevAlive, total, total, total/2)
+	}
+}
+
+func TestCheckStage1AndFullCheckDeduplicateIPs(t *testing.T) {
+	var s1Hits, s2Hits atomic.Int64
+	srv := newLocalTLSServerWithCert(t, []string{"open.spotify.com"}, func(w http.ResponseWriter, _ *http.Request) {
+		s1Hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	ip, port := serverHostPort(t, srv)
+	p := New(Options{
+		Port:           port,
+		Timeout:        2 * time.Second,
+		Concurrency:    2,
+		LatencyProbes:  1,
+		RootCAs:        testCertPool(t, srv),
+		AllowNonPublic: true,
+		OnStage2Progress: func(_, _ int) {
+			s2Hits.Add(1)
+		},
+	})
+	dups := []string{ip, " " + ip + " ", ip}
+	alive, err := p.CheckStage1(context.Background(), dups)
+	if err != nil {
+		t.Fatalf("CheckStage1: %v", err)
+	}
+	if len(alive) != 1 || s1Hits.Load() != 1 {
+		t.Fatalf("alive=%v hits=%d; want 1 deduplicated IP and 1 hit", alive, s1Hits.Load())
+	}
+	checks := []domains.DomainCheck{{Host: "open.spotify.com", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200}}}
+	res, err := p.FullCheck(context.Background(), dups, checks)
+	if err != nil {
+		t.Fatalf("FullCheck: %v", err)
+	}
+	if len(res) != 1 || s2Hits.Load() != 2 {
+		t.Fatalf("res=%d s2Hits=%d; want 1 result and 2 probes", len(res), s2Hits.Load())
+	}
+}
+
+func TestMeasurePingsMidRunCancelAfterSuccess(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var hits atomic.Int64
+	srv := newLocalTLSServerWithCert(t, []string{"open.spotify.com"}, func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			cancel()
+			return
+		}
+		<-r.Context().Done()
+	})
+	_, port := serverHostPort(t, srv)
+	ips := startLoopbackAliases(t, srv, port, 2)
+	p := New(Options{Port: port, Timeout: 2 * time.Second, Concurrency: 1, RootCAs: testCertPool(t, srv), AllowNonPublic: true})
+	if got := p.MeasurePings(ctx, ips); got != nil {
+		t.Fatalf("MeasurePings = %v; want nil after mid-run cancel", got)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d; want 1", hits.Load())
+	}
+}
+
+func TestIsValidProbeURL(t *testing.T) {
+	valid := []string{"https://example.com/", "http://example.com:8080/ok"}
+	for _, u := range valid {
+		if !isValidProbeURL(u) {
+			t.Errorf("isValidProbeURL(%q) = false; want true", u)
+		}
+	}
+	invalid := []string{
+		"",
+		"ftp://example.com/",
+		"file:///etc/hosts",
+		"https://user:pass@example.com/",
+		"https:///nohost",
+		"https://example.com/\x00bad",
+		"https:opaque",
+	}
+	for _, u := range invalid {
+		if isValidProbeURL(u) {
+			t.Errorf("isValidProbeURL(%q) = true; want false", u)
+		}
+	}
+}
+
+func TestGzipReaderPoolReuse(t *testing.T) {
+	var gz bytes.Buffer
+	gw := gzip.NewWriter(&gz)
+	_, _ = gw.Write([]byte("hello pooled gzip"))
+	_ = gw.Close()
+	buf := make([]byte, maxGeoBlockBodyBytes)
+
+	// Valid gzip.
+	n, err := readGeoBlockBodyInto(&http.Response{
+		Header: http.Header{"Content-Encoding": []string{"gzip"}},
+		Body:   io.NopCloser(bytes.NewReader(gz.Bytes())),
+	}, buf)
+	if err != nil || string(buf[:n]) != "hello pooled gzip" {
+		t.Fatalf("valid gzip: n=%d err=%v body=%q", n, err, buf[:n])
+	}
+	// Empty gzip body.
+	n, err = readGeoBlockBodyInto(&http.Response{
+		Header: http.Header{"Content-Encoding": []string{"gzip"}},
+		Body:   io.NopCloser(bytes.NewReader(nil)),
+	}, buf)
+	if err != nil || n != 0 {
+		t.Fatalf("empty gzip: n=%d err=%v", n, err)
+	}
+	// Corrupt gzip body.
+	if _, err := readGeoBlockBodyInto(&http.Response{
+		Header: http.Header{"Content-Encoding": []string{"gzip"}},
+		Body:   io.NopCloser(bytes.NewReader([]byte("not gzip"))),
+	}, buf); err == nil {
+		t.Fatal("expected error for corrupt gzip")
+	}
+	// Valid gzip again after empty & corrupt.
+	n, err = readGeoBlockBodyInto(&http.Response{
+		Header: http.Header{"Content-Encoding": []string{"gzip"}},
+		Body:   io.NopCloser(bytes.NewReader(gz.Bytes())),
+	}, buf)
+	if err != nil || string(buf[:n]) != "hello pooled gzip" {
+		t.Fatalf("post-error gzip: n=%d err=%v body=%q", n, err, buf[:n])
+	}
+}
+
+func TestTCPTrackerMeasuresOnlySuccessfulDial(t *testing.T) {
+	srv := newLocalTLSServerWithCert(t, []string{"open.spotify.com"}, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	ip, port := serverHostPort(t, srv)
+	dialer := &net.Dialer{Timeout: time.Second, KeepAlive: -1}
+	var tracker tcpRTTTracker
+	// Simulate slow DNS lookup before dialing.
+	fallbackStart := time.Now().Add(-500 * time.Millisecond)
+	conn, err := tracker.dial(context.Background(), dialer, net.JoinHostPort(ip, port))
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	_ = conn.Close()
+	if got := tracker.elapsed(fallbackStart); got <= 0 || got >= 100*time.Millisecond {
+		t.Fatalf("elapsed = %v; want pure TCP connect RTT << 500ms", got)
+	}
 }

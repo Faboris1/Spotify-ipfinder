@@ -45,20 +45,33 @@ var extraCDNDomainList = []DomainCheck{
 }
 
 func cloneChecks(src []DomainCheck) []DomainCheck {
-	out := make([]DomainCheck, len(src))
-	for i, d := range src {
+	out := make([]DomainCheck, 0, len(src))
+	return appendClonedChecks(out, src)
+}
+
+func appendClonedChecks(dst, src []DomainCheck) []DomainCheck {
+	for _, d := range src {
 		d.ExpectedCodes = slices.Clone(d.ExpectedCodes)
-		out[i] = d
+		dst = append(dst, d)
 	}
-	return out
+	return dst
+}
+
+// DefaultDomainCount returns the number of checks in DefaultDomains without allocating.
+func DefaultDomainCount(includeExtraCDN bool) int {
+	if includeExtraCDN {
+		return len(defaultDomainList) + len(extraCDNDomainList)
+	}
+	return len(defaultDomainList)
 }
 
 // DefaultDomains returns a copy of the 18 default Spotify domain checks,
 // optionally appending ExtraCDNDomains when includeExtraCDN is true.
 func DefaultDomains(includeExtraCDN bool) []DomainCheck {
-	out := cloneChecks(defaultDomainList)
+	out := make([]DomainCheck, 0, DefaultDomainCount(includeExtraCDN))
+	out = appendClonedChecks(out, defaultDomainList)
 	if includeExtraCDN {
-		out = append(out, ExtraCDNDomains()...)
+		out = appendClonedChecks(out, extraCDNDomainList)
 	}
 	return out
 }
@@ -70,24 +83,34 @@ func ExtraCDNDomains() []DomainCheck {
 
 // AllManagedHosts returns the unique hostnames managed by DefaultDomains, preserving order.
 func AllManagedHosts(includeExtraCDN bool) []string {
-	checks := DefaultDomains(includeExtraCDN)
-	seen := make(map[string]struct{}, len(checks))
-	hosts := make([]string, 0, len(checks))
-	for _, c := range checks {
-		if _, exists := seen[c.Host]; exists {
-			continue
+	hosts := make([]string, 0, DefaultDomainCount(includeExtraCDN))
+	for i := range defaultDomainList {
+		hosts = append(hosts, defaultDomainList[i].Host)
+	}
+	if includeExtraCDN {
+		for i := range extraCDNDomainList {
+			hosts = append(hosts, extraCDNDomainList[i].Host)
 		}
-		seen[c.Host] = struct{}{}
-		hosts = append(hosts, c.Host)
 	}
 	return hosts
 }
 
-var lightDomainList = []DomainCheck{
-	{Host: "open.spotify.com", Path: "/", Method: http.MethodGet, ExpectedCodes: []int{200}, CheckGeoBlock: true},
-	{Host: "api.spotify.com", Path: "/v1/me", Method: http.MethodGet, ExpectedCodes: []int{401}},
-	{Host: "accounts.spotify.com", Path: "/login", Method: http.MethodGet, ExpectedCodes: []int{200, 307}, CheckGeoBlock: true},
-	{Host: "misc.scdn.co", Path: "/liked-songs/liked-songs-300.png", Method: http.MethodHead, ExpectedCodes: []int{200}},
+// lightDomainList references matching entries from defaultDomainList with
+// open.spotify.com guaranteed at index 0.
+var lightDomainList = buildLightDomainList()
+
+func buildLightDomainList() []DomainCheck {
+	order := [...]string{"open.spotify.com", "api.spotify.com", "accounts.spotify.com", "misc.scdn.co"}
+	out := make([]DomainCheck, 0, len(order))
+	for _, host := range order {
+		for _, d := range defaultDomainList {
+			if d.Host == host {
+				out = append(out, d)
+				break
+			}
+		}
+	}
+	return out
 }
 
 var internetProbeURLList = []string{
@@ -96,7 +119,8 @@ var internetProbeURLList = []string{
 	"https://www.cloudflare.com/",
 }
 
-var spotifyHostSuffixes = []string{"spotify.com", "scdn.co", "spotifycdn.com", "spotifycdn.net"}
+// Precomputed dotted lowercase suffixes enable zero-alloc zone matching.
+var spotifyHostSuffixes = []string{".spotify.com", ".scdn.co", ".spotifycdn.com", ".spotifycdn.net"}
 
 // LightCheckDomains returns a copy of the four lightweight checks used by the watchdog.
 func LightCheckDomains() []DomainCheck {
@@ -110,37 +134,68 @@ func InternetProbeURLs() []string {
 
 // IsSpotifyHostname reports whether host is a Spotify-owned hostname: one of the
 // spotify.com, scdn.co, spotifycdn.com or spotifycdn.net zones or a subdomain of them.
-// Matching is case-insensitive; surrounding spaces and a single trailing dot are
+// Matching is ASCII case-insensitive without Unicode folding (rejecting characters
+// such as U+212A Kelvin sign); surrounding spaces and a single trailing dot are
 // ignored. Hosts that are empty, contain whitespace, separators or other characters
 // outside RFC hostname syntax, or merely end with a zone name (evilspotify.com) are rejected.
 func IsSpotifyHostname(host string) bool {
 	h := strings.TrimSpace(host)
 	h = strings.TrimSuffix(h, ".")
-	h = strings.ToLower(h)
-	if !validHostnameSyntax(h) {
+	if !validASCIIHostname(h) {
 		return false
 	}
-	for _, zone := range spotifyHostSuffixes {
-		if h == zone || strings.HasSuffix(h, "."+zone) {
+	for _, suffix := range spotifyHostSuffixes {
+		if len(h) == len(suffix)-1 && asciiEqualLower(h, suffix[1:]) {
+			return true
+		}
+		if len(h) >= len(suffix) && asciiEqualLower(h[len(h)-len(suffix):], suffix) {
 			return true
 		}
 	}
 	return false
 }
 
-func validHostnameSyntax(h string) bool {
+func validASCIIHostname(h string) bool {
 	if h == "" || len(h) > 253 {
 		return false
 	}
-	for label := range strings.SplitSeq(h, ".") {
-		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for i := range len(label) {
-			c := label[i]
-			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+	labelLen := 0
+	for i := range len(h) {
+		c := h[i]
+		if c == '.' {
+			if labelLen == 0 || h[i-1] == '-' {
 				return false
 			}
+			labelLen = 0
+			continue
+		}
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '-' {
+			return false
+		}
+		if labelLen == 0 && c == '-' {
+			return false
+		}
+		labelLen++
+		if labelLen > 63 {
+			return false
+		}
+	}
+	return labelLen > 0 && h[len(h)-1] != '-'
+}
+
+func asciiEqualLower(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
 		}
 	}
 	return true

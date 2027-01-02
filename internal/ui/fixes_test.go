@@ -51,8 +51,40 @@ func TestRunLanguagePickerNilCtxAndCancel(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled ctx picker err = %v; want context.Canceled", err)
 	}
-	// Verify countdown with disabled watchdog.
+	// Countdown with disabled watchdog.
 	if got := formatWatchCountdown(watchdog.Snapshot{WatchdogEnabled: false, State: watchdog.StateOK, NextCheckAt: time.Now().Add(time.Minute)}, time.Now()); got != i18n.T("ui.watch.paused") {
 		t.Fatalf("disabled watchdog countdown = %q", got)
+	}
+}
+
+func TestReadLineByteByByteCapAndSanitizeCoverage(t *testing.T) {
+	// Cap stored bytes at maxPlainLineBytes while discarding excess until '\n'.
+	huge := strings.Repeat("a", maxPlainLineBytes+1024) + "\nnext"
+	r := strings.NewReader(huge)
+	line, err := readLineByteByByte(context.Background(), r)
+	if err != nil {
+		t.Fatalf("readLineByteByByte err = %v", err)
+	}
+	if len(line) != maxPlainLineBytes {
+		t.Fatalf("readLineByteByByte len = %d; want %d", len(line), maxPlainLineBytes)
+	}
+	rest := make([]byte, 4)
+	n, _ := r.Read(rest)
+	if string(rest[:n]) != "next" {
+		t.Fatalf("remaining stream after newline = %q; want \"next\"", string(rest[:n]))
+	}
+
+	// SanitizeText coverage across renderers and models.
+	const dirty = "ok\x1b]0;pwn\x07\u202e!"
+	var buf bytes.Buffer
+	RenderStatus(&buf, Theme{}, StatusInfo{Active: true, IP: dirty, DomainCount: 1})
+	RenderMenu(&buf, Theme{}, []MenuItem{{Key: "1\x1b[31m", Title: dirty, Hint: dirty}})
+	RenderPrompt(&buf, Theme{}, dirty)
+	buf.WriteString(FormatWorkingTable(Theme{}, []TableRow{{Index: 1, IP: dirty, Passed: 1, Total: 1, Working: true}}, 1, -1))
+	buf.WriteString(newConfirmModel(Theme{}, dirty, true).View())
+	buf.WriteString(renderWatchCard(Theme{}, watchdog.Snapshot{State: watchdog.StateOK, ActiveIP: dirty}, time.Now(), false))
+	out := buf.String()
+	if strings.ContainsRune(out, '\x1b') || strings.Contains(out, "pwn") || strings.ContainsRune(out, '\u202e') {
+		t.Fatalf("unsanitized escape/OSC/BiDi leaked:\n%q", out)
 	}
 }

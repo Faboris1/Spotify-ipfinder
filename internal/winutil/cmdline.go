@@ -14,27 +14,30 @@ func FormatCommandLine(args []string) string {
 		if i > 0 {
 			sb.WriteByte(' ')
 		}
-		sb.WriteString(quoteCommandLineArg(arg))
+		appendQuotedArg(&sb, arg)
 	}
 	return sb.String()
 }
 
-func quoteCommandLineArg(arg string) string {
-	if len(arg) == 0 {
-		return `""`
-	}
-	needsQuote := false
+func needsCommandLineQuote(arg string) bool {
 	for i := 0; i < len(arg); i++ {
 		if arg[i] == ' ' || arg[i] == '\t' || arg[i] == '"' {
-			needsQuote = true
-			break
+			return true
 		}
 	}
-	if !needsQuote {
-		return arg
-	}
+	return false
+}
 
-	var sb strings.Builder
+func appendQuotedArg(sb *strings.Builder, arg string) {
+	if len(arg) == 0 {
+		sb.WriteString(`""`)
+		return
+	}
+	if !needsCommandLineQuote(arg) {
+		sb.WriteString(arg)
+		return
+	}
+	sb.Grow(len(arg) + 2)
 	sb.WriteByte('"')
 	backslashes := 0
 	for i := 0; i < len(arg); i++ {
@@ -42,23 +45,22 @@ func quoteCommandLineArg(arg string) string {
 		case '\\':
 			backslashes++
 		case '"':
-			for j := 0; j < backslashes*2+1; j++ {
-				sb.WriteByte('\\')
-			}
+			writeBackslashes(sb, backslashes*2+1)
 			sb.WriteByte('"')
 			backslashes = 0
 		default:
-			for j := 0; j < backslashes; j++ {
-				sb.WriteByte('\\')
-			}
+			writeBackslashes(sb, backslashes)
 			backslashes = 0
 			sb.WriteByte(arg[i])
 		}
 	}
 	// Double trailing backslashes before the closing quote.
-	for j := 0; j < backslashes*2; j++ {
+	writeBackslashes(sb, backslashes*2)
+	sb.WriteByte('"')
+}
+
+func writeBackslashes(sb *strings.Builder, n int) {
+	for i := 0; i < n; i++ {
 		sb.WriteByte('\\')
 	}
-	sb.WriteByte('"')
-	return sb.String()
 }

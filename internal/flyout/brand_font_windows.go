@@ -25,6 +25,9 @@ var (
 
 	brandFontOnce   sync.Once
 	brandFontFamily uintptr
+
+	brandWordmarkPart1UTF16, _ = windows.UTF16FromString(brandWordmarkPart1)
+	brandWordmarkPart2UTF16, _ = windows.UTF16FromString(brandWordmarkPart2)
 )
 
 const (
@@ -70,8 +73,8 @@ func loadEmbeddedFontFamily(data []byte) (uintptr, uintptr) {
 		return 0, 0
 	}
 	var count, found int32
-	procGdipGetFontCollectionFamilyCount.Call(pfc, uintptr(unsafe.Pointer(&count)))
-	if count < 1 {
+	st, _, _ = procGdipGetFontCollectionFamilyCount.Call(pfc, uintptr(unsafe.Pointer(&count)))
+	if st != 0 || count < 1 || count > 64 {
 		deletePrivateFontCollection(pfc)
 		return 0, 0
 	}
@@ -109,10 +112,13 @@ func (gp *gpGraphics) brandWordmarkFont() (font uintptr, owned bool) {
 
 func newTypoStringFormat() uintptr {
 	var genSF, sf uintptr
-	if st, _, _ := procGdipStringFormatGetGenericTypographic.Call(uintptr(unsafe.Pointer(&genSF))); st != 0 || genSF == 0 {
-		return 0
+	if st, _, _ := procGdipStringFormatGetGenericTypographic.Call(uintptr(unsafe.Pointer(&genSF))); st == 0 && genSF != 0 {
+		procGdipCloneStringFormat.Call(genSF, uintptr(unsafe.Pointer(&sf)))
 	}
-	if st, _, _ := procGdipCloneStringFormat.Call(genSF, uintptr(unsafe.Pointer(&sf))); st != 0 || sf == 0 {
+	if sf == 0 {
+		procGdipCreateStringFormat.Call(0, 0, uintptr(unsafe.Pointer(&sf)))
+	}
+	if sf == 0 {
 		return 0
 	}
 	procGdipSetStringFormatAlign.Call(sf, gpStringAlignNear)
@@ -121,14 +127,13 @@ func newTypoStringFormat() uintptr {
 	return sf
 }
 
-func (gp *gpGraphics) measureTypoLogicalWidth(text string, font, sf uintptr, maxW, maxH float32) float32 {
-	u16, err := windows.UTF16FromString(text)
-	if err != nil || len(u16) <= 1 {
-		return 0
+func (gp *gpGraphics) measureTypoLogicalWidth(u16 []uint16, font, sf uintptr, maxW, maxH float32) (float32, bool) {
+	if len(u16) <= 1 {
+		return 0, false
 	}
 	layout := gpRectF{X: 0, Y: 0, W: gp.sc(maxW), H: gp.sc(maxH)}
 	var bound gpRectF
-	procGdipMeasureString.Call(
+	st, _, _ := procGdipMeasureString.Call(
 		gp.g,
 		uintptr(unsafe.Pointer(&u16[0])),
 		uintptr(len(u16)-1),
@@ -140,14 +145,17 @@ func (gp *gpGraphics) measureTypoLogicalWidth(text string, font, sf uintptr, max
 		0,
 	)
 	runtime.KeepAlive(u16)
-	return float32(float64(bound.W) / gp.scale)
+	runtime.KeepAlive(&layout)
+	if st != 0 {
+		return 0, false
+	}
+	return float32(float64(bound.W) / gp.scale), true
 }
 
 func (gp *gpGraphics) ensureWordmarkCache() bool {
 	if gp.wordmarkReady {
 		return gp.wordmarkFont != 0 && gp.wordmarkSF != 0
 	}
-	gp.wordmarkReady = true
 	font, owned := gp.brandWordmarkFont()
 	if font == 0 {
 		return false
@@ -159,15 +167,24 @@ func (gp *gpGraphics) ensureWordmarkCache() bool {
 		}
 		return false
 	}
+	part1W, ok := gp.measureTypoLogicalWidth(brandWordmarkPart1UTF16, font, sf, 400, 48)
+	if !ok {
+		if owned {
+			procGdipDeleteFont.Call(font)
+		}
+		procGdipDeleteStringFormat.Call(sf)
+		return false
+	}
 	gp.wordmarkFont = font
 	gp.wordmarkOwned = owned
 	gp.wordmarkSF = sf
-	gp.wordmarkPart1W = gp.measureTypoLogicalWidth(brandWordmarkPart1, font, sf, 400, 48)
+	gp.wordmarkPart1W = part1W
+	gp.wordmarkReady = true
 	return true
 }
 
-func (gp *gpGraphics) drawWordmarkRun(text string, r Rect, font, sf uintptr, argb uint32) {
-	if r.W <= 0 {
+func (gp *gpGraphics) drawWordmarkRun(u16 []uint16, r Rect, font, sf uintptr, argb uint32) {
+	if r.W <= 0 || len(u16) <= 1 {
 		return
 	}
 	b, owned := gp.getSolidBrush(argb)
@@ -176,10 +193,6 @@ func (gp *gpGraphics) drawWordmarkRun(text string, r Rect, font, sf uintptr, arg
 	}
 	if owned {
 		defer procGdipDeleteBrush.Call(b)
-	}
-	u16, err := windows.UTF16FromString(text)
-	if err != nil || len(u16) <= 1 {
-		return
 	}
 	rf := gpRectF{X: gp.sc(r.X), Y: gp.sc(r.Y), W: gp.sc(r.W), H: gp.sc(r.H)}
 	procGdipDrawString.Call(
@@ -192,6 +205,7 @@ func (gp *gpGraphics) drawWordmarkRun(text string, r Rect, font, sf uintptr, arg
 		b,
 	)
 	runtime.KeepAlive(u16)
+	runtime.KeepAlive(&rf)
 }
 
 // drawBrandWordmark renders the two-tone Fredoka SemiBold header wordmark
@@ -200,11 +214,10 @@ func (gp *gpGraphics) drawBrandWordmark(r Rect) {
 	if !gp.ensureWordmarkCache() {
 		return
 	}
-	procGdipSetTextRenderingHint.Call(gp.g, gpTextRenderingAntiAliasGridFit)
 	nr := Rect{X: r.X, Y: r.Y + brandWordmarkOpticalDY, W: r.W, H: r.H}
 	spotifyW := gp.wordmarkPart1W
-	gp.drawWordmarkRun(brandWordmarkPart1, nr, gp.wordmarkFont, gp.wordmarkSF, ColorTextPrimary)
-	gp.drawWordmarkRun(brandWordmarkPart2, Rect{
+	gp.drawWordmarkRun(brandWordmarkPart1UTF16, nr, gp.wordmarkFont, gp.wordmarkSF, ColorTextPrimary)
+	gp.drawWordmarkRun(brandWordmarkPart2UTF16, Rect{
 		X: nr.X + spotifyW,
 		Y: nr.Y,
 		W: nr.W - spotifyW,

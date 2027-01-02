@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -60,9 +60,19 @@ jobs:
             echo "Checked-out commit ($HEAD_COMMIT) does not match tag $TAG ($TAG_COMMIT)" >&2
             exit 1
           fi
-          echo "Verified tag $TAG -> $TAG_COMMIT"
+          VERSION="${TAG#v}"
+          MAIN_VERSION="$(sed -nE 's/^var[[:space:]]+appVersion[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' cmd/Spotify-ipfinder/main.go)"
+          if [ -z "$MAIN_VERSION" ] || [ "$(printf '%s\n' "$MAIN_VERSION" | wc -l)" -ne 1 ]; then
+            echo "Failed to extract a single default appVersion from cmd/Spotify-ipfinder/main.go" >&2
+            exit 1
+          fi
+          if [ "$MAIN_VERSION" != "$VERSION" ]; then
+            echo "appVersion mismatch: cmd/Spotify-ipfinder/main.go has '$MAIN_VERSION', release tag expects '$VERSION'" >&2
+            exit 1
+          fi
+          echo "Verified tag $TAG (appVersion=$MAIN_VERSION) -> $TAG_COMMIT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag_commit=$TAG_COMMIT" >> "$GITHUB_OUTPUT"
 
       - name: Check formatting (gofmt)
@@ -99,8 +109,14 @@ jobs:
         run: |
           set -euo pipefail
           out="${RUNNER_TEMP}/go-test.out"
-          go test -count=1 -timeout=60s -cover ./... | tee "$out"
+          # Pure-Go unsafe pointer checks on Windows without requiring MinGW gcc for -race.
+          go test -gcflags=all=-d=checkptr -count=1 -timeout=60s -cover ./... | tee "$out"
           awk '
+            /\[no test files\]/ {
+              printf "FAIL: %s has no test files (fails >=80.0%% coverage floor)\n", $2 > "/dev/stderr"
+              fail = 1
+              next
+            }
             /coverage: [0-9.]+% of statements/ {
               pkg = $2
               for (i = 1; i <= NF; i++) {

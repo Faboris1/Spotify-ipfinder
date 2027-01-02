@@ -63,16 +63,18 @@ func (m *selectModel) clampOffset() {
 }
 
 func (m selectModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if ws, ok := msg.(tea.WindowSizeMsg); ok {
-		m.height = ws.Height
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.height = msg.Height
 		m.clampOffset()
 		return m, nil
+	case tea.KeyMsg:
+		return m.handleKey(msg.String())
 	}
-	km, ok := msg.(tea.KeyMsg)
-	if !ok {
-		return m, nil
-	}
-	key := km.String()
+	return m, nil
+}
+
+func (m selectModel) handleKey(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "up", "k":
 		if len(m.rows) > 0 {
@@ -148,15 +150,7 @@ func RunSelectIP(ctx context.Context, in io.Reader, out io.Writer, t Theme, rows
 	if len(rows) == 0 {
 		return 0, ErrCancelled
 	}
-	opts := []tea.ProgramOption{
-		tea.WithInput(in),
-		tea.WithOutput(out),
-		tea.WithContext(ctx),
-	}
-	if ctx != nil {
-		opts = append(opts, tea.WithoutSignalHandler())
-	}
-	prog := tea.NewProgram(newSelectModel(t, rows, totalDomains), opts...)
+	prog := newInlineProgram(ctx, in, out, newSelectModel(t, rows, totalDomains))
 	final, err := prog.Run()
 	if err != nil {
 		return 0, err

@@ -154,6 +154,16 @@ func TestRunElevatedWaitWith(t *testing.T) {
 		if !errors.Is(err, context.Canceled) || calls != 1 {
 			t.Fatalf("err=%v calls=%d", err, calls)
 		}
+		// slice <= 0 falls back safely to waitPollSlice instead of hanging indefinitely.
+		err = pollWait(context.Background(), func(_ uintptr, ms uint32) (uint32, error) {
+			if ms == infiniteWait {
+				t.Error("pollWait with slice<=0 must not pass infiniteWait")
+			}
+			return waitObject0, nil
+		}, 1, 0, 0)
+		if err != nil {
+			t.Fatalf("pollWait(slice=0): %v", err)
+		}
 	})
 }
 

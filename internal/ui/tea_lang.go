@@ -17,6 +17,7 @@ const (
 	langPickerMaxTry  = 3
 	langPickerPrompt  = "Выберите номер [1–2] / Choose [1–2]:"
 	langPickerInvalid = "Введите 1 или 2 / Enter 1 or 2"
+	maxPlainLineBytes = 4096
 )
 
 type langOption struct {
@@ -128,15 +129,7 @@ func RunLanguagePicker(ctx context.Context, in io.Reader, out io.Writer, t Theme
 	if !t.Animate {
 		return runPlainLanguagePicker(ctx, in, out, t, appName, version)
 	}
-	opts := []tea.ProgramOption{
-		tea.WithInput(in),
-		tea.WithOutput(out),
-		tea.WithContext(ctx),
-	}
-	if ctx != nil {
-		opts = append(opts, tea.WithoutSignalHandler())
-	}
-	prog := tea.NewProgram(newLangModel(t, appName, version), opts...)
+	prog := newInlineProgram(ctx, in, out, newLangModel(t, appName, version))
 	final, err := prog.Run()
 	if err != nil {
 		return "", err
@@ -218,7 +211,9 @@ func readLineByteByByte(ctx context.Context, in io.Reader) (string, error) {
 		}
 		n, err := in.Read(buf[:])
 		if n > 0 {
-			b.WriteByte(buf[0])
+			if b.Len() < maxPlainLineBytes {
+				b.WriteByte(buf[0])
+			}
 			if buf[0] == '\n' {
 				return b.String(), nil
 			}

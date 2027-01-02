@@ -685,7 +685,7 @@ func TestRemoveAndRestoreHostsAutoPause(t *testing.T) {
 	// Admin RestoreHosts succeeds, flushes DNS, and auto-pauses when orig backup exists.
 	h.svc.SetManualPaused(false)
 	h.isAdmin = true
-	if err := os.WriteFile(h.svc.origBackupPath(), []byte("127.0.0.1 localhost\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(h.svc.backupDir(), hosts.OrigBackupName), []byte("127.0.0.1 localhost\n"), 0o600); err != nil {
 		t.Fatalf("write orig backup: %v", err)
 	}
 	if err := h.svc.RestoreHosts(ctx, false); err != nil {
@@ -922,8 +922,8 @@ func TestWatchdogRegressionFixes(t *testing.T) {
 		if got := h.svc.backupDir(); got != protDir {
 			t.Fatalf("backupDir(admin) = %q; want %q", got, protDir)
 		}
-		if got := h.svc.origBackupPath(); got != protDir+string(os.PathSeparator)+hosts.OrigBackupName {
-			t.Fatalf("origBackupPath(admin) = %q; want under %q", got, protDir)
+		if got := filepath.Join(h.svc.backupDir(), hosts.OrigBackupName); got != protDir+string(os.PathSeparator)+hosts.OrigBackupName {
+			t.Fatalf("backupDir(admin) orig path = %q; want under %q", got, protDir)
 		}
 		if _, err := h.svc.updateHosts("1.1.1.1", []string{"open.spotify.com"}, nil, []string{"open.spotify.com"}, 5, false); err != nil {
 			t.Fatalf("updateHosts failed: %v", err)
@@ -934,8 +934,8 @@ func TestWatchdogRegressionFixes(t *testing.T) {
 		if _, _, err := h.svc.restoreHostsAdmin(); err != nil {
 			t.Fatalf("restoreHostsAdmin failed: %v", err)
 		}
-		if len(ensured) != 4 || ensured[0] != protDir {
-			t.Fatalf("expected EnsureProtectedDir called before hosts writes/restore, got %v", ensured)
+		if len(ensured) != 3 || ensured[0] != protDir {
+			t.Fatalf("expected EnsureProtectedDir called once per op (3 total), got %v", ensured)
 		}
 		ensureErr = errors.New("acl denied")
 		if _, err := h.svc.updateHosts("1.1.1.1", []string{"open.spotify.com"}, nil, []string{"open.spotify.com"}, 5, false); err == nil {
@@ -984,9 +984,6 @@ func TestWatchdogRegressionFixes(t *testing.T) {
 			}
 			if got := h.svc.backupDir(); got != "" {
 				t.Fatalf("backupDir(empty=%q) = %q; want empty (never DataDir)", emptyDir, got)
-			}
-			if got := h.svc.origBackupPath(); got != "" {
-				t.Fatalf("origBackupPath(empty=%q) = %q; want empty", emptyDir, got)
 			}
 			if _, err := h.svc.updateHosts("1.1.1.1", []string{"open.spotify.com"}, nil, []string{"open.spotify.com"}, 5, false); !errors.Is(err, errProtectedBackupDirUnset) {
 				t.Fatalf("updateHosts(empty=%q) err=%v; want errProtectedBackupDirUnset", emptyDir, err)

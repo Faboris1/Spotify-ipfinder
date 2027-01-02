@@ -5,6 +5,9 @@ package ui
 import (
 	"io"
 	"os"
+	"runtime"
+
+	"golang.org/x/sys/unix"
 )
 
 // InitConsole is a no-op on non-Windows platforms.
@@ -12,17 +15,15 @@ func InitConsole() func() {
 	return func() {}
 }
 
-// IsTTY reports whether w is backed by a character device terminal.
+// IsTTY reports whether w is backed by an interactive terminal device.
 func IsTTY(w io.Writer) bool {
 	f, ok := w.(*os.File)
 	if !ok || f == nil {
 		return false
 	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (info.Mode() & os.ModeCharDevice) != 0
+	_, err := unix.IoctlGetTermios(int(f.Fd()), ioctlReadTermios)
+	runtime.KeepAlive(f)
+	return err == nil
 }
 
 // IsStandaloneConsole always returns false on non-Windows platforms.

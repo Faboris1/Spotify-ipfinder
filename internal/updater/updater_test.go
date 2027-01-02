@@ -766,5 +766,128 @@ func TestSecurityHelpersAndSemver(t *testing.T) {
 		if _, ok := parseSemver("v1.2.3-bad!"); ok {
 			t.Fatal("expected invalid prerelease char rejected")
 		}
+		for _, bad := range []string{
+			"v2.4.0+",
+			`v2.4.0+"evil`,
+			"v2.4.0+a b",
+			"v2.4.0+a..b",
+			"v2.4.0+a+b",
+			"1.0.0-a..b",
+			"1.0.0-.alpha",
+			"1.0.0-alpha.",
+		} {
+			if _, ok := parseSemver(bad); ok {
+				t.Errorf("expected parseSemver(%q) invalid", bad)
+			}
+		}
+		if _, _, _, _, ok := ParseSemver("v2.4.0+build.1"); !ok {
+			t.Fatal("expected valid build metadata accepted")
+		}
+	})
+}
+
+func TestUpdaterRegressionsH05M11L09(t *testing.T) {
+	hashA := sha256Hex([]byte("bin-a"))
+	hashB := sha256Hex([]byte("bin-b"))
+
+	t.Run("H05 malformed build metadata rejected in location and release", func(t *testing.T) {
+		for _, badLoc := range []string{
+			"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.4.0+",
+			`https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.4.0+"evil`,
+			"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.4.0+a%20b",
+		} {
+			if _, _, ok := parseLatestTagLocation(badLoc); ok {
+				t.Errorf("expected parseLatestTagLocation(%q) rejected", badLoc)
+			}
+		}
+		rel := validReleasePayload(`v2.4.0+"evil`, "sha256:"+hashA, "", "", 10)
+		if _, _, err := buildReleaseAsset(rel, "v2.3.0"); err == nil {
+			t.Fatal("expected buildReleaseAsset to reject malformed build metadata")
+		}
+	})
+
+	t.Run("M11 API path pinning prerelease tag and repo URL tightening", func(t *testing.T) {
+		for _, badAPI := range []string{
+			"https://api.github.com/repos/evil/repo/releases/latest",
+			"https://api.github.com/repos/Faboris1/Spotify-ipfinder/",
+			"https://api.github.com/repos/Faboris1/Spotify-ipfinder/../other/releases/latest",
+		} {
+			if err := validateAPIURL(badAPI); err == nil {
+				t.Errorf("expected validateAPIURL(%q) rejected", badAPI)
+			}
+		}
+		if err := validateAPIURL(LatestReleaseAPIURL); err != nil {
+			t.Fatalf("expected LatestReleaseAPIURL allowed: %v", err)
+		}
+		// Prerelease semver tag with Prerelease=false ignored in both Stage 1 and Stage 2.
+		preRel := validReleasePayload("v2.5.0-rc.1", "sha256:"+hashA, "", "", 10)
+		preRel.Prerelease = false
+		if _, avail, err := buildReleaseAsset(preRel, "v2.3.0"); err != nil || avail {
+			t.Fatalf("expected prerelease semver tag ignored, avail=%v err=%v", avail, err)
+		}
+		if _, _, ok := parseLatestTagLocation("https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.5.0-rc.1"); ok {
+			t.Fatal("expected Stage-1 to reject prerelease semver tag")
+		}
+		// Tightened validateRepoURL rejects quotes, query, fragment.
+		for _, badRepo := range []string{
+			`https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.4.0"`,
+			"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.4.0?x=1",
+			"https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.4.0#frag",
+		} {
+			if err := validateRepoURL(badRepo, githubRepoPathPrefix, "release html_url"); err == nil {
+				t.Errorf("expected validateRepoURL(%q) rejected", badRepo)
+			}
+		}
+	})
+
+	t.Run("L09 content-length mismatch fast-fails", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "200")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("a"), 200))
+		}))
+		defer srv.Close()
+
+		asset := ReleaseAsset{DownloadURL: srv.URL, SHA256: hashA, Size: 100}
+		if _, err := DownloadAndVerify(context.Background(), srv.Client(), asset, t.TempDir(), nil); err == nil || !strings.Contains(err.Error(), "content length") {
+			t.Fatalf("expected content length mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("L09 progress pct clamped and throttle preserved when stream exceeds total", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("x"), 256<<10) // 256 KiB
+		var calls int
+		var lastPct int
+		got, err := copyWithHashAndProgress(context.Background(), bytes.NewBuffer(nil), bytes.NewReader(payload), 1024, func(d, tot int64) {
+			calls++
+			p := int(min(d*100/tot, 100))
+			if p > lastPct {
+				lastPct = p
+			}
+		})
+		if err != nil {
+			t.Fatalf("copyWithHashAndProgress: %v", err)
+		}
+		if got != sha256Hex(payload) {
+			t.Fatalf("hash mismatch: got %s", got)
+		}
+		if calls > 6 || lastPct != 100 {
+			t.Fatalf("expected throttled callbacks (<=6) and pct=100, got calls=%d lastPct=%d", calls, lastPct)
+		}
+	})
+
+	t.Run("L09 extractBodySHA256 ignores unrelated hash after prose mentioning asset", func(t *testing.T) {
+		body := fmt.Sprintf("Fixed startup bug in %s.\nCommit: %s\n\nSHA-256: %s\n", ExpectedAssetName, hashB, hashA)
+		got, err := extractBodySHA256(body, ExpectedAssetName)
+		if err != nil || got != hashA {
+			t.Fatalf("got=%q err=%v; want=%q", got, err, hashA)
+		}
+	})
+
+	t.Run("L08 noRedirectClient handles nil", func(t *testing.T) {
+		c := noRedirectClient(nil)
+		if c == nil || !errors.Is(c.CheckRedirect(nil, nil), http.ErrUseLastResponse) {
+			t.Fatal("expected nil-safe noRedirectClient returning http.ErrUseLastResponse")
+		}
 	})
 }

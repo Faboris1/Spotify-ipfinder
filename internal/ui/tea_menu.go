@@ -94,9 +94,7 @@ func (m menuModel) View() string {
 	return b.String()
 }
 
-// RunMenu runs an inline Bubble Tea menu selector and returns the chosen MenuItem.Key.
-// Pressing q, Esc, or Ctrl+C returns "0", nil.
-func RunMenu(ctx context.Context, in io.Reader, out io.Writer, t Theme, appName, version, statusLine string, items []MenuItem) (string, error) {
+func newInlineProgram(ctx context.Context, in io.Reader, out io.Writer, model tea.Model) *tea.Program {
 	opts := []tea.ProgramOption{
 		tea.WithInput(in),
 		tea.WithOutput(out),
@@ -105,7 +103,13 @@ func RunMenu(ctx context.Context, in io.Reader, out io.Writer, t Theme, appName,
 	if ctx != nil {
 		opts = append(opts, tea.WithoutSignalHandler())
 	}
-	prog := tea.NewProgram(newMenuModel(t, appName, version, statusLine, items), opts...)
+	return tea.NewProgram(model, opts...)
+}
+
+// RunMenu runs an inline Bubble Tea menu selector and returns the chosen MenuItem.Key.
+// Pressing q, Esc, or Ctrl+C returns "0", nil.
+func RunMenu(ctx context.Context, in io.Reader, out io.Writer, t Theme, appName, version, statusLine string, items []MenuItem) (string, error) {
+	prog := newInlineProgram(ctx, in, out, newMenuModel(t, appName, version, statusLine, items))
 	final, err := prog.Run()
 	if err != nil {
 		return "", err

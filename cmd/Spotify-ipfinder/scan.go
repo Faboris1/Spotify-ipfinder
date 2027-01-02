@@ -4,16 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
+	appcfg "github.com/Faboris1/Spotify-ipfinder/internal/config"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
-	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
-	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 	"github.com/Faboris1/Spotify-ipfinder/internal/ui"
@@ -72,119 +69,6 @@ func toTableRows(working []probe.IPResult, totalDomains, minPass int) []ui.Table
 	return rows
 }
 
-func resolveCLIBackupDir(d deps) (string, error) {
-	if d.isAdmin == nil || !d.isAdmin() || d.allowCustomHostsPath {
-		return d.baseDir, nil
-	}
-	protectedDir := d.protectedBackupDir
-	if protectedDir == "" {
-		protectedDir = hosts.ProtectedBackupDir()
-	}
-	if protectedDir == "" {
-		if runtime.GOOS == "windows" {
-			return "", errors.New(i18n.T("elev.err.backup_dir_unset"))
-		}
-		return d.baseDir, nil
-	}
-	ensureFn := d.ensureProtectedDir
-	if ensureFn == nil {
-		ensureFn = hosts.EnsureProtectedDir
-	}
-	if err := ensureFn(protectedDir); err != nil {
-		return "", fmt.Errorf(i18n.T("elev.err.backup_dir_prep"), err)
-	}
-	return protectedDir, nil
-}
-
-func removeManagedViaDeps(d deps, managed []string) (bool, error) {
-	backupDir, err := resolveCLIBackupDir(d)
-	if err != nil {
-		return false, err
-	}
-	if d.removeManagedResult != nil {
-		return d.removeManagedResult(d.hostsPath, backupDir, managed)
-	}
-	if err := d.removeManaged(d.hostsPath, backupDir, managed); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func checkOrigBackupExists(origBackup string, d deps) (bool, error) {
-	err := validateRegularIfExists(origBackup, i18n.T("cli.label.backup"))
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return d.fileExists(origBackup), nil
-	}
-	return false, err
-}
-
-func runRestore(ctx context.Context, cfg config, start time.Time, d deps) int {
-	if cfg.DryRun {
-		ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.step.dry_run"), i18n.T("cli.dryrun.restore"))
-		return 0
-	}
-	backupDir, err := resolveCLIBackupDir(d)
-	if err != nil {
-		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.backup_check", hosts.OrigBackupName, err))
-		return 1
-	}
-	origBackup := filepath.Join(backupDir, hosts.OrigBackupName)
-	hasBackup, err := checkOrigBackupExists(origBackup, d)
-	if err != nil {
-		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.backup_check", hosts.OrigBackupName, err))
-		return 1
-	}
-	hostDetail, changed, err := performRestore(origBackup, hasBackup, d)
-	if err != nil {
-		ui.RenderStepErr(d.stderr, d.theme, err.Error())
-		return 1
-	}
-	lines := []string{hostDetail}
-	if changed {
-		lines = append(lines, flushDNSReport(ctx, d))
-		if spLine := maybeRestartSpotify(ctx, cfg, d); spLine != "" {
-			lines = append(lines, spLine)
-		}
-	} else {
-		lines = append(lines, i18n.T("cli.scan.dns_not_flushed"))
-	}
-	fmt.Fprintln(d.stdout)
-	ui.RenderSummary(d.stdout, d.theme, i18n.T("cli.restore.summary"), formatElapsed(d.now().Sub(start)), lines, false)
-	return 0
-}
-
-func performRestore(origBackup string, hasBackup bool, d deps) (string, bool, error) {
-	if hasBackup {
-		if err := d.restoreHosts(d.hostsPath, origBackup); err != nil {
-			return "", false, fmt.Errorf(i18n.T("cli.err.restore_backup"), hosts.OrigBackupName, err)
-		}
-		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.Tf("cli.restore.from_backup", hosts.OrigBackupName), "")
-		return i18n.Tf("cli.restore.from_backup_line", hosts.OrigBackupName), true, nil
-	}
-	changed, err := removeManagedViaDeps(d, domains.AllManagedHosts(true))
-	if err != nil {
-		return "", false, fmt.Errorf(i18n.T("cli.err.restore_block"), err)
-	}
-	if !changed {
-		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.T("cli.remove.none_detail"), "")
-		return i18n.Tf("cli.restore.none_line", hosts.OrigBackupName), false, nil
-	}
-	ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.Tf("cli.restore.block_detail", hosts.BeginMarker), "")
-	return i18n.Tf("cli.restore.block_line", hosts.BeginMarker, hosts.OrigBackupName), true, nil
-}
-
-func flushDNSReport(ctx context.Context, d deps) string {
-	if err := d.flushDNS(ctx); err != nil {
-		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.scan.dns_flush_warn", err))
-		return i18n.T("cli.scan.dns_flush_failed")
-	}
-	ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.dns"), i18n.T("cli.scan.dns_flushed"), "")
-	return i18n.T("cli.scan.dns_flushed_line")
-}
-
 func renderNoCandidatesState(d deps) {
 	fmt.Fprintln(d.stdout)
 	ui.RenderEmptyState(d.stdout, d.theme, i18n.T("cli.empty.no_candidates_title"), []string{
@@ -226,8 +110,8 @@ func collectCandidates(ctx context.Context, ipsPath string, d deps) ([]string, b
 	}
 	seeded := localIPs
 	if st, stErr := d.readStatus(d.hostsPath, d.baseDir); stErr == nil && st.Active {
-		if addr, ok := iputil.ParseIPv4(st.IP); ok && iputil.IsPublicIPv4(addr) {
-			seeded = mergeCandidates([]string{addr.String()}, localIPs)
+		if addr, ok := parsePublicIPv4Addr(st.IP); ok {
+			seeded = mergeCandidates([]string{addr}, localIPs)
 		}
 	}
 	var onlineIPs, warnings []string
@@ -284,12 +168,13 @@ func runStage1(ctx context.Context, candidates []string, d deps) ([]string, erro
 
 func runStage2(ctx context.Context, alive []string, checks []domains.DomainCheck, d deps) ([]probe.IPResult, error) {
 	totalDomains := len(checks)
+	stage2Detail := i18n.Tf("cli.scan.stage2_summary", len(alive), totalDomains)
 	var results []probe.IPResult
 	stepErr := d.runStep(ctx, d.stdout, d.theme, i18n.T("cli.step.stage2"), func(ctx context.Context, rep ui.StepReporter) (ui.StepOutcome, error) {
 		start := d.now()
 		var err error
 		results, err = d.fullCheck(ctx, alive, checks, func(done, total int) {
-			rep.Update(done, total, i18n.Tf("cli.scan.stage2_summary", len(alive), totalDomains))
+			rep.Update(done, total, stage2Detail)
 		})
 		elapsed := formatElapsed(d.now().Sub(start))
 		if err != nil {
@@ -371,17 +256,17 @@ func writeHostsChoice(cfg config, sel probe.IPResult, d deps) (bool, error) {
 		return false, err
 	}
 	managed := domains.AllManagedHosts(cfg.ExtraCDN)
-	keep := cfg.KeepBackups
-	if keep <= 0 {
-		keep = defaultKeepBackups
-	}
+	keep := normalizeKeepBackups(cfg.KeepBackups)
 	if d.updateHostsOpts != nil {
 		return d.updateHostsOpts(d.hostsPath, backupDir, sel.IP, sel.PassedDomains, managed, keep, false)
+	}
+	if d.updateHosts == nil {
+		return false, errors.New("hosts update handler is not configured")
 	}
 	return true, d.updateHosts(d.hostsPath, backupDir, sel.IP, sel.PassedDomains, managed)
 }
 
-func applySelection(ctx context.Context, cfg config, ipsPath string, localIPs []string, localLoadOK bool, working []probe.IPResult, totalDomains int, d deps) (probe.IPResult, bool, string, error) {
+func applySelection(ctx context.Context, cfg config, appCfg appcfg.Config, ipsPath string, localIPs []string, localLoadOK bool, working []probe.IPResult, totalDomains int, d deps) (probe.IPResult, bool, string, error) {
 	sel, err := pickIP(ctx, cfg, working, totalDomains, d)
 	if err != nil {
 		return probe.IPResult{}, false, "", err
@@ -401,31 +286,8 @@ func applySelection(ctx context.Context, cfg config, ipsPath string, localIPs []
 		return sel, false, i18n.T("cli.scan.dns_unchanged"), nil
 	}
 	ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.Tf("cli.scan.hosts_updated", sel.IP, len(sel.PassedDomains)), "")
-	dnsLine := flushDNSReport(ctx, d)
+	dnsLine := maybeFlushDNSReport(ctx, appCfg.FlushDNSOnChange, d)
 	return sel, true, dnsLine, nil
-}
-
-func elevateWith(action string, fn func() error, d deps) (bool, int) {
-	if d.isAdmin() {
-		return false, 0
-	}
-	ui.RenderPermissionNotice(d.stdout, d.theme, action)
-	if err := fn(); err != nil {
-		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.elevate_relaunch", err))
-		return true, 1
-	}
-	return true, 0
-}
-
-func maybeElevate(cfg config, d deps) (bool, int) {
-	if cfg.Check || cfg.Status || cfg.Doctor || cfg.DryRun || cfg.Tray || cfg.Watch || cfg.Autostart != "" || cfg.Pick != "" || cfg.Remove {
-		return false, 0
-	}
-	action := i18n.T("cli.action.update_hosts")
-	if cfg.Restore {
-		action = i18n.T("cli.action.restore_hosts")
-	}
-	return elevateWith(action, d.relaunchAdmin, d)
 }
 
 func reportCheckResult(cfg config, workingCount, totalDomains int, start time.Time, d deps) int {
@@ -465,7 +327,7 @@ func reportApplySummary(sel probe.IPResult, totalDomains int, dnsLine, spotifyLi
 	ui.RenderSummary(d.stdout, d.theme, i18n.T("cli.scan.apply_done"), formatElapsed(d.now().Sub(start)), lines, false)
 }
 
-func runApplyAction(ctx context.Context, cfg config, start time.Time, d deps) int {
+func runApplyAction(ctx context.Context, cfg config, appCfg appcfg.Config, start time.Time, d deps) int {
 	ipsPath := filepath.Join(d.baseDir, ipsFileName)
 	resultsPath := filepath.Join(d.baseDir, resultsFileName)
 	localIPs, localLoadOK, candidates, err := collectCandidates(ctx, ipsPath, d)
@@ -489,7 +351,7 @@ func runApplyAction(ctx context.Context, cfg config, start time.Time, d deps) in
 		renderNoWorkingState(d, cfg.MinPass, totalDomains)
 		return 1
 	}
-	sel, changed, dnsLine, err := applySelection(ctx, cfg, ipsPath, localIPs, localLoadOK, working, totalDomains, d)
+	sel, changed, dnsLine, err := applySelection(ctx, cfg, appCfg, ipsPath, localIPs, localLoadOK, working, totalDomains, d)
 	if err != nil {
 		if errors.Is(err, ui.ErrCancelled) {
 			ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.scan.selection_cancel"), i18n.T("cli.scan.selection_cancel_d"))

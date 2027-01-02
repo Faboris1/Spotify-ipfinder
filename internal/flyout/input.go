@@ -78,10 +78,11 @@ func (s *State) enableFocusVisible() {
 
 // FocusableControls returns the ordered cyclic Tab focus list for the active tab.
 func (s *State) FocusableControls() []ControlID {
-	ids := []ControlID{
+	ids := make([]ControlID, 0, 20)
+	ids = append(ids,
 		ControlVersionPill, ControlLangPill, ControlClose,
 		ControlTabOverview, ControlTabServers, ControlTabSettings,
-	}
+	)
 	switch s.ActiveTab {
 	case TabOverview:
 		if HasUpdateBanner(s.Snap) {
@@ -92,12 +93,12 @@ func (s *State) FocusableControls() []ControlID {
 		}
 		ids = append(ids, ControlPrimaryCTA, ControlQuickCheck, ControlRestartSpotify, ControlOpenLog)
 	case TabServers:
-		working := WorkingServers(s.Snap)
-		if len(working) == 0 {
+		n := countWorkingServers(s.Snap)
+		if n == 0 {
 			ids = append(ids, ControlServersEmptyCTA)
 		} else {
 			ids = append(ids, ControlServersRescan)
-			for i := range working {
+			for i := 0; i < n; i++ {
 				ids = append(ids, ControlServerRowBase+ControlID(i))
 			}
 		}
@@ -145,6 +146,13 @@ func (s *State) moveFocusCyclic(delta int) {
 	s.Focused = list[next]
 }
 
+var horizontalGroups = [][]ControlID{
+	{ControlVersionPill, ControlLangPill, ControlClose},
+	{ControlQuickCheck, ControlRestartSpotify},
+	{ControlRemoveHosts, ControlRestoreHosts},
+	{ControlUtilFolder, ControlUtilLog, ControlUtilUpdate, ControlUtilQuit},
+}
+
 func (s *State) moveHorizontal(delta int) {
 	switch s.Focused {
 	case ControlTabOverview, ControlTabServers, ControlTabSettings:
@@ -152,13 +160,7 @@ func (s *State) moveHorizontal(delta int) {
 		s.SetTab(Tab(next))
 		return
 	}
-	groups := [][]ControlID{
-		{ControlVersionPill, ControlLangPill, ControlClose},
-		{ControlQuickCheck, ControlRestartSpotify},
-		{ControlRemoveHosts, ControlRestoreHosts},
-		{ControlUtilFolder, ControlUtilLog, ControlUtilUpdate, ControlUtilQuit},
-	}
-	for _, g := range groups {
+	for _, g := range horizontalGroups {
 		if idx := indexOfControl(g, s.Focused); idx >= 0 {
 			next := (idx + delta + len(g)) % len(g)
 			s.Focused = g[next]
@@ -170,7 +172,7 @@ func (s *State) moveHorizontal(delta int) {
 
 func (s *State) moveVertical(delta int) {
 	if s.ActiveTab == TabServers && s.Focused >= ControlServerRowBase {
-		n := len(WorkingServers(s.Snap))
+		n := countWorkingServers(s.Snap)
 		if n == 0 {
 			return
 		}
@@ -188,7 +190,7 @@ func (s *State) moveVertical(delta int) {
 
 func (s *State) moveBoundary(end bool) {
 	if s.ActiveTab == TabServers {
-		n := len(WorkingServers(s.Snap))
+		n := countWorkingServers(s.Snap)
 		if n > 0 {
 			if end {
 				s.Focused = ControlServerRowBase + ControlID(n-1)
@@ -224,7 +226,7 @@ func (s *State) ensureFocusedServerVisible() {
 	idx := int(s.Focused - ControlServerRowBase)
 	rowTop := float32(idx) * ServerRowHeight
 	rowBottom := rowTop + ServerRowPillHeight
-	maxScroll := ComputeLayout(s.Snap, s.ActiveTab, s.TargetScrollY).MaxScrollY
+	maxScroll := maxScrollY(s.Snap, s.ActiveTab)
 	target := s.TargetScrollY
 	if rowTop < target {
 		target = rowTop
@@ -241,7 +243,7 @@ func (s *State) HandleWheel(deltaNotches int) bool {
 		return false
 	}
 	prev := s.TargetScrollY
-	maxScroll := ComputeLayout(s.Snap, s.ActiveTab, s.TargetScrollY).MaxScrollY
+	maxScroll := maxScrollY(s.Snap, s.ActiveTab)
 	target := s.TargetScrollY - float32(deltaNotches)*WheelScrollStep
 	s.setScrollTargetClamped(target, maxScroll)
 	return math.Abs(float64(s.TargetScrollY-prev)) > 0.01
@@ -347,9 +349,8 @@ func (s *State) activateControl(id ControlID) {
 }
 
 func (s *State) activateServerRow(idx int) {
-	working := WorkingServers(s.Snap)
-	if idx >= 0 && idx < len(working) && s.CB.PickIP != nil {
-		s.CB.PickIP(working[idx].IP)
+	if srv, ok := workingServerAt(s.Snap, idx); ok && s.CB.PickIP != nil {
+		s.CB.PickIP(srv.IP)
 	}
 }
 
@@ -377,7 +378,7 @@ func (s *State) activateHeaderOrTab(id ControlID) bool {
 }
 
 func (s *State) activateUpdateAction() {
-	if isUpdateBusyState(s.Snap.UpdateState) {
+	if isUpdateBusy(s.Snap.UpdateState) {
 		return
 	}
 	if s.Snap.LatestReleaseTag != "" && s.CB.InstallUpdate != nil {
@@ -385,10 +386,6 @@ func (s *State) activateUpdateAction() {
 		return
 	}
 	callIf(s.CB.CheckUpdate)
-}
-
-func isUpdateBusyState(state string) bool {
-	return state == "checking" || state == "downloading" || state == "verifying" || state == "installing" || state == "restarting"
 }
 
 func (s *State) activateOverview(id ControlID) bool {
@@ -404,7 +401,9 @@ func (s *State) activateOverview(id ControlID) bool {
 	case ControlServersEmptyCTA, ControlServersRescan:
 		s.activateServersScan()
 	case ControlQuickCheck:
-		callIf(s.CB.LightCheck)
+		if s.Snap.QuickCheckState != "checking" {
+			callIf(s.CB.LightCheck)
+		}
 	case ControlRestartSpotify:
 		callIf(s.CB.RestartSpotify)
 	case ControlOpenLog, ControlUtilLog:

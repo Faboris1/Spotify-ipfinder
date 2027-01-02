@@ -15,10 +15,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const swShowNormal = 1
+const (
+	swShowNormal  = 1
+	hresultSFalse = syscall.Errno(1)
+)
 
 var (
-	kernel32          = windows.NewLazySystemDLL("kernel32.dll")
 	shell32           = windows.NewLazySystemDLL("shell32.dll")
 	procShellExecuteW = shell32.NewProc("ShellExecuteW")
 )
@@ -29,6 +31,16 @@ func IsAdmin() bool {
 }
 
 type shellExecFunc func(verb, exe, params, cwd string) (uintptr, error)
+
+func withSTACOM(fn func()) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED|windows.COINIT_DISABLE_OLE1DDE)
+	if err == nil || errors.Is(err, hresultSFalse) {
+		defer windows.CoUninitialize()
+	}
+	fn()
+}
 
 func encodeShellExecuteArgs(verb, exe, params, cwd string) (verbPtr, exePtr, paramsPtr, cwdPtr *uint16, err error) {
 	verbPtr, err = windows.UTF16PtrFromString(verb)
@@ -55,15 +67,18 @@ func defaultShellExecute(verb, exe, params, cwd string) (uintptr, error) {
 	if err != nil {
 		return 0, err
 	}
-
-	ret, _, callErr := procShellExecuteW.Call(
-		0,
-		uintptr(unsafe.Pointer(verbPtr)),
-		uintptr(unsafe.Pointer(exePtr)),
-		uintptr(unsafe.Pointer(paramsPtr)),
-		uintptr(unsafe.Pointer(cwdPtr)),
-		uintptr(swShowNormal),
-	)
+	var ret uintptr
+	var callErr error
+	withSTACOM(func() {
+		ret, _, callErr = procShellExecuteW.Call(
+			0,
+			uintptr(unsafe.Pointer(verbPtr)),
+			uintptr(unsafe.Pointer(exePtr)),
+			uintptr(unsafe.Pointer(paramsPtr)),
+			uintptr(unsafe.Pointer(cwdPtr)),
+			uintptr(swShowNormal),
+		)
+	})
 	runtime.KeepAlive(verbPtr)
 	runtime.KeepAlive(exePtr)
 	runtime.KeepAlive(paramsPtr)

@@ -4,12 +4,8 @@ package tray
 
 import (
 	"context"
-	"errors"
 	"time"
 )
-
-// ErrUnsupported is returned by tray operations on non-Windows platforms.
-var ErrUnsupported = errors.New("tray: supported on Windows only")
 
 // Controller is a no-op stub on non-Windows platforms.
 type Controller struct{}
@@ -48,6 +44,11 @@ func OpenTarget(_ string) error {
 
 // AcquireSingleInstance returns a no-op releaser, true, and nil on non-Windows platforms.
 func AcquireSingleInstance(_ string, _ time.Duration) (func(), bool, error) {
+	return func() {}, true, nil
+}
+
+// AcquireSingleInstanceContext returns a no-op releaser, true, and nil on non-Windows platforms.
+func AcquireSingleInstanceContext(_ context.Context, _ string, _ time.Duration) (func(), bool, error) {
 	return func() {}, true, nil
 }
 

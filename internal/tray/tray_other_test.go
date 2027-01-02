@@ -34,6 +34,12 @@ func TestOtherStubs(t *testing.T) {
 	}
 	release()
 
+	releaseCtx, okCtx, errCtx := AcquireSingleInstanceContext(context.Background(), "", time.Millisecond)
+	if !okCtx || errCtx != nil {
+		t.Fatalf("AcquireSingleInstanceContext = (%v, %v), want (true, nil)", okCtx, errCtx)
+	}
+	releaseCtx()
+
 	HideConsoleWindow()
 	if err := LaunchTrayDetached("bin", nil); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("LaunchTrayDetached err = %v, want ErrUnsupported", err)

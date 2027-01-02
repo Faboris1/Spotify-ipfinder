@@ -211,6 +211,7 @@ func TestFindConflicts(t *testing.T) {
 		{Line: 7, IP: "5.5.5.5", Host: "spotify.com"},
 		{Line: 7, IP: "5.5.5.5", Host: "api.spotify.com"},
 		{Line: 14, IP: "7.7.7.7", Host: "api.spotify.com"},
+		{Line: 12, IP: "8.8.8.8", Host: "spotify.com"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("conflicts = %+v; want %+v", got, want)

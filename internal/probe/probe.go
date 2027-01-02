@@ -3,17 +3,9 @@ package probe
 
 import (
 	"cmp"
-	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
-	"fmt"
-	"io"
-	"net"
-	"net/http"
-	"net/http/httptrace"
-	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -22,7 +14,6 @@ import (
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
-	"github.com/Faboris1/Spotify-ipfinder/internal/netutil"
 )
 
 const (
@@ -30,40 +21,8 @@ const (
 	defaultTimeout       = 4 * time.Second
 	defaultLatencyProbes = 3
 	defaultPort          = "443"
-	maxGeoBlockBodyBytes = 64 << 10 // 64 KB for geo-block detection
+	tlsSessionCacheSize  = 128
 )
-
-var (
-	stage1Check = lookupStage1Check()
-
-	geoBlockMarkers = []string{
-		"not available in your country",
-		"/unavailable",
-		"/geoblock",
-	}
-
-	geoBlockMarkerBytes = [][]byte{
-		[]byte("not available in your country"),
-		[]byte("/unavailable"),
-		[]byte("/geoblock"),
-	}
-
-	geoBufPool = sync.Pool{
-		New: func() any {
-			b := make([]byte, maxGeoBlockBodyBytes)
-			return &b
-		},
-	}
-)
-
-func lookupStage1Check() domains.DomainCheck {
-	for _, d := range domains.DefaultDomains(false) {
-		if d.Host == "open.spotify.com" {
-			return d
-		}
-	}
-	panic("probe: open.spotify.com missing from domains.DefaultDomains")
-}
 
 // Options configures a Prober instance. Zero values use safe defaults.
 type Options struct {
@@ -100,7 +59,8 @@ func (r IPResult) HasPassedDomain(host string) bool {
 
 // Prober performs direct IPv4 TLS/HTTP health and latency checks bypassing system proxies.
 type Prober struct {
-	opts Options
+	opts            Options
+	tlsSessionCache tls.ClientSessionCache
 }
 
 // New creates a Prober applying defaults to any unset Options fields.
@@ -117,7 +77,10 @@ func New(opts Options) *Prober {
 	if opts.Port == "" {
 		opts.Port = defaultPort
 	}
-	return &Prober{opts: opts}
+	return &Prober{
+		opts:            opts,
+		tlsSessionCache: tls.NewLRUClientSessionCache(tlsSessionCacheSize),
+	}
 }
 
 func (p *Prober) isAllowedIP(ip string) (string, bool) {
@@ -131,6 +94,26 @@ func (p *Prober) isAllowedIP(ip string) (string, bool) {
 	return addr.String(), true
 }
 
+func (p *Prober) dedupeInputIPs(ips []string) []string {
+	if len(ips) <= 1 {
+		return ips
+	}
+	seen := make(map[string]struct{}, len(ips))
+	out := make([]string, 0, len(ips))
+	for _, raw := range ips {
+		key := strings.TrimSpace(raw)
+		if canonical, ok := p.isAllowedIP(raw); ok {
+			key = canonical
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, raw)
+	}
+	return out
+}
+
 func makeIndexJobs(n int) chan int {
 	jobs := make(chan int, n)
 	for i := range n {
@@ -140,8 +123,14 @@ func makeIndexJobs(n int) chan int {
 	return jobs
 }
 
+type stage1Progress struct {
+	mu    sync.Mutex
+	done  int
+	alive int
+}
+
 // CheckStage1 filters ips to those serving a valid, non-geo-blocked 200 response for open.spotify.com.
-// Returned IPs are canonicalized.
+// Returned IPs are canonicalized and deduplicated in first-seen order.
 func (p *Prober) CheckStage1(ctx context.Context, ips []string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -149,41 +138,55 @@ func (p *Prober) CheckStage1(ctx context.Context, ips []string) ([]string, error
 	if len(ips) == 0 {
 		return nil, nil
 	}
-
+	ips = p.dedupeInputIPs(ips)
 	passedIPs := make([]string, len(ips))
-	jobs := makeIndexJobs(len(ips))
-	var doneCount, aliveCount atomic.Int64
+	var nextIdx atomic.Int64
+	var progress stage1Progress
 	var wg sync.WaitGroup
 	for range min(p.opts.Concurrency, len(ips)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for idx := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				passed := false
-				if canonical, ok := p.isAllowedIP(ips[idx]); ok {
-					passed, _ = p.probeDomain(ctx, canonical, stage1Check)
-					if passed {
-						passedIPs[idx] = canonical
-					}
-				}
-				p.reportStage1(&doneCount, &aliveCount, len(ips), passed)
-			}
+			p.runStage1Worker(ctx, ips, passedIPs, &nextIdx, &progress)
 		}()
 	}
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	alive := make([]string, 0, len(ips))
+	return collectAliveIPs(passedIPs), nil
+}
+
+func (p *Prober) runStage1Worker(
+	ctx context.Context,
+	ips, passedIPs []string,
+	nextIdx *atomic.Int64,
+	progress *stage1Progress,
+) {
+	for {
+		idx := int(nextIdx.Add(1) - 1)
+		if idx >= len(ips) || ctx.Err() != nil {
+			return
+		}
+		passed := false
+		if canonical, ok := p.isAllowedIP(ips[idx]); ok {
+			passed, _ = p.probeDomain(ctx, canonical, stage1Check)
+			if passed {
+				passedIPs[idx] = canonical
+			}
+		}
+		p.reportStage1(progress, len(ips), passed)
+	}
+}
+
+func collectAliveIPs(passedIPs []string) []string {
+	alive := make([]string, 0, len(passedIPs))
 	for _, ip := range passedIPs {
 		if ip != "" {
 			alive = append(alive, ip)
 		}
 	}
-	return alive, nil
+	return alive
 }
 
 type fullProbeTask struct {
@@ -202,7 +205,7 @@ type ipProbeState struct {
 }
 
 // FullCheck evaluates all checks and measures median latency against open.spotify.com for each IP.
-// Results are sorted deterministically via SortResults before returning.
+// Input IPs are deduplicated and results are sorted deterministically via SortResults before returning.
 func (p *Prober) FullCheck(ctx context.Context, aliveIPs []string, checks []domains.DomainCheck) ([]IPResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -210,6 +213,7 @@ func (p *Prober) FullCheck(ctx context.Context, aliveIPs []string, checks []doma
 	if len(aliveIPs) == 0 {
 		return nil, nil
 	}
+	aliveIPs = p.dedupeInputIPs(aliveIPs)
 	results, err := p.runFullBatch(ctx, aliveIPs, checks, true)
 	if err != nil {
 		return nil, err
@@ -279,21 +283,18 @@ func (p *Prober) runFullProbeWorkers(
 	if len(tasks) == 0 {
 		return
 	}
-	jobs := make(chan fullProbeTask, len(tasks))
-	for _, task := range tasks {
-		jobs <- task
-	}
-	close(jobs)
-
+	var nextIdx atomic.Int64
 	var wg sync.WaitGroup
 	for range min(p.opts.Concurrency, len(tasks)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for task := range jobs {
-				if ctx.Err() != nil {
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(tasks) || ctx.Err() != nil {
 					return
 				}
+				task := tasks[i]
 				p.executeFullTask(ctx, task, &states[task.ipIdx], checks)
 				if doneCount != nil {
 					p.reportStage2(doneCount, totalProbes)
@@ -351,7 +352,7 @@ func medianDuration(samples []time.Duration) (time.Duration, bool) {
 	if len(samples)%2 == 1 {
 		return samples[mid], true
 	}
-	return (samples[mid-1] + samples[mid]) / 2, true
+	return samples[mid-1] + (samples[mid]-samples[mid-1])/2, true
 }
 
 func failedIPResult(ip string, checks []domains.DomainCheck) IPResult {
@@ -386,18 +387,17 @@ func SortResults(results []IPResult) {
 	})
 }
 
-func (p *Prober) reportStage1(doneCount, aliveCount *atomic.Int64, total int, passed bool) {
+func (p *Prober) reportStage1(progress *stage1Progress, total int, passed bool) {
 	if p.opts.OnStage1Progress == nil {
 		return
 	}
-	done := int(doneCount.Add(1))
-	var alive int
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+	progress.done++
 	if passed {
-		alive = int(aliveCount.Add(1))
-	} else {
-		alive = int(aliveCount.Load())
+		progress.alive++
 	}
-	p.opts.OnStage1Progress(done, total, alive)
+	p.opts.OnStage1Progress(progress.done, total, progress.alive)
 }
 
 func (p *Prober) reportStage2(doneCount *atomic.Int64, total int) {
@@ -405,284 +405,4 @@ func (p *Prober) reportStage2(doneCount *atomic.Int64, total int) {
 		return
 	}
 	p.opts.OnStage2Progress(int(doneCount.Add(1)), total)
-}
-
-func withTCPTrace(ctx context.Context) (context.Context, func(time.Time) time.Duration) {
-	var tcpMu sync.Mutex
-	var tcpStart time.Time
-	var tcpRTT time.Duration
-	var tcpConnected bool
-	trace := &httptrace.ClientTrace{
-		ConnectStart: func(_, _ string) {
-			tcpMu.Lock()
-			tcpStart = time.Now()
-			tcpMu.Unlock()
-		},
-		ConnectDone: func(_, _ string, err error) {
-			if err != nil {
-				return
-			}
-			tcpMu.Lock()
-			if !tcpStart.IsZero() {
-				tcpRTT = max(time.Since(tcpStart), time.Microsecond)
-				tcpConnected = true
-			}
-			tcpMu.Unlock()
-		},
-	}
-	elapsed := func(start time.Time) time.Duration {
-		d := time.Since(start)
-		tcpMu.Lock()
-		if tcpConnected {
-			d = tcpRTT
-		}
-		tcpMu.Unlock()
-		return d
-	}
-	return httptrace.WithClientTrace(ctx, trace), elapsed
-}
-
-func (p *Prober) probeDomain(ctx context.Context, ip string, check domains.DomainCheck) (bool, time.Duration) {
-	if ip != "" {
-		canonical, ok := p.isAllowedIP(ip)
-		if !ok {
-			return false, 0
-		}
-		ip = canonical
-	}
-	method := check.Method
-	if method == "" {
-		method = http.MethodGet
-	}
-	path := check.Path
-	if path == "" {
-		path = "/"
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, p.opts.Timeout)
-	defer cancel()
-	reqCtx, tcpLatency := withTCPTrace(reqCtx)
-
-	client, transport := p.newClient(ip, check.Host)
-	defer transport.CloseIdleConnections()
-
-	req, err := http.NewRequestWithContext(reqCtx, method, "https://"+check.Host+path, nil)
-	if err != nil {
-		return false, 0
-	}
-	req.Host = check.Host
-	req.Header.Set("Accept-Encoding", "gzip")
-
-	start := time.Now()
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, 0
-	}
-	defer func() { _ = resp.Body.Close() }()
-	ok := evaluateResponse(resp, check)
-	if ctx.Err() != nil {
-		return false, 0
-	}
-	return ok, tcpLatency(start)
-}
-
-func evaluateResponse(resp *http.Response, check domains.DomainCheck) bool {
-	if !slices.Contains(check.ExpectedCodes, resp.StatusCode) {
-		return false
-	}
-	if !check.CheckGeoBlock {
-		return true
-	}
-	if isGeoBlocked(resp.Header.Get("Location"), nil) {
-		return false
-	}
-	bufPtr := geoBufPool.Get().(*[]byte)
-	defer geoBufPool.Put(bufPtr)
-	n, err := readGeoBlockBodyInto(resp, *bufPtr)
-	return err == nil && !isGeoBlocked("", (*bufPtr)[:n])
-}
-
-func readGeoBlockBody(resp *http.Response, limit int64) ([]byte, error) {
-	if limit <= 0 {
-		return nil, nil
-	}
-	buf := make([]byte, limit)
-	n, err := readGeoBlockBodyInto(resp, buf)
-	return buf[:n], err
-}
-
-func readGeoBlockBodyInto(resp *http.Response, buf []byte) (int, error) {
-	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-	var src io.Reader = resp.Body
-	switch enc {
-	case "", "identity":
-	case "gzip":
-		gr, err := gzip.NewReader(io.LimitReader(resp.Body, int64(len(buf))*2))
-		if errors.Is(err, io.EOF) {
-			return 0, nil
-		}
-		if err != nil {
-			return 0, err
-		}
-		defer func() { _ = gr.Close() }()
-		src = gr
-	default:
-		return 0, fmt.Errorf("unsupported content-encoding %q", enc)
-	}
-	total := 0
-	for total < len(buf) {
-		n, readErr := src.Read(buf[total:])
-		total += n
-		if readErr == io.EOF {
-			return total, nil
-		}
-		if readErr != nil {
-			return total, readErr
-		}
-	}
-	return total, nil
-}
-
-func (p *Prober) newClient(ip, host string) (*http.Client, *http.Transport) {
-	dialer := &net.Dialer{
-		Timeout:   p.opts.Timeout,
-		KeepAlive: -1,
-	}
-	var dialFn func(context.Context, string, string) (net.Conn, error)
-	if ip == "" && !p.opts.AllowNonPublic {
-		perAttempt := min(p.opts.Timeout, 2*time.Second)
-		safeDial := netutil.NewSafeDialContext(
-			func(ctx context.Context, _, h string) ([]netip.Addr, error) {
-				return net.DefaultResolver.LookupNetIP(ctx, "ip4", h)
-			},
-			func(ctx context.Context, _, addr string) (net.Conn, error) {
-				return dialer.DialContext(ctx, "tcp4", addr)
-			},
-			perAttempt,
-		)
-		dialFn = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return safeDial(ctx, "tcp4", net.JoinHostPort(host, p.opts.Port))
-		}
-	} else {
-		target := dialTarget(ip, host, p.opts.Port)
-		dialFn = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp4", target)
-		}
-	}
-	transport := &http.Transport{
-		Proxy:                 nil, // Explicitly bypass HTTP_PROXY/HTTPS_PROXY/ALL_PROXY.
-		DialContext:           dialFn,
-		TLSClientConfig:       &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, RootCAs: p.opts.RootCAs},
-		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   p.opts.Timeout,
-		ResponseHeaderTimeout: p.opts.Timeout,
-	}
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   p.opts.Timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	return client, transport
-}
-
-// dialTarget returns the TCP address to dial: ip:port when ip is set, otherwise
-// host:port so the system resolver picks the address.
-func dialTarget(ip, host, port string) string {
-	if ip == "" {
-		return net.JoinHostPort(host, port)
-	}
-	return net.JoinHostPort(ip, port)
-}
-
-func isGeoBlocked(location string, body []byte) bool {
-	if location != "" {
-		for _, marker := range geoBlockMarkers {
-			if containsASCIIFoldString(location, marker) {
-				return true
-			}
-		}
-	}
-	if len(body) > 0 {
-		for _, marker := range geoBlockMarkerBytes {
-			if containsASCIIFoldBytes(body, marker) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func containsASCIIFoldBytes(haystack, lowerNeedle []byte) bool {
-	nLen := len(lowerNeedle)
-	if nLen == 0 {
-		return true
-	}
-	if len(haystack) < nLen {
-		return false
-	}
-	firstLo := lowerNeedle[0]
-	firstHi := firstLo
-	if firstLo >= 'a' && firstLo <= 'z' {
-		firstHi = firstLo - ('a' - 'A')
-	}
-	limit := len(haystack) - nLen
-	for i := 0; i <= limit; i++ {
-		if haystack[i] != firstLo && haystack[i] != firstHi {
-			continue
-		}
-		if matchASCIIFoldBytes(haystack[i+1:i+nLen], lowerNeedle[1:]) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchASCIIFoldBytes(a, lowerNeedle []byte) bool {
-	for i, want := range lowerNeedle {
-		c := a[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != want {
-			return false
-		}
-	}
-	return true
-}
-
-func containsASCIIFoldString(haystack, lowerNeedle string) bool {
-	nLen := len(lowerNeedle)
-	if nLen == 0 {
-		return true
-	}
-	if len(haystack) < nLen {
-		return false
-	}
-	firstLo := lowerNeedle[0]
-	firstHi := firstLo
-	if firstLo >= 'a' && firstLo <= 'z' {
-		firstHi = firstLo - ('a' - 'A')
-	}
-	limit := len(haystack) - nLen
-	for i := 0; i <= limit; i++ {
-		if haystack[i] != firstLo && haystack[i] != firstHi {
-			continue
-		}
-		match := true
-		for j := 1; j < nLen; j++ {
-			c := haystack[i+j]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			if c != lowerNeedle[j] {
-				match = false
-				break
-			}
-		}
-		if match {
-			return true
-		}
-	}
-	return false
 }

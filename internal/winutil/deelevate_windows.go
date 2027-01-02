@@ -25,6 +25,7 @@ const (
 		windows.TOKEN_ADJUST_SESSIONID
 	initialImageBufChars = 1024
 	maxImageBufChars     = 32768
+	maxTokenInfoBytes    = 64 << 10
 )
 
 var (
@@ -91,7 +92,7 @@ func processSessionID(pid uint32) (uint32, error) {
 }
 
 // QueryProcessImagePath queries the full Win32 executable path of process
-// handle h using a growing buffer (1024 up to 32768 UTF-16 code units).
+// handle h using a stack [1024]uint16 fast path, growing up to 32768 code units.
 func QueryProcessImagePath(h windows.Handle) (string, error) {
 	return queryProcessImagePathWith(h, windows.QueryFullProcessImageName)
 }
@@ -103,7 +104,26 @@ func queryProcessImagePathWith(
 	if h == 0 || h == windows.InvalidHandle {
 		return "", errors.New("invalid process handle")
 	}
-	for n := initialImageBufChars; n <= maxImageBufChars; n *= 2 {
+	var stackBuf [initialImageBufChars]uint16
+	size := uint32(len(stackBuf))
+	err := query(h, 0, &stackBuf[0], &size)
+	if err == nil {
+		if size == 0 {
+			return "", errors.New("QueryFullProcessImageName returned empty path")
+		}
+		return windows.UTF16ToString(stackBuf[:size]), nil
+	}
+	if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
+		return "", fmt.Errorf("QueryFullProcessImageName: %w", err)
+	}
+	return queryProcessImagePathGrow(h, query)
+}
+
+func queryProcessImagePathGrow(
+	h windows.Handle,
+	query func(windows.Handle, uint32, *uint16, *uint32) error,
+) (string, error) {
+	for n := initialImageBufChars * 2; n <= maxImageBufChars; n *= 2 {
 		buf := make([]uint16, n)
 		size := uint32(len(buf))
 		err := query(h, 0, &buf[0], &size)
@@ -128,11 +148,18 @@ func LaunchDeElevated(exePath string, args []string, cwd string) error {
 }
 
 func validateDeElevateParams(exePath string, args []string, cwd string) (string, error) {
-	if strings.TrimSpace(exePath) == "" {
+	trimmed := strings.TrimSpace(exePath)
+	if trimmed == "" {
 		return "", errors.New("de-elevate launch: executable path must not be empty")
+	}
+	if trimmed != exePath {
+		return "", errors.New("de-elevate launch: executable path must not have surrounding whitespace")
 	}
 	if strings.IndexByte(exePath, 0) >= 0 {
 		return "", errors.New("de-elevate launch: executable path contains NUL byte")
+	}
+	if IsUNCPath(exePath) || !filepath.IsAbs(exePath) {
+		return "", fmt.Errorf("de-elevate launch: executable path %q must be absolute and non-UNC", exePath)
 	}
 	for i, arg := range args {
 		if strings.IndexByte(arg, 0) >= 0 {
@@ -203,8 +230,11 @@ func verifyShellExplorerHandle(ops deElevateOps, hProc windows.Handle, pid uint3
 		return fmt.Errorf("de-elevate launch: explorer session %d does not match current session %d", procSession, mySession)
 	}
 	winDir, err := ops.windowsDir()
-	if err != nil || strings.TrimSpace(winDir) == "" {
+	if err != nil {
 		return fmt.Errorf("de-elevate launch: resolve Windows directory: %w", err)
+	}
+	if strings.TrimSpace(winDir) == "" {
+		return errors.New("de-elevate launch: Windows directory is empty")
 	}
 	imgPath, err := ops.queryImagePath(hProc)
 	if err != nil {
@@ -316,8 +346,8 @@ func tokenIntegrityRID(tok windows.Token) (uint32, error) {
 		return 0, fmt.Errorf("GetTokenInformation(TokenIntegrityLevel) size: %w", err)
 	}
 	minSize := uint32(unsafe.Sizeof(windows.Tokenmandatorylabel{}))
-	if needed < minSize {
-		return 0, fmt.Errorf("GetTokenInformation(TokenIntegrityLevel): short buffer size %d", needed)
+	if needed < minSize || needed > maxTokenInfoBytes {
+		return 0, fmt.Errorf("GetTokenInformation(TokenIntegrityLevel): invalid buffer size %d", needed)
 	}
 	ptrSize := uint32(unsafe.Sizeof(uintptr(0)))
 	words := make([]uintptr, (needed+ptrSize-1)/ptrSize)
@@ -357,41 +387,56 @@ func parseIntegritySIDBytes(sid []byte) (uint32, error) {
 	return binary.LittleEndian.Uint32(sid[off : off+4]), nil
 }
 
-var createProcessWithTokenCall = func(
-	token windows.Token,
-	exePtr *uint16,
-	cmdBuf []uint16,
-	cwdPtr *uint16,
-	si *windows.StartupInfo,
-	pi *windows.ProcessInformation,
-) (uintptr, error) {
-	r1, _, callErr := procCreateProcessWithTokenW.Call(
-		uintptr(token),
-		0, // dwLogonFlags: Explorer's interactive session already has HKCU mounted
-		uintptr(unsafe.Pointer(exePtr)),
-		uintptr(unsafe.Pointer(&cmdBuf[0])),
-		0, // dwCreationFlags: never DETACHED_PROCESS (conflicts with implicit CREATE_NEW_CONSOLE)
-		0,
-		uintptr(unsafe.Pointer(cwdPtr)),
-		uintptr(unsafe.Pointer(si)),
-		uintptr(unsafe.Pointer(pi)),
-	)
-	runtime.KeepAlive(exePtr)
-	runtime.KeepAlive(cmdBuf)
-	runtime.KeepAlive(cwdPtr)
-	runtime.KeepAlive(si)
-	runtime.KeepAlive(pi)
-	return r1, callErr
-}
+var (
+	createEnvBlockFn = func(tok windows.Token) (*uint16, error) {
+		var env *uint16
+		if err := windows.CreateEnvironmentBlock(&env, tok, false); err != nil {
+			return nil, fmt.Errorf("CreateEnvironmentBlock: %w", err)
+		}
+		return env, nil
+	}
+	destroyEnvBlockFn = func(env *uint16) {
+		if env != nil {
+			_ = windows.DestroyEnvironmentBlock(env)
+		}
+	}
+	createProcessWithTokenCall = func(
+		token windows.Token,
+		exePtr *uint16,
+		cmdBuf []uint16,
+		creationFlags uint32,
+		envBlock *uint16,
+		cwdPtr *uint16,
+		si *windows.StartupInfo,
+		pi *windows.ProcessInformation,
+	) (uintptr, error) {
+		r1, _, callErr := procCreateProcessWithTokenW.Call(
+			uintptr(token),
+			0, // dwLogonFlags: Explorer's interactive session already has HKCU mounted
+			uintptr(unsafe.Pointer(exePtr)),
+			uintptr(unsafe.Pointer(&cmdBuf[0])),
+			uintptr(creationFlags), // never DETACHED_PROCESS (conflicts with implicit CREATE_NEW_CONSOLE)
+			uintptr(unsafe.Pointer(envBlock)),
+			uintptr(unsafe.Pointer(cwdPtr)),
+			uintptr(unsafe.Pointer(si)),
+			uintptr(unsafe.Pointer(pi)),
+		)
+		runtime.KeepAlive(exePtr)
+		runtime.KeepAlive(cmdBuf)
+		runtime.KeepAlive(envBlock)
+		runtime.KeepAlive(cwdPtr)
+		runtime.KeepAlive(si)
+		runtime.KeepAlive(pi)
+		return r1, callErr
+	}
+)
 
 func createProcessWithToken(tok windows.Token, exePath string, args []string, cwd string) error {
 	exePtr, err := windows.UTF16PtrFromString(exePath)
 	if err != nil {
 		return fmt.Errorf("encode exe path: %w", err)
 	}
-	cmdArgs := make([]string, 0, len(args)+1)
-	cmdArgs = append(cmdArgs, exePath)
-	cmdArgs = append(cmdArgs, args...)
+	cmdArgs := append([]string{exePath}, args...)
 	cmdBuf, err := windows.UTF16FromString(FormatCommandLine(cmdArgs))
 	if err != nil {
 		return fmt.Errorf("encode command line: %w", err)
@@ -400,12 +445,21 @@ func createProcessWithToken(tok windows.Token, exePath string, args []string, cw
 	if err != nil {
 		return fmt.Errorf("encode working dir: %w", err)
 	}
+	envBlock, err := createEnvBlockFn(tok)
+	if err != nil {
+		return err
+	}
+	defer destroyEnvBlockFn(envBlock)
+
+	var creationFlags uint32
+	if envBlock != nil {
+		creationFlags = windows.CREATE_UNICODE_ENVIRONMENT
+	}
 	var si windows.StartupInfo
 	si.Cb = uint32(unsafe.Sizeof(si))
-	si.Desktop = nil
 	var pi windows.ProcessInformation
 
-	r1, callErr := createProcessWithTokenCall(tok, exePtr, cmdBuf, cwdPtr, &si, &pi)
+	r1, callErr := createProcessWithTokenCall(tok, exePtr, cmdBuf, creationFlags, envBlock, cwdPtr, &si, &pi)
 	if r1 == 0 {
 		return formatCreateProcessWithTokenErr(callErr)
 	}

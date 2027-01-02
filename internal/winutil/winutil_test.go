@@ -102,14 +102,27 @@ func TestCrossPlatformBasics(t *testing.T) {
 
 func TestSharedHelpers(t *testing.T) {
 	t.Parallel()
-	for _, yes := range []string{`\\server\share`, `//server/share`, `\\?\C:\Windows`} {
+	for _, yes := range []string{`\\server\share`, `//server/share`, `\/server\share`, `/\server\share`, `\\?\C:\Windows`} {
 		if !IsUNCPath(yes) {
 			t.Errorf("IsUNCPath(%q) = false; want true", yes)
 		}
 	}
-	for _, no := range []string{"", `C:\Windows`, "/etc/hosts", "relative/path"} {
+	for _, no := range []string{"", `\`, `/`, `C:\Windows`, "/etc/hosts", "relative/path"} {
 		if IsUNCPath(no) {
 			t.Errorf("IsUNCPath(%q) = true; want false", no)
+		}
+	}
+	if AppDirName != "Spotify-ipfinder" || UTF8BOM != "\xef\xbb\xbf" {
+		t.Errorf("unexpected shared constants: AppDirName=%q UTF8BOM=%q", AppDirName, UTF8BOM)
+	}
+	for _, validSID := range []string{"S-1-5-18", "S-1-5-32-544", "S-1-5-21-123456-789012-345678-1001"} {
+		if !IsValidSID(validSID) {
+			t.Errorf("IsValidSID(%q) = false; want true", validSID)
+		}
+	}
+	for _, badSID := range []string{"", "S-2-5-18", "S-1-5", "S-1-5-", "S-1-5-abc", "S-1-5-18;D:", "S-1-5-" + strings.Repeat("1", 190)} {
+		if IsValidSID(badSID) {
+			t.Errorf("IsValidSID(%q) = true; want false", badSID)
 		}
 	}
 	for _, bad := range []string{"a\x00b", "a\nb", "a\tb", "a\x1fb", "a\x7fb", "a\u0080b", "a\u009fb"} {
@@ -136,6 +149,11 @@ func TestSharedHelpers(t *testing.T) {
 	}
 	if got := ResolveSystemDir(nil, ""); got != `C:\Windows\System32` {
 		t.Errorf("ResolveSystemDir default = %q", got)
+	}
+	for _, badRoot := range []string{"   ", `\\server\share`, `/\server\share`, `relative\Win`, `C:\Windows\..\evil`, "C:\\Win\x00"} {
+		if got := ResolveSystemDir(nil, badRoot); got != `C:\Windows\System32` {
+			t.Errorf("ResolveSystemDir(%q) = %q; want default C:\\Windows\\System32", badRoot, got)
+		}
 	}
 	if !PathsEqual(`a/b/../c.exe`, `a/c.exe`) {
 		t.Error("PathsEqual should match cleaned paths")

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -366,7 +367,7 @@ func TestRestoreHostsFallbackRemoveHostsAllManagedAndFlushWarn(t *testing.T) {
 	}
 
 	// Non-regular backup path (directory) returns error instead of falling back.
-	if err := os.Mkdir(h.svc.origBackupPath(), 0o700); err != nil {
+	if err := os.Mkdir(filepath.Join(h.svc.backupDir(), hosts.OrigBackupName), 0o700); err != nil {
 		t.Fatalf("mkdir orig backup: %v", err)
 	}
 	h.removeErr = nil

@@ -101,6 +101,9 @@ func brandStatusForState(state string) brand.Status {
 }
 
 func drawBrandEmblem(gp *gpGraphics, r Rect, status brand.Status, frame int) {
+	if gp == nil {
+		return
+	}
 	px := int(math.Round(float64(min32(r.W, r.H)) * gp.scale))
 	if px < 1 {
 		px = 1
@@ -113,6 +116,9 @@ func drawIconStatusEmblem(gp *gpGraphics, r Rect, status brand.Status) {
 }
 
 func drawIconSignalWaveScan(gp *gpGraphics, r Rect, eqTime float64) {
+	if math.IsNaN(eqTime) || math.IsInf(eqTime, 0) {
+		eqTime = 0
+	}
 	phase := math.Mod(eqTime*0.85, 1.0)
 	if phase < 0 {
 		phase += 1.0
@@ -125,6 +131,9 @@ func drawIconSignalWaveScan(gp *gpGraphics, r Rect, eqTime float64) {
 }
 
 func drawIconEQ(gp *gpGraphics, cx, cy, size float32, argb uint32, bars [3]float64) {
+	if gp == nil || size <= 0 {
+		return
+	}
 	g := newIconGrid(gp, cx, cy, size)
 	const barW = float32(4.2)
 	const minH = float32(4.4)
@@ -227,10 +236,6 @@ func drawIconFileLog(gp *gpGraphics, cx, cy, size float32, argb uint32) {
 	drawLucideIcon(gp, lucideFileText, cx, cy, size, argb)
 }
 
-func drawIconUpdateArrow(gp *gpGraphics, cx, cy, size float32, argb uint32, hasUpdate bool) {
-	drawIconUpdateArrowOnBg(gp, cx, cy, size, argb, hasUpdate, ColorBgCard)
-}
-
 func drawIconUpdateArrowOnBg(gp *gpGraphics, cx, cy, size float32, argb uint32, hasUpdate bool, haloBg uint32) {
 	drawLucideIcon(gp, lucideCloudDownload, cx, cy, size, argb)
 	if hasUpdate {
@@ -260,6 +265,9 @@ func drawIconSignalScanning(gp *gpGraphics, cx, cy, size float32, eqTime float64
 		drawLucideIcon(gp, lucideRadio, cx, cy, size, ColorBrandGreenHover)
 		return
 	}
+	if math.IsNaN(eqTime) || math.IsInf(eqTime, 0) {
+		eqTime = 0
+	}
 	const period = 1.6
 	phase := math.Mod(eqTime/period, 1.0)
 	if phase < 0 {
@@ -270,7 +278,7 @@ func drawIconSignalScanning(gp *gpGraphics, cx, cy, size float32, eqTime float64
 	fadeIns := [3][2]float64{{0.00, 0.18}, {0.20, 0.38}, {0.40, 0.58}}
 	for i := 0; i < 3; i++ {
 		w := radarCumulativeWeight(phase, fadeIns[i][0], fadeIns[i][1])
-		drawSVGCommands(gp, layers[i], cx, cy, size, LerpARGB(ColorTextMuted, ColorBrandGreenHover, w))
+		drawCachedSVG(gp, int(lucideIconCount)+i, layers[i], cx, cy, size, LerpARGB(ColorTextMuted, ColorBrandGreenHover, w))
 	}
 }
 

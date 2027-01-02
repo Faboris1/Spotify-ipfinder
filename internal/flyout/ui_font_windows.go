@@ -35,8 +35,9 @@ type uiFontFamilies struct {
 var (
 	procGdipIsStyleAvailable = modGdiplus.NewProc("GdipIsStyleAvailable")
 
-	uiFontOnce sync.Once
-	uiFonts    uiFontFamilies
+	uiFontOnce    sync.Once
+	uiFonts       uiFontFamilies
+	uiFontHasMain bool
 )
 
 // ensureUIFontFamilies loads each embedded Rubik weight (Regular, SemiBold, Bold)
@@ -50,8 +51,14 @@ func ensureUIFontFamilies() uiFontFamilies {
 			semibold: loadEmbeddedUIFontSlot(uiFontSemiBoldTTF),
 			bold:     loadEmbeddedUIFontSlot(uiFontBoldTTF),
 		}
+		uiFontHasMain = uiFonts.regular.fam != 0
 	})
 	return uiFonts
+}
+
+func hasEmbeddedUIFont() bool {
+	ensureUIFontFamilies()
+	return uiFontHasMain
 }
 
 func loadEmbeddedUIFontSlot(data []byte) uiFontSlot {

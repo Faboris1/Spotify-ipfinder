@@ -375,8 +375,8 @@ func TestAnimCTAPhasesAndSubTracks(t *testing.T) {
 		t.Fatalf("unexpected initial stagger values")
 	}
 	a.Advance(1.0, false)
-	if len(a.HoverTweens) != 0 || len(a.PressTweens) != 0 || a.StaggerActive {
-		t.Fatalf("expected settled map tweens and stagger cleaned up")
+	if len(a.hoverTweens) != 0 || len(a.pressTweens) != 0 || a.StaggerActive {
+		t.Fatalf("expected settled control tweens and stagger cleaned up")
 	}
 	if a.HoverAlpha(ControlPrimaryCTA) != 0 || a.PressScale(ControlPrimaryCTA) != 1.0 {
 		t.Fatalf("expected resting hover/press values")

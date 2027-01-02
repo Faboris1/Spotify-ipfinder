@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -25,7 +24,9 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 	"github.com/Faboris1/Spotify-ipfinder/internal/ui"
+	"github.com/Faboris1/Spotify-ipfinder/internal/updater"
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const (
@@ -39,7 +40,7 @@ func forwardDataDirArgs(cfg config, explicit map[string]bool) []string {
 	if cfg.DataDir != "" {
 		args = append(args, "--data-dir", cfg.DataDir)
 	}
-	if cfg.HostsPath != "" && !strings.EqualFold(filepath.Clean(cfg.HostsPath), filepath.Clean(hosts.DefaultHostsPath)) {
+	if cfg.HostsPath != "" && !winutil.PathsEqual(cfg.HostsPath, hosts.DefaultHostsPath) {
 		args = append(args, "--hosts-path", cfg.HostsPath)
 	}
 	args = appendBoolFlag(args, explicit, "extra-cdn", cfg.ExtraCDN)
@@ -177,11 +178,13 @@ func attachElevatedHelpers(wd *watchdog.Deps, d deps, appCfg appcfg.Config, onWa
 }
 
 func defaultCheckUpdate(ctx context.Context) (watchdog.UpdateInfo, error) {
-	info, avail, err := doctor.CheckLatestRelease(ctx, nil, doctor.LatestReleaseAPIURL, "v"+appVersion)
+	checker := updater.NewReleaseChecker()
+	defer checker.Close()
+	asset, avail, err := checker.CheckLatest(ctx, "v"+appVersion)
 	if err != nil {
 		return watchdog.UpdateInfo{}, err
 	}
-	return watchdog.UpdateInfo{LatestTag: info.TagName, ReleaseURL: info.HTMLURL, Available: avail}, nil
+	return watchdog.UpdateInfo{LatestTag: asset.Tag, ReleaseURL: asset.ReleaseURL, Available: avail}, nil
 }
 
 func overlayWatchdogConfig(cfg config, appCfg appcfg.Config) appcfg.Config {
@@ -209,12 +212,11 @@ func overlayWatchdogConfig(cfg config, appCfg appcfg.Config) appcfg.Config {
 	return out
 }
 
-func buildWatchdogDeps(cfg config, appCfg appcfg.Config, d deps, onUpdate func(watchdog.Snapshot), onNotify func(title, msg string), onEvent func(watchdog.Event)) watchdog.Deps {
+func resolveWatchdogDefaults(cfg config, d deps) (func(context.Context) (watchdog.UpdateInfo, error), func(string, string, []string) (bool, error), watchdog.Prober, func(string, appcfg.Config) error) {
 	checkUpdate := d.checkUpdate
 	if checkUpdate == nil {
 		checkUpdate = defaultCheckUpdate
 	}
-	svcCfg := overlayWatchdogConfig(cfg, appCfg)
 	removeResult := d.removeManagedResult
 	if removeResult == nil && d.removeManaged == nil {
 		removeResult = hosts.RemoveManagedWithResult
@@ -227,6 +229,12 @@ func buildWatchdogDeps(cfg config, appCfg appcfg.Config, d deps, onUpdate func(w
 	if saveConfig == nil {
 		saveConfig = appcfg.Save
 	}
+	return checkUpdate, removeResult, prober, saveConfig
+}
+
+func buildWatchdogDeps(cfg config, appCfg appcfg.Config, d deps, onUpdate func(watchdog.Snapshot), onNotify func(title, msg string), onEvent func(watchdog.Event)) watchdog.Deps {
+	checkUpdate, removeResult, prober, saveConfig := resolveWatchdogDefaults(cfg, d)
+	svcCfg := overlayWatchdogConfig(cfg, appCfg)
 	wd := watchdog.Deps{
 		Config: svcCfg, DataDir: d.baseDir, HostsPath: d.hostsPath,
 		ProtectedBackupDir:        hosts.ProtectedBackupDir(),
@@ -260,6 +268,8 @@ func newWatchdogService(cfg config, appCfg appcfg.Config, d deps, onUpdate func(
 }
 
 func disableWatchdogWrites(wd *watchdog.Deps) {
+	wd.ProtectedBackupDir = ""
+	wd.RequireProtectedBackupDir = false
 	wd.SaveIPs = func(string, []string, []string, bool) error { return nil }
 	wd.WriteResults = func(string, time.Time, []storage.ResultEntry, int, int) error { return nil }
 	wd.SaveResultsJSON = func(string, storage.ResultsSnapshot) error { return nil }
@@ -272,12 +282,14 @@ func disableWatchdogWrites(wd *watchdog.Deps) {
 	wd.RemoveManagedResult = func(string, string, []string) (bool, error) { return false, nil }
 	wd.RestoreHosts = func(string, string) error { return nil }
 	wd.FlushDNS = func(context.Context) error { return nil }
-	// Use a no-op instead of nil because watchdog.applyDefaultIO replaces nil with spotify.Restart.
+	// Use no-op stubs instead of nil so --dry-run stays strictly read-only for both admin and non-admin.
 	wd.RestartSpotify = func(context.Context) error { return nil }
-	wd.ElevatedApply = nil
-	wd.ElevatedApplyDomainIPs = nil
-	wd.ElevatedRemove = nil
-	wd.ElevatedRestore = nil
+	wd.ElevatedApply = func(context.Context, string, []string, []string) (bool, error) { return false, nil }
+	wd.ElevatedApplyDomainIPs = func(context.Context, string, []string, map[string]string, []string) (bool, error) {
+		return false, nil
+	}
+	wd.ElevatedRemove = func(context.Context, []string) error { return nil }
+	wd.ElevatedRestore = func(context.Context) error { return nil }
 }
 
 func newWatchActionHandler(watchCtx context.Context, svc *watchdog.Service, spawn func(func())) func(string) {
@@ -309,9 +321,6 @@ func newWatchActionHandler(watchCtx context.Context, svc *watchdog.Service, spaw
 }
 
 func runWatch(ctx context.Context, cfg config, appCfg appcfg.Config, d deps) int {
-	if d.configLoadErr != nil {
-		ui.RenderStepWarn(d.stderr, d.theme, i18n.Tf("cli.err.config_readonly", d.configLoadErr))
-	}
 	watchCtx, cancel := context.WithCancel(ctx)
 	var spawnMu sync.Mutex
 	var closing bool
@@ -332,10 +341,10 @@ func runWatch(ctx context.Context, cfg config, appCfg appcfg.Config, d deps) int
 
 	err := d.runWatchUI(watchCtx, d.stdin, d.stdout, d.theme, svc.Snapshot, newWatchActionHandler(watchCtx, svc, spawn))
 	cancel()
-	wd.Stop()
 	spawnMu.Lock()
 	closing = true
 	spawnMu.Unlock()
+	wd.Stop()
 	wg.Wait()
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, tea.ErrProgramKilled) {
 		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.watch_panel", err))
@@ -372,6 +381,9 @@ func runPick(ctx context.Context, cfg config, explicit map[string]bool, appCfg a
 }
 
 func applyPickedIP(ctx context.Context, cfg config, explicit map[string]bool, appCfg appcfg.Config, res probe.IPResult, totalDomains int, start time.Time, d deps) int {
+	if err := ctx.Err(); err != nil {
+		return 1
+	}
 	if stop, code := elevateWith(i18n.T("cli.action.update_hosts"), func() error {
 		return d.relaunchWithArgs(buildForwardArgs(cfg, explicit, "--pick "+res.IP))
 	}, d); stop {
@@ -383,7 +395,15 @@ func applyPickedIP(ctx context.Context, cfg config, explicit map[string]bool, ap
 		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.hosts_update", err))
 		return 1
 	}
-	changed, err := d.updateHostsOpts(d.hostsPath, backupDir, res.IP, res.PassedDomains, domains.AllManagedHosts(cfg.ExtraCDN), keep, false)
+	changed := true
+	managed := domains.AllManagedHosts(cfg.ExtraCDN)
+	if d.updateHostsOpts != nil {
+		changed, err = d.updateHostsOpts(d.hostsPath, backupDir, res.IP, res.PassedDomains, managed, keep, false)
+	} else if d.updateHosts != nil {
+		err = d.updateHosts(d.hostsPath, backupDir, res.IP, res.PassedDomains, managed)
+	} else {
+		err = errors.New("hosts update handler is not configured")
+	}
 	if err != nil {
 		ui.RenderStepErr(d.stderr, d.theme, i18n.Tf("cli.err.hosts_update", err))
 		return 1
@@ -392,7 +412,7 @@ func applyPickedIP(ctx context.Context, cfg config, explicit map[string]bool, ap
 	var spLine string
 	if changed {
 		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.Tf("cli.scan.hosts_updated", res.IP, len(res.PassedDomains)), "")
-		dnsLine = flushDNSReport(ctx, d)
+		dnsLine = maybeFlushDNSReport(ctx, appCfg.FlushDNSOnChange, d)
 		spLine = maybeRestartSpotify(ctx, cfg, d)
 	} else {
 		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.Tf("cli.scan.hosts_unchanged", res.IP), "")
@@ -401,7 +421,7 @@ func applyPickedIP(ctx context.Context, cfg config, explicit map[string]bool, ap
 	return 0
 }
 
-func runRemove(ctx context.Context, cfg config, explicit map[string]bool, start time.Time, d deps) int {
+func runRemove(ctx context.Context, cfg config, explicit map[string]bool, appCfg appcfg.Config, start time.Time, d deps) int {
 	if cfg.DryRun {
 		ui.RenderStepInfo(d.stdout, d.theme, i18n.T("cli.step.dry_run"), i18n.T("cli.dryrun.remove"))
 		return 0
@@ -422,7 +442,7 @@ func runRemove(ctx context.Context, cfg config, explicit map[string]bool, start 
 		lines = []string{i18n.T("cli.remove.none_line"), i18n.T("cli.scan.dns_not_flushed")}
 	} else {
 		ui.RenderStepOK(d.stdout, d.theme, i18n.T("cli.step.hosts"), i18n.T("cli.remove.done_detail"), "")
-		lines = []string{i18n.T("cli.remove.done_line"), flushDNSReport(ctx, d)}
+		lines = []string{i18n.T("cli.remove.done_line"), maybeFlushDNSReport(ctx, appCfg.FlushDNSOnChange, d)}
 		if spLine := maybeRestartSpotify(ctx, cfg, d); spLine != "" {
 			lines = append(lines, spLine)
 		}

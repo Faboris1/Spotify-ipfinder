@@ -508,9 +508,15 @@ func TestSanitizeTextAndMenuFooter(t *testing.T) {
 		{"osc bel stripped", "a\x1b]0;title\x07b", "ab"},
 		{"osc st stripped", "a\x1b]8;;https://evil\x1b\\b", "ab"},
 		{"c1 csi and osc", "a\u009b31mb\u009d0;t\u009cc", "abc"},
-		{"c0 del c1 controls", "x\x00\x01\r\n\t\x1f\x7f\u0080\u0085\u009fy", "xy"},
+		{"c0 del c1 controls", "x\x00\x01\r\n\t\x1f\x7f\u0080\u0085\u0097y", "xy"},
 		{"unterminated esc", "abc\x1b", "abc"},
-		{"2-byte esc", "a\x1bXb", "ab"},
+		{"2-byte esc", "a\x1bMb", "ab"},
+		{"dcs sos pm apc", "a\x1bP1\x1b\\b\x1bX2\x1b\\c\x1b^3\x1b\\d\x1b_4\x1b\\e", "abcde"},
+		{"c1 string seqs", "a\u00901\u009cb\u00982\u009cc\u009e3\u009cd\u009f4\u009ce", "abcde"},
+		{"nf sequence", "a\x1b(Bb", "ab"},
+		{"embedded esc in csi", "a\x1b[31\x1b[0mb", "ab"},
+		{"unicode line sep and bidi", "a\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069b", "ab"},
+		{"cyrillic clean", "Привет, мир! 123 — обложки ✅", "Привет, мир! 123 — обложки ✅"},
 	}
 	for _, tc := range cases {
 		if got := SanitizeText(tc.in); got != tc.want {
@@ -545,6 +551,14 @@ func TestSanitizeTextAndMenuFooter(t *testing.T) {
 	hard := wrapVisible(strings.Repeat("x", 10), 4)
 	if len(hard) != 3 || hard[0] != "xxxx" || hard[1] != "xxxx" || hard[2] != "xx" {
 		t.Errorf("unexpected hard wrap: %v", hard)
+	}
+	trimmed := wrapVisible("abc   ", 10)
+	if len(trimmed) != 1 || trimmed[0] != "abc" {
+		t.Errorf("wrapVisible trailing spaces = %q, want [\"abc\"]", trimmed)
+	}
+	spacesOnly := wrapVisible("     ", 3)
+	if len(spacesOnly) != 0 {
+		t.Errorf("wrapVisible spaces-only = %q, want empty", spacesOnly)
 	}
 }
 

@@ -2,9 +2,13 @@ package main
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/flyout"
+	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
+	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 	"github.com/Faboris1/Spotify-ipfinder/internal/tray"
+	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
 )
 
 func mapTrayToFlyout(s tray.StateSnapshot) flyout.Snapshot {
@@ -81,9 +85,87 @@ func mapTrayChoicesToFlyout(choices []tray.IPChoice) []flyout.ServerItem {
 	return out
 }
 
+func mapWatchdogToFlyout(s watchdog.Snapshot, autostartInstalled bool) flyout.Snapshot {
+	out := flyout.Snapshot{
+		State:                string(s.State),
+		StatusText:           s.StatusText,
+		ActiveIP:             s.ActiveIP,
+		DomainCount:          s.DomainCount,
+		HasCovers:            s.HasCovers,
+		CoverFallbackIP:      s.CoverFallbackIP,
+		LastPingMs:           s.LastPingMs,
+		PingHistory:          s.PingHistory,
+		NextCheckAt:          s.NextCheckAt,
+		Failures:             s.Failures,
+		FailThreshold:        s.FailThreshold,
+		WatchdogEnabled:      s.WatchdogEnabled,
+		ManualPaused:         s.ManualPaused,
+		AutoRestartSpotify:   s.AutoRestartSpotify,
+		NotificationsEnabled: s.NotificationsEnabled,
+		AutoUpdateCheck:      s.AutoUpdateCheck,
+		IsAdmin:              s.IsAdmin,
+		HasPending:           s.PendingApply != nil,
+		AutostartInstalled:   autostartInstalled,
+		LatestReleaseTag:     s.LatestReleaseTag,
+		LatestReleaseURL:     s.LatestReleaseURL,
+		Version:              appVersion,
+		Lang:                 strings.ToUpper(string(i18n.Current())),
+		Events:               mapWatchdogEventsToFlyout(s.Events),
+		Servers:              mapWatchdogChoicesToFlyout(s.LastResults, s.ActiveIP),
+	}
+	if s.PendingApply != nil {
+		out.PendingIP = s.PendingApply.IP
+		out.PendingPassed = s.PendingApply.PassedCount
+		out.PendingTotal = s.PendingApply.TotalDomains
+		out.PendingPingMs = durationToPingMs(s.PendingApply.Latency)
+	}
+	return out
+}
+
+func mapWatchdogEventsToFlyout(events []watchdog.Event) []flyout.EventItem {
+	if len(events) == 0 {
+		return nil
+	}
+	out := make([]flyout.EventItem, len(events))
+	for i, ev := range events {
+		out[i] = flyout.EventItem{At: ev.At, Level: ev.Level, Message: ev.Message}
+	}
+	return out
+}
+
+func mapWatchdogChoicesToFlyout(results []storage.ResultEntry, activeIP string) []flyout.ServerItem {
+	if len(results) == 0 {
+		return nil
+	}
+	out := make([]flyout.ServerItem, len(results))
+	for i, r := range results {
+		pingMs := 0
+		if !r.LatencyFailed && r.Latency > 0 {
+			pingMs = durationToPingMs(r.Latency)
+		}
+		out[i] = flyout.ServerItem{
+			IP:        r.IP,
+			Passed:    r.PassedCount,
+			Total:     r.TotalDomains,
+			PingMs:    pingMs,
+			Working:   r.Working,
+			HasCovers: slices.Contains(r.PassedDomains, miscCDNHost),
+			Active:    r.IP == activeIP,
+		}
+	}
+	return out
+}
+
+func (a *trayAdapter) flyoutSnapshot() flyout.Snapshot {
+	snap := mapWatchdogToFlyout(a.svc.Snapshot(), a.autostart.Load())
+	snap.QuickCheckState, snap.QuickCheckPingMs, snap.QuickCheckSeq = a.quickStatus()
+	snap.UpdateState, snap.UpdateProgress, snap.UpdateError = a.updateStatus()
+	return snap
+}
+
 func buildFlyoutCallbacks(a *trayAdapter) flyout.Callbacks {
 	return flyout.Callbacks{
-		Snapshot:            func() flyout.Snapshot { return mapTrayToFlyout(a.Snapshot()) },
+		Snapshot:            a.flyoutSnapshot,
 		OnShown:             a.onFlyoutShown,
 		OnServersShown:      a.OnServersShown,
 		ScanNow:             a.ScanNow,

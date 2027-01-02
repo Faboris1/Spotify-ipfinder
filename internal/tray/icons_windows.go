@@ -3,8 +3,10 @@
 package tray
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
+	"syscall"
 	"unsafe"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/brand"
@@ -87,8 +89,7 @@ func queryTrayDPI(hwnd uintptr) uint32 {
 	return 96
 }
 
-func nativeTrayIconSize(hwnd uintptr) int {
-	dpi := queryTrayDPI(hwnd)
+func nativeTrayIconSizeForDPI(dpi uint32) int {
 	var raw uintptr
 	if dpi > 0 && procGetSystemMetricsForDpi.Find() == nil {
 		raw, _, _ = procGetSystemMetricsForDpi.Call(smCxSmIcon, uintptr(dpi))
@@ -100,6 +101,10 @@ func nativeTrayIconSize(hwnd uintptr) int {
 		return defaultIconSize
 	}
 	return clampIconSize(int(raw))
+}
+
+func nativeTrayIconSize(hwnd uintptr) int {
+	return nativeTrayIconSizeForDPI(queryTrayDPI(hwnd))
 }
 
 func statusForIconKind(kind IconKind) brand.Status {
@@ -132,45 +137,106 @@ func renderScanFramePixels(pixels []uint32, size int, frame int) {
 	brand.RenderStraightBGRA(pixels, size, brand.StatusScan, float64(f)/float64(scanFrameCount))
 }
 
-func createStatusIconAtSize(kind IconKind, size int) (uintptr, error) {
+func withIconBatch(size int, fn func(hdc, hMask uintptr, size int) error) error {
 	size = clampIconSize(size)
+	hdc, _, _ := procGetDC.Call(0)
+	if hdc == 0 {
+		return fmt.Errorf("tray: GetDC failed")
+	}
+	defer procReleaseDC.Call(0, hdc)
+
+	mask := make([]byte, andMaskBytesLen(size))
+	hMask, _, err := procCreateBitmap.Call(uintptr(size), uintptr(size), 1, 1, uintptr(unsafe.Pointer(&mask[0])))
+	runtime.KeepAlive(mask)
+	if hMask == 0 {
+		return wrapWin32Err("CreateBitmap", err)
+	}
+	defer procDeleteObject.Call(hMask)
+	return fn(hdc, hMask, size)
+}
+
+func createStatusIconsAtSize(size int) (map[IconKind]uintptr, error) {
+	icons := make(map[IconKind]uintptr, len(allIconKinds))
+	err := withIconBatch(size, func(hdc, hMask uintptr, s int) error {
+		return populateStatusIcons(icons, hdc, hMask, s)
+	})
+	if err != nil {
+		destroyAllIcons(icons)
+		return nil, err
+	}
+	return icons, nil
+}
+
+func createScanIconsAtSize(size int) ([scanFrameCount]uintptr, error) {
+	var scanIcons [scanFrameCount]uintptr
+	err := withIconBatch(size, func(hdc, hMask uintptr, s int) error {
+		return populateScanIcons(&scanIcons, hdc, hMask, s)
+	})
+	if err != nil {
+		destroyScanIconArray(&scanIcons)
+		return scanIcons, err
+	}
+	return scanIcons, nil
+}
+
+func createAllTrayIconsAtSize(size int) (map[IconKind]uintptr, [scanFrameCount]uintptr, error) {
+	var scanIcons [scanFrameCount]uintptr
+	icons := make(map[IconKind]uintptr, len(allIconKinds))
+	err := withIconBatch(size, func(hdc, hMask uintptr, s int) error {
+		if err := populateStatusIcons(icons, hdc, hMask, s); err != nil {
+			return err
+		}
+		return populateScanIcons(&scanIcons, hdc, hMask, s)
+	})
+	if err != nil {
+		destroyAllIcons(icons)
+		destroyScanIconArray(&scanIcons)
+		return nil, scanIcons, err
+	}
+	return icons, scanIcons, nil
+}
+
+func populateStatusIcons(icons map[IconKind]uintptr, hdc, hMask uintptr, size int) error {
+	for _, k := range allIconKinds {
+		kind := k
+		h, err := createBadgeIconShared(hdc, hMask, size, func(pixels []uint32, s int) {
+			renderBadgePixels(pixels, s, kind)
+		})
+		if err != nil {
+			return err
+		}
+		icons[kind] = h
+	}
+	return nil
+}
+
+func populateScanIcons(scanIcons *[scanFrameCount]uintptr, hdc, hMask uintptr, size int) error {
+	for i := 0; i < scanFrameCount; i++ {
+		frame := i
+		h, err := createBadgeIconShared(hdc, hMask, size, func(pixels []uint32, s int) {
+			renderScanFramePixels(pixels, s, frame)
+		})
+		if err != nil {
+			return err
+		}
+		scanIcons[i] = h
+	}
+	return nil
+}
+
+func createStatusIconAtSize(kind IconKind, size int) (uintptr, error) {
 	return createBadgeIcon(size, func(pixels []uint32, s int) {
 		renderBadgePixels(pixels, s, kind)
 	})
 }
 
 func createScanFrameIconAtSize(frame, size int) (uintptr, error) {
-	size = clampIconSize(size)
 	return createBadgeIcon(size, func(pixels []uint32, s int) {
 		renderScanFramePixels(pixels, s, frame)
 	})
 }
 
-func createAllTrayIconsAtSize(size int) (map[IconKind]uintptr, [scanFrameCount]uintptr, error) {
-	size = clampIconSize(size)
-	var scanIcons [scanFrameCount]uintptr
-	icons := make(map[IconKind]uintptr, len(allIconKinds))
-	for _, k := range allIconKinds {
-		h, err := createStatusIconAtSize(k, size)
-		if err != nil {
-			destroyAllIcons(icons)
-			return nil, scanIcons, err
-		}
-		icons[k] = h
-	}
-	for i := 0; i < scanFrameCount; i++ {
-		h, err := createScanFrameIconAtSize(i, size)
-		if err != nil {
-			destroyAllIcons(icons)
-			destroyScanIconArray(&scanIcons)
-			return nil, scanIcons, err
-		}
-		scanIcons[i] = h
-	}
-	return icons, scanIcons, nil
-}
-
-func (c *Controller) hasAllIcons() bool {
+func (c *Controller) hasStatusIcons() bool {
 	if len(c.icons) < len(allIconKinds) {
 		return false
 	}
@@ -179,6 +245,10 @@ func (c *Controller) hasAllIcons() bool {
 			return false
 		}
 	}
+	return true
+}
+
+func (c *Controller) hasScanIcons() bool {
 	for _, h := range c.scanIcons {
 		if h == 0 {
 			return false
@@ -187,25 +257,79 @@ func (c *Controller) hasAllIcons() bool {
 	return true
 }
 
+func (c *Controller) hasAnyScanIcon() bool {
+	for _, h := range c.scanIcons {
+		if h != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Controller) hasAllIcons() bool {
+	return c.hasStatusIcons() && c.hasScanIcons()
+}
+
+func (c *Controller) ensureScanIcons() bool {
+	if c == nil || c.reducedMotion {
+		return false
+	}
+	if c.hasScanIcons() {
+		c.scanIconsLoaded = true
+		return true
+	}
+	size := c.iconSize
+	if size < minIconSize || size > maxIconSize {
+		size = nativeTrayIconSize(c.hwnd.Load())
+	}
+	scanIcons, err := createScanIconsAtSize(size)
+	if err != nil {
+		return false
+	}
+	oldScan := c.scanIcons
+	c.scanIcons = scanIcons
+	c.scanIconsLoaded = true
+	destroyScanIconArray(&oldScan)
+	return true
+}
+
 func (c *Controller) rebuildIconsForSize(newSize int) bool {
 	if c == nil || newSize < minIconSize || newSize > maxIconSize {
 		return false
 	}
-	if newSize == c.iconSize && c.hasAllIcons() {
+	wantScan := c.scanIconsLoaded || c.hasAnyScanIcon()
+	if newSize == c.iconSize && c.hasStatusIcons() && (!wantScan || c.hasScanIcons()) {
 		return false
+	}
+	if !wantScan {
+		return c.swapStatusIcons(newSize)
 	}
 	icons, scanIcons, err := createAllTrayIconsAtSize(newSize)
 	if err != nil {
 		return false
 	}
-	oldIcons := c.icons
-	oldScan := c.scanIcons
-	c.icons = icons
-	c.scanIcons = scanIcons
-	c.iconSize = newSize
+	oldIcons, oldScan := c.icons, c.scanIcons
+	c.icons, c.scanIcons, c.scanIconsLoaded, c.iconSize = icons, scanIcons, true, newSize
+	c.lastIconHandle, c.lastTooltip = 0, ""
 	destroyAllIcons(oldIcons)
 	destroyScanIconArray(&oldScan)
 	return true
+}
+
+func (c *Controller) swapStatusIcons(newSize int) bool {
+	icons, err := createStatusIconsAtSize(newSize)
+	if err != nil {
+		return false
+	}
+	oldIcons := c.icons
+	c.icons, c.iconSize = icons, newSize
+	c.lastIconHandle, c.lastTooltip = 0, ""
+	destroyAllIcons(oldIcons)
+	return true
+}
+
+func (c *Controller) rebuildIconsForDPI(dpi uint32) bool {
+	return c.rebuildIconsForSize(nativeTrayIconSizeForDPI(dpi))
 }
 
 func (c *Controller) rebuildIconsIfDPIChanged() bool {
@@ -213,31 +337,27 @@ func (c *Controller) rebuildIconsIfDPIChanged() bool {
 }
 
 func createBadgeIcon(size int, render func(pixels []uint32, size int)) (uintptr, error) {
-	size = clampIconSize(size)
-	hdc, _, _ := procGetDC.Call(0)
-	if hdc == 0 {
-		return 0, fmt.Errorf("tray: GetDC failed")
-	}
-	defer procReleaseDC.Call(0, hdc)
+	var hIcon uintptr
+	err := withIconBatch(size, func(hdc, hMask uintptr, s int) error {
+		var err error
+		hIcon, err = createBadgeIconShared(hdc, hMask, s, render)
+		return err
+	})
+	return hIcon, err
+}
 
+func createBadgeIconShared(hdc, hMask uintptr, size int, render func(pixels []uint32, size int)) (uintptr, error) {
 	hColor, err := newBadgeDIB(hdc, size, render)
 	if err != nil {
 		return 0, err
 	}
 	defer procDeleteObject.Call(hColor)
 
-	mask := make([]byte, andMaskBytesLen(size))
-	hMask, _, err := procCreateBitmap.Call(uintptr(size), uintptr(size), 1, 1, uintptr(unsafe.Pointer(&mask[0])))
-	runtime.KeepAlive(mask)
-	if hMask == 0 {
-		return 0, fmt.Errorf("tray: CreateBitmap failed: %w", err)
-	}
-	defer procDeleteObject.Call(hMask)
-
 	ii := iconInfo{fIcon: 1, hbmMask: hMask, hbmColor: hColor}
 	hIcon, _, err := procCreateIconIndirect.Call(uintptr(unsafe.Pointer(&ii)))
+	runtime.KeepAlive(&ii)
 	if hIcon == 0 {
-		return 0, fmt.Errorf("tray: CreateIconIndirect failed: %w", err)
+		return 0, wrapWin32Err("CreateIconIndirect", err)
 	}
 	return hIcon, nil
 }
@@ -262,19 +382,42 @@ func newBadgeDIB(hdc uintptr, size int, render func(pixels []uint32, size int)) 
 		0,
 		0,
 	)
+	runtime.KeepAlive(&bi)
 	if hColor == 0 || bits == nil {
 		if hColor != 0 {
 			procDeleteObject.Call(hColor)
 		}
-		return 0, fmt.Errorf("tray: CreateDIBSection failed: %w", err)
+		return 0, wrapWin32Err("CreateDIBSection", err)
 	}
 	pixels := unsafe.Slice((*uint32)(bits), size*size)
 	render(pixels, size)
 	return hColor, nil
 }
 
+func wrapWin32Err(op string, err error) error {
+	var errno syscall.Errno
+	if err != nil && (!errors.As(err, &errno) || errno != 0) {
+		return fmt.Errorf("tray: %s failed: %w", op, err)
+	}
+	return fmt.Errorf("tray: %s failed", op)
+}
+
 func destroyIcon(h uintptr) {
 	if h != 0 {
 		procDestroyIcon.Call(h)
+	}
+}
+
+func destroyAllIcons(icons map[IconKind]uintptr) {
+	for k, h := range icons {
+		destroyIcon(h)
+		delete(icons, k)
+	}
+}
+
+func destroyScanIconArray(icons *[scanFrameCount]uintptr) {
+	for i, h := range icons {
+		destroyIcon(h)
+		icons[i] = 0
 	}
 }

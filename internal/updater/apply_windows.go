@@ -3,15 +3,13 @@
 package updater
 
 import (
+	"errors"
 	"fmt"
-	"os/exec"
-	"path/filepath"
-	"syscall"
-)
+	"os"
 
-const (
-	createNewProcessGroup = 0x00000200
-	detachedProcess       = 0x00000008
+	"golang.org/x/sys/windows"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 // RelaunchUpdated starts exePath as a detached hidden process without flashing a console.
@@ -19,20 +17,15 @@ func RelaunchUpdated(exePath string, args []string) error {
 	if err := validateTargetExe(exePath); err != nil {
 		return fmt.Errorf("relaunch target invalid: %w", err)
 	}
-	cmd := exec.Command(exePath, args...)
-	cmd.Dir = filepath.Dir(exePath)
-	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: createNewProcessGroup | detachedProcess,
-		HideWindow:    true,
-	}
-	if err := cmd.Start(); err != nil {
+	if err := winutil.LaunchDetached(exePath, args); err != nil {
 		return fmt.Errorf("relaunch updated binary: %w", err)
 	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Release()
-	}
 	return nil
+}
+
+func isTransientRenameErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
+		errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }

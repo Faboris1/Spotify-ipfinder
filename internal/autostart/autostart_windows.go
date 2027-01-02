@@ -4,18 +4,15 @@ package autostart
 
 import (
 	"context"
-	"os"
+	"errors"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 	"golang.org/x/sys/windows"
 )
-
-const createNoWindow = 0x08000000
 
 var (
 	osMsgOnce      sync.Once
@@ -30,7 +27,8 @@ func formatWinErrMsg(code uint32) string {
 	if err != nil || n == 0 {
 		return ""
 	}
-	return strings.ToLower(strings.TrimSpace(windows.UTF16ToString(buf[:n])))
+	msg := strings.TrimSpace(windows.UTF16ToString(buf[:n]))
+	return strings.ToLower(strings.TrimRight(msg, "."))
 }
 
 func initOSMessages() {
@@ -60,12 +58,8 @@ func platformSupported() bool {
 	return true
 }
 
-func systemDir() string {
-	return winutil.ResolveSystemDir(winutil.SystemDirectory, os.Getenv("SystemRoot"))
-}
-
 func schtasksPath() string {
-	return filepath.Join(systemDir(), "schtasks.exe")
+	return filepath.Join(winutil.EffectiveSystemDir(), "schtasks.exe")
 }
 
 // ProtectedExePath returns <ProgramFiles>\Spotify-ipfinder\Spotify-ipfinder.exe
@@ -83,11 +77,17 @@ func protectedExePathFrom(resolve func() (string, error)) string {
 	if pf == "" {
 		return ""
 	}
-	return filepath.Join(pf, "Spotify-ipfinder", "Spotify-ipfinder.exe")
+	return filepath.Join(pf, winutil.AppDirName, "Spotify-ipfinder.exe")
+}
+
+func isLockedFileErr(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
 
 func defaultRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	winutil.HideConsoleCmd(cmd)
 	return cmd.CombinedOutput()
 }

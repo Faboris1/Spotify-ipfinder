@@ -294,6 +294,7 @@ func TestFetchSmartCandidatesConcurrentAndBaselineOpenAndFallback(t *testing.T) 
 			netip.MustParseAddr("35.186.224.25"),
 			netip.MustParseAddr("185.233.200.11"),
 		}, false, true)
+		w.Header().Set("Content-Type", dohWireContentType)
 		_, _ = w.Write(resp)
 	}))
 	defer smartSrv.Close()
@@ -387,6 +388,7 @@ func TestSmartDNSCircuitBreakerAndCancelCollapse(t *testing.T) {
 			return
 		}
 		resp := buildTestDNSResponse(0, []netip.Addr{netip.MustParseAddr("185.233.200.99")}, false, true)
+		w.Header().Set("Content-Type", dohWireContentType)
 		_, _ = w.Write(resp)
 	}))
 	defer flakySrv.Close()
@@ -478,5 +480,103 @@ func TestSmartDNSCircuitBreakerAndCancelCollapse(t *testing.T) {
 	}
 	if isSmartEndpointOpen(hangSrv.URL, now) {
 		t.Fatal("cancellation must not trip circuit breaker")
+	}
+}
+
+func TestSystemBaselineFallbackSkipsOSHostsPinnedIPs(t *testing.T) {
+	origPinned := systemHostsPinnedIPs
+	origLookup := defaultLookup4
+	t.Cleanup(func() {
+		systemHostsPinnedIPs = origPinned
+		defaultLookup4 = origLookup
+	})
+
+	const hostsContent = "\xef\xbb\xbf# managed\n" +
+		"185.233.200.10 api.spotify.com open.spotify.com. # proxy\n" +
+		"127.0.0.1 api.spotify.com\n" +
+		"9.9.9.9 example.com # api.spotify.com in comment\n"
+	pinned := parsePinnedHostsIPs(strings.NewReader(hostsContent), []string{spotifyAPIHost, spotifyOpenHost})
+	if _, ok := pinned["185.233.200.10"]; !ok || len(pinned) != 1 {
+		t.Fatalf("parsePinnedHostsIPs = %v; want only 185.233.200.10", pinned)
+	}
+
+	systemHostsPinnedIPs = func([]string) map[string]struct{} { return pinned }
+	defaultLookup4 = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if host == spotifyAPIHost {
+			return []netip.Addr{netip.MustParseAddr("185.233.200.10")}, nil
+		}
+		return []netip.Addr{netip.MustParseAddr("35.186.224.25")}, nil
+	}
+	baseline := make(map[string]struct{})
+	addSystemBaselineFallback(context.Background(), []string{spotifyAPIHost, spotifyOpenHost}, baseline)
+	if _, poisoned := baseline["185.233.200.10"]; poisoned {
+		t.Fatalf("baseline poisoned with OS hosts-pinned proxy IP: %v", baseline)
+	}
+	if _, ok := baseline["35.186.224.25"]; !ok {
+		t.Fatalf("baseline missing non-pinned direct IP: %v", baseline)
+	}
+}
+
+func TestSmartBreakerConcurrentNoDoubleIncrement(t *testing.T) {
+	resetSmartBreakers()
+	t.Cleanup(resetSmartBreakers)
+	now := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+	const ep = "https://smart.concurrent.test/dns-query"
+
+	epochA, openA := snapshotSmartEndpoint(ep, now)
+	epochB, openB := snapshotSmartEndpoint(ep, now)
+	if openA || openB || epochA != epochB {
+		t.Fatalf("unexpected initial state: (%d,%v) (%d,%v)", epochA, openA, epochB, openB)
+	}
+	cdA := recordSmartEndpointFailure(ep, epochA, now)
+	cdB := recordSmartEndpointFailure(ep, epochB, now)
+	if cdA != 5*time.Minute || cdB != 5*time.Minute {
+		t.Fatalf("cooldowns = (%v, %v); want both 5m without double increment", cdA, cdB)
+	}
+	smartBreakerMu.Lock()
+	failures := smartBreakers[ep].failures
+	smartBreakerMu.Unlock()
+	if failures != 1 {
+		t.Fatalf("failures = %d; want 1", failures)
+	}
+	// Stale failure after recovery must not reopen the breaker.
+	epochC, _ := snapshotSmartEndpoint(ep, now.Add(6*time.Minute))
+	recordSmartEndpointSuccess(ep)
+	_ = recordSmartEndpointFailure(ep, epochC, now.Add(6*time.Minute))
+	if isSmartEndpointOpen(ep, now.Add(6*time.Minute)) {
+		t.Fatal("stale failure reopened recovered breaker")
+	}
+}
+
+func TestDoHWireRejectsTruncatedAndBadContentType(t *testing.T) {
+	raw := buildTestDNSResponse(0, []netip.Addr{netip.MustParseAddr("185.233.200.10")}, false, true)
+	raw[2] |= dnsFlagTruncated
+	if _, err := parseDNSResponseA(raw); err == nil {
+		t.Fatal("expected truncated DNS response error")
+	}
+
+	badCT := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<html>portal</html>"))
+	}))
+	defer badCT.Close()
+	if _, err := doDoHGet(context.Background(), badCT.Client(), badCT.URL, dohWireContentType); err == nil {
+		t.Fatal("expected error for non-dns-message Content-Type")
+	}
+
+	okCT := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/dns-message; charset=binary")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer okCT.Close()
+	if body, err := doDoHGet(context.Background(), okCT.Client(), okCT.URL, dohWireContentType); err != nil || string(body) != "ok" {
+		t.Fatalf("valid media type with param: body=%q err=%v", body, err)
+	}
+}
+
+func TestFilterSmartResultsUsesStoredHostsPerEndpoint(t *testing.T) {
+	ips, warns := filterSmartResults(false, smartDoHRawResult{endpoints: []string{"https://ep"}}, nil)
+	if len(ips) != 0 || len(warns) != 0 {
+		t.Fatalf("zero hostsPerEndpoint = (%v, %v); want empty", ips, warns)
 	}
 }

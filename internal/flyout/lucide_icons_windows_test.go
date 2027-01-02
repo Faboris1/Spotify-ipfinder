@@ -223,34 +223,17 @@ func TestCompileSVGPrimitivesAndHelpers(t *testing.T) {
 	if got := circleToSVGCommands(svgCircle{12, 12, 0}); got != nil {
 		t.Fatalf("zero radius circle = %v, want nil", got)
 	}
-	if got := rectToSVGCommands(svgRect{0, 0, 0, 10, 0, 0}); got != nil {
-		t.Fatalf("zero width rect = %v, want nil", got)
-	}
-	if got := polyToSVGCommands(svgPoly{pts: [][2]float64{{1, 1}}}); got != nil {
-		t.Fatalf("single point poly = %v, want nil", got)
-	}
-
 	spec := svgIconSpec{
 		name:    "composite",
 		paths:   []string{"M2 2 L6 6"},
 		circles: []svgCircle{{12, 12, 4}},
-		lines:   []svgLine{{2, 20, 22, 20}},
-		rects: []svgRect{
-			{2, 2, 8, 8, 0, 0},
-			{10, 2, 8, 8, 2, 0},
-			{2, 10, 8, 8, 0, 10}, // ry clamped to h/2
-		},
-		polys: []svgPoly{
-			{pts: [][2]float64{{1, 1}, {5, 1}, {5, 5}}, closed: false},
-			{pts: [][2]float64{{12, 12}, {16, 12}, {14, 16}}, closed: true},
-		},
 	}
 	cmds, err := compileSVGIcon(spec)
 	if err != nil {
 		t.Fatalf("compileSVGIcon: %v", err)
 	}
-	if len(cmds) < 30 {
-		t.Fatalf("expected >=30 compiled commands, got %d", len(cmds))
+	if len(cmds) < 6 {
+		t.Fatalf("expected >=6 compiled commands, got %d", len(cmds))
 	}
 
 	// Render composite primitives cleanly onto an offscreen DIB.
@@ -346,7 +329,7 @@ func TestLucideIconsRenderHollowAt14And48(t *testing.T) {
 		{
 			name: "cloud-download",
 			draw: func(gp *gpGraphics, cx, cy, size float32, argb uint32) {
-				drawIconUpdateArrow(gp, cx, cy, size, argb, false)
+				drawIconUpdateArrowOnBg(gp, cx, cy, size, argb, false, ColorBgCard)
 			},
 			hollowPts48: [][2]int{{28, 26}},
 		},
@@ -510,10 +493,10 @@ func TestLucideIconsRenderHollowAt14And48(t *testing.T) {
 
 func TestUpdateArrowHaloedAmberBadge(t *testing.T) {
 	noBadge := renderLucideTestDIB(t, 64, func(gp *gpGraphics) {
-		drawIconUpdateArrow(gp, 32, 32, 48, 0xFFFFFFFF, false)
+		drawIconUpdateArrowOnBg(gp, 32, 32, 48, 0xFFFFFFFF, false, ColorBgCard)
 	})
 	withBadge := renderLucideTestDIB(t, 64, func(gp *gpGraphics) {
-		drawIconUpdateArrow(gp, 32, 32, 48, 0xFFFFFFFF, true)
+		drawIconUpdateArrowOnBg(gp, 32, 32, 48, 0xFFFFFFFF, true, ColorBgCard)
 	})
 
 	// Badge center in 64x64 DIB for 48px icon: (8 + 20.5*2, 8 + 4.0*2) = (49, 16).

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -13,9 +14,40 @@ import (
 	appcfg "github.com/Faboris1/Spotify-ipfinder/internal/config"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
+	"github.com/Faboris1/Spotify-ipfinder/internal/updater"
 )
 
 const maxTimeout = 30 * time.Second
+
+var valueFlagNames = map[string]bool{
+	"pick":               true,
+	"data-dir":           true,
+	"hosts-path":         true,
+	"autostart":          true,
+	"concurrency":        true,
+	"timeout":            true,
+	"min-pass":           true,
+	"lang":               true,
+	"elevated-apply":     true,
+	"elevated-remove":    true,
+	"elevated-restore":   true,
+	"elevated-autostart": true,
+	"elevated-update":    true,
+	"elevated-result":    true,
+}
+
+func isValueFlag(arg string) bool {
+	if strings.Contains(arg, "=") {
+		return false
+	}
+	if name, ok := strings.CutPrefix(arg, "--"); ok {
+		return valueFlagNames[name]
+	}
+	if name, ok := strings.CutPrefix(arg, "-"); ok {
+		return valueFlagNames[name]
+	}
+	return false
+}
 
 func validateModeConflicts(cfg config) error {
 	if cfg.Autostart != "" && cfg.Autostart != "install" && cfg.Autostart != "uninstall" {
@@ -24,10 +56,16 @@ func validateModeConflicts(cfg config) error {
 	if countElevatedModes(cfg) > 1 {
 		return errors.New(i18n.T("cli.err.flag_multi_elevated"))
 	}
+	if hasElevatedFlag(cfg) && (hasNonVersionActionFlag(cfg) || cfg.Auto || cfg.Prune || cfg.ExtraCDN || cfg.RestartSpotify || cfg.DryRun || cfg.Silent) {
+		return errors.New(i18n.T("cli.err.flag_multi_modes"))
+	}
 	if cfg.Version && (hasNonVersionActionFlag(cfg) || cfg.Auto || cfg.Prune || cfg.ExtraCDN || cfg.RestartSpotify || cfg.DryRun || hasElevatedFlag(cfg)) {
 		return errors.New(i18n.T("cli.err.flag_version_mix"))
 	}
 	if cfg.Doctor && (cfg.ExtraCDN || cfg.RestartSpotify) {
+		return errors.New(i18n.T("cli.err.flag_doctor_mix"))
+	}
+	if cfg.RestartSpotify && (cfg.Status || cfg.Check || cfg.Autostart != "" || cfg.Tray || cfg.Watch) {
 		return errors.New(i18n.T("cli.err.flag_doctor_mix"))
 	}
 	if cfg.Remove && cfg.ExtraCDN {
@@ -108,7 +146,7 @@ func validateConfigBasic(cfg config) error {
 }
 
 func validateMinPass(cfg config) error {
-	skipMax := cfg.Restore || cfg.Version || cfg.Status || cfg.Doctor || cfg.Remove || cfg.Autostart != "" || cfg.Tray || cfg.Watch || hasElevatedFlag(cfg)
+	skipMax := cfg.Restore || cfg.Version || cfg.Status || cfg.Doctor || cfg.Remove || cfg.Autostart != "" || hasElevatedFlag(cfg)
 	maxPass := len(domains.DefaultDomains(cfg.ExtraCDN))
 	if !skipMax && cfg.MinPass > maxPass {
 		return errors.New(i18n.Tf("cli.err.flag_min_pass_max", cfg.MinPass, maxPass))
@@ -164,25 +202,34 @@ func registerFlags(fs *flag.FlagSet, cfg *config) {
 func extractFlagValue(args []string, name string) (string, bool) {
 	long := "--" + name
 	short := "-" + name
+	var lastVal string
+	found := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			return "", false
+			break
 		}
 		if a == long || a == short {
 			if i+1 < len(args) {
-				return args[i+1], true
+				lastVal = args[i+1]
+				found = true
+				i++
 			}
-			return "", false
+			continue
 		}
 		if val, ok := strings.CutPrefix(a, long+"="); ok {
-			return val, true
+			lastVal, found = val, true
+			continue
 		}
 		if val, ok := strings.CutPrefix(a, short+"="); ok {
-			return val, true
+			lastVal, found = val, true
+			continue
+		}
+		if isValueFlag(a) && i+1 < len(args) {
+			i++
 		}
 	}
-	return "", false
+	return lastVal, found
 }
 
 func detectInitialLang(args []string, dataDir string) i18n.Lang {
@@ -280,4 +327,71 @@ func buildForwardArgs(cfg config, explicit map[string]bool, actionFlag string) [
 		args = append(args, "--min-pass", strconv.Itoa(cfg.MinPass))
 	}
 	return args
+}
+
+func isElevatedArgs(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return false
+		}
+		if strings.HasPrefix(a, "--elevated-") || strings.HasPrefix(a, "-elevated-") {
+			return true
+		}
+		if isValueFlag(a) && i+1 < len(args) {
+			i++
+		}
+	}
+	return false
+}
+
+func shouldHideConsole(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return false
+		}
+		if a == "--tray" || a == "-tray" || a == "--tray=true" || a == "-tray=true" {
+			return true
+		}
+		if a == "--tray=false" || a == "-tray=false" {
+			continue
+		}
+		if strings.HasPrefix(a, "--elevated-") || strings.HasPrefix(a, "-elevated-") {
+			return true
+		}
+		if isValueFlag(a) && i+1 < len(args) {
+			i++
+		}
+	}
+	return false
+}
+
+func shouldCleanupOldBinary(cfg config) bool {
+	return !isReadOnlyMode(cfg) && !cfg.Tray
+}
+
+func cleanupOldBinaryIfNeeded(cfg config) {
+	if !shouldCleanupOldBinary(cfg) {
+		return
+	}
+	if exe, exeErr := resolveExecutablePath(); exeErr == nil {
+		updater.CleanupOldBinary(exe)
+	}
+}
+
+func parseCLIOrExit(args []string, stop func(), restoreConsole func()) (config, map[string]bool) {
+	explicitDataDir, _ := extractFlagValue(args, "data-dir")
+	i18n.Set(detectInitialLang(args, appcfg.ResolveDataDir(explicitDataDir, false)))
+	cfg, explicit, err := parseFlagsRaw(args, os.Stderr)
+	if err != nil {
+		stop()
+		restoreConsole()
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		fmt.Fprint(os.Stderr, i18n.Tf("cli.err.params", err))
+		os.Exit(2)
+	}
+	return cfg, explicit
 }

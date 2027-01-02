@@ -3,7 +3,9 @@
 package tray
 
 import (
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -23,8 +25,9 @@ var (
 	modNtdll                   = windows.NewLazySystemDLL("ntdll.dll")
 	procRtlGetNtVersionNumbers = modNtdll.NewProc("RtlGetNtVersionNumbers")
 	procGetProcAddress         = modKernel32.NewProc("GetProcAddress")
-	procSystemParametersInf    = modUser32.NewProc("SystemParametersInfoW")
 	darkMenusOnce              sync.Once
+	darkMenusEnabled           atomic.Bool
+	immersiveColorSetUTF16, _  = syscall.UTF16PtrFromString("ImmersiveColorSet")
 )
 
 // enableDarkMenus enables immersive dark mode for Win32 popup menus on
@@ -52,7 +55,10 @@ func windowsVersionNumbers() (major, minor, build uint32, ok bool) {
 		uintptr(unsafe.Pointer(&minor)),
 		uintptr(unsafe.Pointer(&build)),
 	)
-	return major, minor, build & 0xFFFF, true
+	runtime.KeepAlive(&major)
+	runtime.KeepAlive(&minor)
+	runtime.KeepAlive(&build)
+	return major, minor, build & 0x0FFFFFFF, true
 }
 
 func applyDarkMenus() {
@@ -77,10 +83,35 @@ func applyDarkMenus() {
 	if flush := procByOrdinal(handle, uxOrdFlushMenuThemes); flush != 0 {
 		syscall.SyscallN(flush)
 	}
+	darkMenusEnabled.Store(true)
+}
+
+func flushMenuThemes() {
+	if !darkMenusEnabled.Load() {
+		return
+	}
+	handle := modUxtheme.Handle()
+	if handle == 0 {
+		return
+	}
+	if flush := procByOrdinal(handle, uxOrdFlushMenuThemes); flush != 0 {
+		syscall.SyscallN(flush)
+	}
+}
+
+func maybeFlushTheme(lParam uintptr) {
+	if lParam == 0 || immersiveColorSetUTF16 == nil {
+		return
+	}
+	ret, _, _ := procLstrcmpiW.Call(lParam, uintptr(unsafe.Pointer(immersiveColorSetUTF16)))
+	runtime.KeepAlive(immersiveColorSetUTF16)
+	if ret == 0 {
+		flushMenuThemes()
+	}
 }
 
 func procByOrdinal(module, ordinal uintptr) uintptr {
-	if module == 0 || ordinal == 0 {
+	if module == 0 || ordinal == 0 || ordinal > 0xFFFF {
 		return 0
 	}
 	addr, _, _ := procGetProcAddress.Call(module, ordinal)
@@ -97,6 +128,7 @@ func isReducedMotion() bool {
 		uintptr(unsafe.Pointer(&enabled)),
 		0,
 	)
+	runtime.KeepAlive(&enabled)
 	if ret == 0 {
 		return false
 	}

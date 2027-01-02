@@ -1,7 +1,5 @@
 package flyout
 
-import "math"
-
 // Point represents a 2D logical coordinate.
 type Point struct {
 	X, Y float32
@@ -107,17 +105,27 @@ type Layout struct {
 
 // ComputeLayout builds the exact 400x548 logical geometry for the given state.
 func ComputeLayout(snap Snapshot, tab Tab, scrollY float32) Layout {
-	l := Layout{Hits: make([]HitTarget, 0, 20)}
-	layoutChrome(&l, tab)
+	var l Layout
+	computeLayoutInto(&l, snap, tab, scrollY)
+	return l
+}
+
+func computeLayoutInto(dst *Layout, snap Snapshot, tab Tab, scrollY float32) {
+	hits := dst.Hits[:0]
+	if cap(hits) < 20 {
+		hits = make([]HitTarget, 0, 20)
+	}
+	rows := dst.ServersRows[:0]
+	*dst = Layout{Hits: hits, ServersRows: rows}
+	layoutChrome(dst, tab)
 	switch tab {
 	case TabOverview:
-		layoutOverview(&l, snap)
+		layoutOverview(dst, snap)
 	case TabServers:
-		layoutServers(&l, snap, scrollY)
+		layoutServers(dst, snap, scrollY)
 	case TabSettings:
-		layoutSettings(&l, snap)
+		layoutSettings(dst, snap)
 	}
-	return l
 }
 
 func layoutChrome(l *Layout, tab Tab) {
@@ -141,12 +149,8 @@ func layoutChrome(l *Layout, tab Tab) {
 		activeIdx = 0
 	}
 	activeRect := l.TabRects[activeIdx]
-	indW := float32(68)
-	if indW < TabIndicatorMinW {
-		indW = TabIndicatorMinW
-	}
-	indX := activeRect.X + (activeRect.W-indW)/2
-	l.TabIndicatorX = indX
+	const indW = float32(68)
+	l.TabIndicatorX = activeRect.X + (activeRect.W-indW)/2
 	l.TabIndicatorW = indW
 
 	l.Hits = append(l.Hits,
@@ -250,8 +254,8 @@ func layoutServers(l *Layout, snap Snapshot, scrollY float32) {
 	l.ServersHeader = Rect{OuterMargin, PersistentChromeHeight, ContentWidth, ServerHeaderHeight}
 	l.ServersViewport = Rect{OuterMargin, ServerListTop, ContentWidth, ServerListHeight}
 
-	working := WorkingServers(snap)
-	if len(working) == 0 {
+	workingCount := countWorkingServers(snap)
+	if workingCount == 0 {
 		l.ServersEmptyCTA = Rect{106, 356, 188, 38}
 		l.Hits = append(l.Hits, HitTarget{ID: ControlServersEmptyCTA, Rect: l.ServersEmptyCTA})
 		return
@@ -261,7 +265,7 @@ func layoutServers(l *Layout, snap Snapshot, scrollY float32) {
 	l.ServersRescanHit = Rect{362, 98, 32, 32}
 	l.Hits = append(l.Hits, HitTarget{ID: ControlServersRescan, Rect: l.ServersRescanHit})
 
-	totalH := float32(len(working)) * ServerRowHeight
+	totalH := float32(workingCount) * ServerRowHeight
 	if totalH > ServerListHeight {
 		l.MaxScrollY = totalH - ServerListHeight
 	}
@@ -270,27 +274,33 @@ func layoutServers(l *Layout, snap Snapshot, scrollY float32) {
 	} else if scrollY > l.MaxScrollY {
 		scrollY = l.MaxScrollY
 	}
-
-	if len(working) > ServerMaxNoScroll {
+	if workingCount > ServerMaxNoScroll {
 		computeScrollbar(l, totalH, scrollY)
 	}
+	appendVisibleServerRows(l, snap.Servers, workingCount, scrollY)
+}
 
-	l.ServersRows = make([]ServerRowLayout, 0, len(working))
-	for i, srv := range working {
-		ry := ServerListTop + float32(i)*ServerRowHeight - scrollY
-		row := buildServerRow(i, srv, ry)
+func appendVisibleServerRows(l *Layout, servers []ServerItem, workingCount int, scrollY float32) {
+	if cap(l.ServersRows) < workingCount {
+		l.ServersRows = make([]ServerRowLayout, 0, workingCount)
+	}
+	idx := 0
+	for _, srv := range servers {
+		if !srv.Working {
+			continue
+		}
+		ry := ServerListTop + float32(idx)*ServerRowHeight - scrollY
+		row := buildServerRow(idx, srv, ry)
 		l.ServersRows = append(l.ServersRows, row)
-		if ry+ServerRowPillHeight <= ServerListTop || ry >= ServerListBottom {
-			continue
+		if ry+ServerRowPillHeight > ServerListTop && ry < ServerListBottom {
+			if clipped := clipVertical(row.Visual, ServerListTop, ServerListBottom); clipped.H >= 24 {
+				l.Hits = append(l.Hits, HitTarget{
+					ID:   ControlServerRowBase + ControlID(idx),
+					Rect: clipped,
+				})
+			}
 		}
-		clipped := clipVertical(row.Visual, ServerListTop, ServerListBottom)
-		if clipped.H < 24 {
-			continue
-		}
-		l.Hits = append(l.Hits, HitTarget{
-			ID:   ControlServerRowBase + ControlID(i),
-			Rect: clipped,
-		})
+		idx++
 	}
 }
 
@@ -333,21 +343,26 @@ func clipVertical(r Rect, top, bottom float32) Rect {
 	return Rect{X: r.X, Y: y0, W: r.W, H: y1 - y0}
 }
 
+var settingsToggleIDs = [SettingsToggleCount]ControlID{
+	ControlToggleWatchdog, ControlTogglePause, ControlToggleAutoRestart,
+	ControlToggleNotifications, ControlToggleAutostart, ControlToggleAutoUpdate,
+}
+
 func layoutSettings(l *Layout, snap Snapshot) {
 	l.TogglesCard = Rect{OuterMargin, 106, ContentWidth, 236}
-	toggleIDs := [SettingsToggleCount]ControlID{
-		ControlToggleWatchdog, ControlTogglePause, ControlToggleAutoRestart,
-		ControlToggleNotifications, ControlToggleAutostart, ControlToggleAutoUpdate,
-	}
 	for i := 0; i < SettingsToggleCount; i++ {
 		ry := 106 + SettingsCardPadV + float32(i)*SettingsRowHeight
 		rowRect := Rect{OuterMargin + 4, ry, ContentWidth - 8, SettingsRowHeight}
 		swRect := Rect{332, ry + (SettingsRowHeight-SwitchHeight)/2, SwitchWidth, SwitchHeight}
 		l.ToggleRows[i] = rowRect
 		l.ToggleSwitches[i] = swRect
-		l.Hits = append(l.Hits, HitTarget{ID: toggleIDs[i], Rect: rowRect})
+		l.Hits = append(l.Hits, HitTarget{ID: settingsToggleIDs[i], Rect: rowRect})
 	}
+	layoutSettingsSystem(l, snap)
+	layoutSettingsUtil(l)
+}
 
+func layoutSettingsSystem(l *Layout, snap Snapshot) {
 	l.SystemCard = Rect{OuterMargin, SystemCardY, ContentWidth, SystemCardH}
 	rightEdge := l.SystemCard.X + l.SystemCard.W - 16
 	row1Y := SystemCardY + SettingsCardPadV
@@ -364,7 +379,9 @@ func layoutSettings(l *Layout, snap Snapshot) {
 	if !snap.IsAdmin {
 		l.Hits = append(l.Hits, HitTarget{ID: ControlElevate, Rect: l.ElevateBtn})
 	}
+}
 
+func layoutSettingsUtil(l *Layout) {
 	l.UtilDock = Rect{OuterMargin, UtilBarY, UtilFolderW + UtilLogW + UtilUpdateW, UtilBarHeight}
 	l.UtilFolderBtn = Rect{OuterMargin, UtilBarY, UtilFolderW, UtilBarHeight}
 	l.UtilLogBtn = Rect{l.UtilFolderBtn.X + UtilFolderW, UtilBarY, UtilLogW, UtilBarHeight}
@@ -387,145 +404,4 @@ func (l Layout) HitTest(x, y float32) (HitTarget, bool) {
 		}
 	}
 	return HitTarget{}, false
-}
-
-// SparklinePoints maps the last <=maxSamples positive samples into box with 2px Y inset.
-func SparklinePoints(samples []int, box Rect, maxSamples int) []Point {
-	if maxSamples <= 0 {
-		maxSamples = MaxSparklineSamples
-	}
-	pos := make([]int, 0, len(samples))
-	for _, v := range samples {
-		if v > 0 {
-			pos = append(pos, v)
-		}
-	}
-	if len(pos) == 0 {
-		return nil
-	}
-	if len(pos) > maxSamples {
-		pos = pos[len(pos)-maxSamples:]
-	}
-	padY := float32(2)
-	if box.H <= 4 {
-		padY = 0
-	}
-	inner := box.Inset(0, padY)
-	if len(pos) == 1 {
-		return []Point{{X: inner.X + inner.W/2, Y: inner.Y + inner.H/2}}
-	}
-	minV, maxV := pos[0], pos[0]
-	for _, v := range pos[1:] {
-		if v < minV {
-			minV = v
-		}
-		if v > maxV {
-			maxV = v
-		}
-	}
-	span := float32(maxV - minV)
-	pts := make([]Point, len(pos))
-	denom := float32(len(pos) - 1)
-	for i, v := range pos {
-		x := inner.X + (float32(i)/denom)*inner.W
-		var y float32
-		if span == 0 {
-			y = inner.Y + inner.H/2
-		} else {
-			norm := float32(v-minV) / span
-			y = inner.Y + inner.H - norm*inner.H
-		}
-		pts[i] = Point{X: x, Y: y}
-	}
-	return pts
-}
-
-// CatmullRomToCubic converts polyline points into smooth cubic Bezier segments.
-func CatmullRomToCubic(pts []Point) []CubicSegment {
-	n := len(pts)
-	if n < 2 {
-		return nil
-	}
-	segs := make([]CubicSegment, 0, n-1)
-	for i := 0; i < n-1; i++ {
-		p0 := pts[i]
-		if i > 0 {
-			p0 = pts[i-1]
-		}
-		p1 := pts[i]
-		p2 := pts[i+1]
-		p3 := p2
-		if i+2 < n {
-			p3 = pts[i+2]
-		}
-		c1 := Point{X: p1.X + (p2.X-p0.X)/6, Y: p1.Y + (p2.Y-p0.Y)/6}
-		c2 := Point{X: p2.X - (p3.X-p1.X)/6, Y: p2.Y - (p3.Y-p1.Y)/6}
-		segs = append(segs, CubicSegment{P0: p1, C1: c1, C2: c2, P1: p2})
-	}
-	return segs
-}
-
-// ComputeAnchorRect positions a flyout window inside workArea near (anchorX, anchorY)
-// across all 4 taskbar edges and returns a signed enterDY so it rises from the taskbar.
-func ComputeAnchorRect(workArea Rect, anchorX, anchorY, winW, winH, margin float32) (int32, int32, float32) {
-	dTop := anchorY - workArea.Y
-	dBottom := (workArea.Y + workArea.H) - anchorY
-	dLeft := anchorX - workArea.X
-	dRight := (workArea.X + workArea.W) - anchorX
-
-	x := anchorX - winW/2
-	y := workArea.Y + workArea.H - winH - margin
-	enterDY := float32(10)
-
-	minEdge := minFloat4(dBottom, dTop, dLeft, dRight)
-	switch {
-	case minEdge == dTop:
-		y = workArea.Y + margin
-		enterDY = -10
-	case minEdge == dLeft:
-		x = workArea.X + margin
-		y = anchorY - winH/2
-		enterDY = 10
-	case minEdge == dRight:
-		x = workArea.X + workArea.W - winW - margin
-		y = anchorY - winH/2
-		enterDY = 10
-	}
-
-	x = clampAxis(x, workArea.X, workArea.W, winW, margin)
-	y = clampAxis(y, workArea.Y, workArea.H, winH, margin)
-	return int32(math.Round(float64(x))), int32(math.Round(float64(y))), enterDY
-}
-
-func minFloat4(a, b, c, d float32) float32 {
-	m := a
-	if b < m {
-		m = b
-	}
-	if c < m {
-		m = c
-	}
-	if d < m {
-		m = d
-	}
-	return m
-}
-
-func clampAxis(val, start, size, winSize, margin float32) float32 {
-	lo := start + margin
-	hi := start + size - winSize - margin
-	if hi < lo {
-		lo = start
-		hi = start + size - winSize
-		if hi < lo {
-			return start
-		}
-	}
-	if val < lo {
-		return lo
-	}
-	if val > hi {
-		return hi
-	}
-	return val
 }

@@ -53,22 +53,54 @@ func ReadStatus(hostsPath, backupDir string) (Status, error) {
 
 	body, _ := stripBOM(string(raw))
 	lines := splitLines(body)
-
-	entries, found := extractBlockEntries(lines, BeginMarker, EndMarker)
-	if !found {
-		entries, _ = extractBlockEntries(lines, legacyBeginMarker, legacyEndMarker)
+	modern, foundModern := extractBlockEntries(lines, BeginMarker, EndMarker)
+	legacy, foundLegacy := extractBlockEntries(lines, legacyBeginMarker, legacyEndMarker)
+	entries := modern
+	if !foundModern {
+		entries = legacy
 	}
 	applyBlockEntries(&st, entries)
-	st.Shadowed = hasShadowedEntry(entries, firstOccurrenceMap(lines))
+	if foundModern && foundLegacy && hasMixedAcrossBlocks(modern, legacy) {
+		st.MixedIPs = true
+	}
+	if len(st.Domains) > 0 {
+		wanted := makeDomainSet(st.Domains)
+		st.Shadowed = hasShadowedEntry(entries, firstOccurrenceMapFiltered(lines, wanted))
+	}
 	return st, nil
 }
 
+func hasMixedAcrossBlocks(modern, legacy []blockEntry) bool {
+	if len(modern) == 0 || len(legacy) == 0 {
+		return false
+	}
+	base := modern[0].addr
+	for _, e := range legacy {
+		if e.addr != base {
+			return true
+		}
+	}
+	return false
+}
+
 func regularFileExists(path string) bool {
-	if rp, err := winutil.IsReparsePoint(path); err != nil || rp {
+	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
 		return false
 	}
 	info, err := os.Lstat(path)
 	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
+}
+
+func extractAllManagedBlockEntries(lines []string) (entries []blockEntry, hasModern, hasLegacy bool) {
+	modern, foundModern := extractBlockEntries(lines, BeginMarker, EndMarker)
+	legacy, foundLegacy := extractBlockEntries(lines, legacyBeginMarker, legacyEndMarker)
+	if foundModern {
+		entries = append(entries, modern...)
+	}
+	if foundLegacy {
+		entries = append(entries, legacy...)
+	}
+	return entries, foundModern, foundLegacy
 }
 
 func extractBlockEntries(lines []string, beginMarker, endMarker string) ([]blockEntry, bool) {
@@ -126,8 +158,10 @@ func applyBlockEntries(st *Status, entries []blockEntry) {
 	}
 	var firstAddr netip.Addr
 	hasFirstAddr := false
-	seen := make(map[string]struct{})
+	seen := make(map[string]struct{}, len(entries))
 	domainIPs := make(map[string]string, len(entries))
+	counts := make(map[string]int)
+	var ipOrder []string
 	for _, entry := range entries {
 		if !hasFirstAddr {
 			firstAddr = entry.addr
@@ -145,9 +179,13 @@ func applyBlockEntries(st *Status, entries []blockEntry) {
 			if domain == likedCoverDomain {
 				st.HasLikedCover = true
 			}
+			if counts[entry.ip] == 0 {
+				ipOrder = append(ipOrder, entry.ip)
+			}
+			counts[entry.ip]++
 		}
 	}
-	st.IP = primaryBlockIP(entries)
+	st.IP = selectPrimaryIP(entries[0].ip, domainIPs, ipOrder, counts)
 	if len(st.Domains) > 0 {
 		st.Active = true
 		st.DomainIPs = domainIPs
@@ -155,7 +193,7 @@ func applyBlockEntries(st *Status, entries []blockEntry) {
 }
 
 func primaryBlockIP(entries []blockEntry) string {
-	byDomain := make(map[string]string)
+	byDomain := make(map[string]string, len(entries))
 	counts := make(map[string]int)
 	var ipOrder []string
 	for _, entry := range entries {
@@ -170,13 +208,17 @@ func primaryBlockIP(entries []blockEntry) string {
 			counts[entry.ip]++
 		}
 	}
+	return selectPrimaryIP(entries[0].ip, byDomain, ipOrder, counts)
+}
+
+func selectPrimaryIP(fallback string, byDomain map[string]string, ipOrder []string, counts map[string]int) string {
 	if ip, ok := byDomain["api.spotify.com"]; ok {
 		return ip
 	}
 	if ip, ok := byDomain["open.spotify.com"]; ok {
 		return ip
 	}
-	bestIP := entries[0].ip
+	bestIP := fallback
 	bestCount := 0
 	for _, ip := range ipOrder {
 		if counts[ip] > bestCount {

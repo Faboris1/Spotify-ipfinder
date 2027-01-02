@@ -117,6 +117,9 @@ func TestExtraCDNDomains(t *testing.T) {
 	if len(withExtra) != 22 {
 		t.Errorf("DefaultDomains(true) len = %d; want 22", len(withExtra))
 	}
+	if DefaultDomainCount(false) != 18 || DefaultDomainCount(true) != 22 {
+		t.Errorf("DefaultDomainCount = (%d, %d); want (18, 22)", DefaultDomainCount(false), DefaultDomainCount(true))
+	}
 }
 
 func TestReturnedSlicesAreCopies(t *testing.T) {
@@ -281,6 +284,11 @@ func TestIsSpotifyHostname(t *testing.T) {
 		{"_.scdn.co", false},
 		{"exa$mple.spotify.com", false},
 		{"пример.spotify.com", false},
+		{"\u212a.spotify.com", false}, // Kelvin sign must NOT fold to ASCII 'k'
+		{"OPEN.\u212a.spotify.com", false},
+		{"\u017fpotify.com", false}, // Latin small letter long s must NOT fold to 's'
+		{"open.spotify.com\u212a", false},
+		{"SPOTIFY.COM.", true},
 		{strings.Repeat("a", 64) + ".spotify.com", false},
 		{strings.Repeat("a.", 130) + "spotify.com", false},
 	}

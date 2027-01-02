@@ -3,116 +3,37 @@ package updater
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
-	"net/url"
-	"path"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-const defaultProactiveRateLimitBackoff = 15 * time.Minute
-
 // ErrReleaseAssetPending indicates a newer stable GitHub release exists, but
 // its Windows executable asset or SHA-256 checksum is not ready yet.
 var ErrReleaseAssetPending = errors.New("release asset not yet uploaded or missing SHA-256")
 
-// RateLimitError reports a GitHub API rate-limit response (HTTP 403/429) or
-// proactive backoff after X-RateLimit-Remaining reaches 0.
-type RateLimitError struct {
-	StatusCode int
-	ResetAt    time.Time
-	RetryAfter time.Duration
-}
-
-// Error implements the error interface.
-func (e *RateLimitError) Error() string {
-	if e == nil {
-		return "release API rate limited"
-	}
-	if e.RetryAfter > 0 {
-		return fmt.Sprintf("release API rate limited (status %d, retry after %s)", e.StatusCode, e.RetryAfter.Round(time.Second))
-	}
-	if !e.ResetAt.IsZero() {
-		return fmt.Sprintf("release API rate limited (status %d, resets at %s)", e.StatusCode, e.ResetAt.UTC().Format(time.RFC3339))
-	}
-	return fmt.Sprintf("release API rate limited (status %d)", e.StatusCode)
-}
-
-func parseRateLimitError(resp *http.Response, body []byte, now time.Time) *RateLimitError {
-	if resp == nil {
-		return nil
-	}
-	retryRaw := strings.TrimSpace(resp.Header.Get("Retry-After"))
-	remRaw := strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining"))
-	resetRaw := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset"))
-
-	secondaryBody := resp.StatusCode == http.StatusForbidden &&
-		len(body) > 0 && strings.Contains(strings.ToLower(string(body)), "rate limit")
-	isRateLimit := resp.StatusCode == http.StatusTooManyRequests ||
-		(resp.StatusCode == http.StatusForbidden && (remRaw == "0" || retryRaw != "" || secondaryBody))
-	if !isRateLimit {
-		return nil
-	}
-	rl := &RateLimitError{StatusCode: resp.StatusCode}
-	applyRetryAfterHeader(rl, retryRaw, now)
-	if rl.ResetAt.IsZero() {
-		applyRateLimitResetHeader(rl, resetRaw, now)
-	}
-	return rl
-}
-
-func applyRetryAfterHeader(rl *RateLimitError, retryRaw string, now time.Time) {
-	if retryRaw == "" {
-		return
-	}
-	if secs, err := strconv.Atoi(retryRaw); err == nil && secs >= 0 {
-		rl.RetryAfter = time.Duration(secs) * time.Second
-		rl.ResetAt = now.UTC().Add(rl.RetryAfter)
-	} else if t, err := http.ParseTime(retryRaw); err == nil {
-		rl.ResetAt = t.UTC()
-		if d := t.Sub(now); d > 0 {
-			rl.RetryAfter = d
-		}
-	}
-}
-
-func applyRateLimitResetHeader(rl *RateLimitError, resetRaw string, now time.Time) {
-	if resetRaw == "" {
-		return
-	}
-	if unixSec, err := strconv.ParseInt(resetRaw, 10, 64); err == nil && unixSec > 0 {
-		rl.ResetAt = time.Unix(unixSec, 0).UTC()
-		if d := rl.ResetAt.Sub(now); d > 0 {
-			rl.RetryAfter = d
-		}
-	}
-}
-
-func parseExhaustedResetAt(resp *http.Response, now time.Time) time.Time {
-	if resp == nil || strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) != "0" {
-		return time.Time{}
-	}
-	resetRaw := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset"))
-	if unixSec, err := strconv.ParseInt(resetRaw, 10, 64); err == nil && unixSec > 0 {
-		if resetAt := time.Unix(unixSec, 0).UTC(); resetAt.After(now) {
-			return resetAt
-		}
-	}
-	return now.UTC().Add(defaultProactiveRateLimitBackoff)
-}
-
 type checkFlight struct {
-	version string
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	asset   ReleaseAsset
-	avail   bool
-	err     error
+	done           chan struct{}
+	cancel         context.CancelFunc
+	waiters        int
+	primaryVersion string
+	forceStage2    bool
+	fromStage1     bool
+	stage1Tag      string
+	stage1URL      string
+	hasRel         bool
+	rel            releaseResponse
+	err            error
+}
+
+type flightResult struct {
+	fromStage1 bool
+	stage1Tag  string
+	stage1URL  string
+	hasRel     bool
+	rel        releaseResponse
+	err        error
 }
 
 // ReleaseChecker performs thread-safe, singleflight two-stage GitHub release checks.
@@ -142,7 +63,7 @@ type ReleaseChecker struct {
 	cachedAsset       ReleaseAsset
 	apiRateLimitUntil time.Time
 	now               func() time.Time
-	flights           map[string]*checkFlight
+	flight            *checkFlight
 }
 
 // NewReleaseChecker returns a ReleaseChecker targeting LatestReleaseAPIURL with
@@ -210,44 +131,50 @@ func (c *ReleaseChecker) clock() time.Time {
 
 // CheckLatest checks for a newer release using two-stage checks (Stage-1 zero-quota
 // HEAD redirect when targeting the default GitHub release endpoint, falling back
-// to Stage-2 conditional api.github.com GET when needed). Concurrent callers for
-// the same currentVersion share a single in-flight check while respecting their
-// own context cancellation.
+// to Stage-2 conditional api.github.com GET when needed). Concurrent callers share
+// a single in-flight upstream check while evaluating CompareSemver for their own
+// currentVersion and respecting their own context cancellation.
 func (c *ReleaseChecker) CheckLatest(ctx context.Context, currentVersion string) (ReleaseAsset, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return ReleaseAsset{}, false, err
 	}
-	flight, flightCtx := c.joinOrStartFlight(currentVersion)
+	flight, err := c.awaitFlight(ctx, currentVersion, false)
+	if err != nil {
+		return ReleaseAsset{}, false, err
+	}
+	return c.finishFlightForCaller(ctx, flight, currentVersion)
+}
+
+func (c *ReleaseChecker) awaitFlight(ctx context.Context, currentVersion string, forceStage2 bool) (*checkFlight, error) {
+	flight, flightCtx := c.joinOrStartFlight(currentVersion, forceStage2)
 	if flightCtx != nil {
 		go c.runFlight(flightCtx, flight)
 	}
 	select {
 	case <-flight.done:
-		return flight.asset, flight.avail, flight.err
+		return flight, nil
 	case <-ctx.Done():
 		c.releaseWaiter(flight)
-		return ReleaseAsset{}, false, ctx.Err()
+		return nil, ctx.Err()
 	}
 }
 
-func (c *ReleaseChecker) joinOrStartFlight(currentVersion string) (*checkFlight, context.Context) {
+func (c *ReleaseChecker) joinOrStartFlight(currentVersion string, forceStage2 bool) (*checkFlight, context.Context) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.flights == nil {
-		c.flights = make(map[string]*checkFlight)
-	}
-	if existing := c.flights[currentVersion]; existing != nil {
-		existing.waiters++
-		return existing, nil
+	if c.flight != nil && (!forceStage2 || c.flight.forceStage2) {
+		c.flight.waiters++
+		return c.flight, nil
 	}
 	flightCtx, cancel := context.WithCancel(context.Background())
 	flight := &checkFlight{
-		version: currentVersion,
-		done:    make(chan struct{}),
-		cancel:  cancel,
-		waiters: 1,
+		done:           make(chan struct{}),
+		cancel:         cancel,
+		waiters:        1,
+		primaryVersion: currentVersion,
+		forceStage2:    forceStage2,
 	}
-	c.flights[currentVersion] = flight
+	c.flight = flight
 	return flight, flightCtx
 }
 
@@ -255,6 +182,9 @@ func (c *ReleaseChecker) releaseWaiter(flight *checkFlight) {
 	c.mu.Lock()
 	flight.waiters--
 	if flight.waiters == 0 {
+		if c.flight == flight {
+			c.flight = nil
+		}
 		flight.cancel()
 	}
 	c.mu.Unlock()
@@ -262,28 +192,71 @@ func (c *ReleaseChecker) releaseWaiter(flight *checkFlight) {
 
 func (c *ReleaseChecker) runFlight(flightCtx context.Context, flight *checkFlight) {
 	defer flight.cancel()
-	asset, avail, err := c.doCheckLatest(flightCtx, flight.version)
+	res := c.doCheckLatest(flightCtx, flight.primaryVersion, flight.forceStage2)
 	c.mu.Lock()
-	if c.flights[flight.version] == flight {
-		delete(c.flights, flight.version)
+	if c.flight == flight {
+		c.flight = nil
 	}
-	flight.asset, flight.avail, flight.err = asset, avail, err
+	flight.fromStage1 = res.fromStage1
+	flight.stage1Tag = res.stage1Tag
+	flight.stage1URL = res.stage1URL
+	flight.hasRel = res.hasRel
+	flight.rel = res.rel
+	flight.err = res.err
 	close(flight.done)
 	c.mu.Unlock()
 }
 
-func (c *ReleaseChecker) doCheckLatest(ctx context.Context, currentVersion string) (ReleaseAsset, bool, error) {
-	client, apiURL, redirectURL, err := c.resolveClientAndURLs()
-	if err != nil {
+func (c *ReleaseChecker) finishFlightForCaller(ctx context.Context, flight *checkFlight, currentVersion string) (ReleaseAsset, bool, error) {
+	if flight.err != nil {
+		return ReleaseAsset{}, false, flight.err
+	}
+	if flight.hasRel {
+		return c.evalReleaseForCaller(flight.rel, currentVersion)
+	}
+	if flight.fromStage1 {
+		if CompareSemver(currentVersion, flight.stage1Tag) >= 0 {
+			return ReleaseAsset{Tag: flight.stage1Tag, ReleaseURL: flight.stage1URL}, false, nil
+		}
+		if asset, hit := c.lookupVerifiedCachedAsset(flight.stage1Tag, currentVersion); hit {
+			return asset, true, nil
+		}
+		next, err := c.awaitFlight(ctx, currentVersion, true)
+		if err != nil {
+			return ReleaseAsset{}, false, err
+		}
+		if next.err != nil {
+			return ReleaseAsset{}, false, next.err
+		}
+		return c.evalReleaseForCaller(next.rel, currentVersion)
+	}
+	return ReleaseAsset{}, false, errors.New("release check completed without result")
+}
+
+func (c *ReleaseChecker) evalReleaseForCaller(rel releaseResponse, currentVersion string) (ReleaseAsset, bool, error) {
+	asset, avail, err := buildReleaseAsset(rel, currentVersion)
+	if errors.Is(err, ErrReleaseAssetPending) {
+		c.clearCacheIfMatching(rel.TagName)
 		return ReleaseAsset{}, false, err
 	}
-	if redirectURL != "" {
-		asset, avail, handled, stage1Err := c.tryStage1Redirect(ctx, client, redirectURL, currentVersion)
+	if err == nil && avail {
+		c.storeVerifiedAssetIfMatching(rel.TagName, asset)
+	}
+	return asset, avail, err
+}
+
+func (c *ReleaseChecker) doCheckLatest(ctx context.Context, currentVersion string, forceStage2 bool) flightResult {
+	client, apiURL, redirectURL, err := c.resolveClientAndURLs()
+	if err != nil {
+		return flightResult{err: err}
+	}
+	if !forceStage2 && redirectURL != "" {
+		tag, canonicalURL, handled, stage1Err := c.tryStage1Redirect(ctx, client, redirectURL, currentVersion)
 		if stage1Err != nil {
-			return ReleaseAsset{}, false, stage1Err
+			return flightResult{err: stage1Err}
 		}
 		if handled {
-			return asset, avail, nil
+			return flightResult{fromStage1: true, stage1Tag: tag, stage1URL: canonicalURL}
 		}
 	}
 	return c.checkStage2API(ctx, client, apiURL, currentVersion)
@@ -314,23 +287,6 @@ func (c *ReleaseChecker) resolveClientAndURLs() (*http.Client, string, string, e
 	return c.ownedClient, apiURL, redirectURL, nil
 }
 
-func (c *ReleaseChecker) tryStage1Redirect(ctx context.Context, client *http.Client, redirectURL, currentVersion string) (ReleaseAsset, bool, bool, error) {
-	tag, canonicalURL, ok := fetchLatestTagRedirect(ctx, client, redirectURL)
-	if ctx.Err() != nil {
-		return ReleaseAsset{}, false, false, ctx.Err()
-	}
-	if !ok {
-		return ReleaseAsset{}, false, false, nil
-	}
-	if CompareSemver(currentVersion, tag) >= 0 {
-		return ReleaseAsset{Tag: tag, ReleaseURL: canonicalURL}, false, true, nil
-	}
-	if asset, hit := c.lookupVerifiedCachedAsset(tag, currentVersion); hit {
-		return asset, true, true, nil
-	}
-	return ReleaseAsset{}, false, false, nil
-}
-
 func (c *ReleaseChecker) lookupVerifiedCachedAsset(tag, currentVersion string) (ReleaseAsset, bool) {
 	c.mu.Lock()
 	hasAsset := c.hasVerifiedAsset && c.cachedAsset.Tag == tag
@@ -353,23 +309,31 @@ func (c *ReleaseChecker) lookupVerifiedCachedAsset(tag, currentVersion string) (
 	return ReleaseAsset{}, false
 }
 
-func (c *ReleaseChecker) checkStage2API(ctx context.Context, client *http.Client, apiURL, currentVersion string) (ReleaseAsset, bool, error) {
+func (c *ReleaseChecker) checkStage2API(ctx context.Context, client *http.Client, apiURL, currentVersion string) flightResult {
 	now := c.clock()
 	if rlErr := c.checkProactiveRateLimit(now); rlErr != nil {
-		return ReleaseAsset{}, false, rlErr
+		return flightResult{err: rlErr}
 	}
 	condETag, condLastMod := c.snapshotConditionalHeaders()
 	res, err := fetchReleaseConditional(ctx, client, apiURL, condETag, condLastMod, now)
 	if err != nil {
-		return ReleaseAsset{}, false, err
+		var rlErr *RateLimitError
+		if errors.As(err, &rlErr) {
+			c.updateRateLimitWindow(rateLimitUntil(rlErr, now))
+		}
+		return flightResult{err: err}
 	}
 	c.updateRateLimitWindow(res.exhaustedAt)
 	if res.notModified {
-		return c.handleNotModified(currentVersion, res.etag, res.lastModified)
+		cached, err := c.handleNotModified(res.etag, res.lastModified)
+		if err != nil {
+			return flightResult{err: err}
+		}
+		return flightResult{hasRel: true, rel: cached}
 	}
 	asset, avail, buildErr := buildReleaseAsset(res.rel, currentVersion)
 	c.updateCache(res.rel, res.etag, res.lastModified, asset, avail, buildErr)
-	return asset, avail, buildErr
+	return flightResult{hasRel: true, rel: res.rel}
 }
 
 func (c *ReleaseChecker) checkProactiveRateLimit(now time.Time) *RateLimitError {
@@ -387,8 +351,13 @@ func (c *ReleaseChecker) checkProactiveRateLimit(now time.Time) *RateLimitError 
 }
 
 func (c *ReleaseChecker) updateRateLimitWindow(exhaustedAt time.Time) {
+	if exhaustedAt.IsZero() {
+		return
+	}
 	c.mu.Lock()
-	c.apiRateLimitUntil = exhaustedAt
+	if exhaustedAt.After(c.apiRateLimitUntil) {
+		c.apiRateLimitUntil = exhaustedAt
+	}
 	c.mu.Unlock()
 }
 
@@ -401,7 +370,7 @@ func (c *ReleaseChecker) snapshotConditionalHeaders() (string, string) {
 	return c.etag, c.lastModified
 }
 
-func (c *ReleaseChecker) handleNotModified(currentVersion, respETag, respLastMod string) (ReleaseAsset, bool, error) {
+func (c *ReleaseChecker) handleNotModified(respETag, respLastMod string) (releaseResponse, error) {
 	c.mu.Lock()
 	hasCached := c.hasCached
 	cached := c.cachedRel
@@ -418,9 +387,9 @@ func (c *ReleaseChecker) handleNotModified(currentVersion, respETag, respLastMod
 	}
 	c.mu.Unlock()
 	if !hasCached {
-		return ReleaseAsset{}, false, errors.New("unexpected 304 Not Modified without cached release")
+		return releaseResponse{}, errors.New("unexpected 304 Not Modified without cached release")
 	}
-	return buildReleaseAsset(cached, currentVersion)
+	return cached, nil
 }
 
 func (c *ReleaseChecker) updateCache(rel releaseResponse, respETag, respLastMod string, asset ReleaseAsset, avail bool, buildErr error) {
@@ -450,6 +419,25 @@ func (c *ReleaseChecker) updateCache(rel releaseResponse, respETag, respLastMod 
 	}
 }
 
+func (c *ReleaseChecker) clearCacheIfMatching(tagName string) {
+	tag := strings.TrimSpace(tagName)
+	c.mu.Lock()
+	if c.hasCached && strings.TrimSpace(c.cachedRel.TagName) == tag {
+		c.clearCacheLocked()
+	}
+	c.mu.Unlock()
+}
+
+func (c *ReleaseChecker) storeVerifiedAssetIfMatching(tagName string, asset ReleaseAsset) {
+	tag := strings.TrimSpace(tagName)
+	c.mu.Lock()
+	if c.hasCached && strings.TrimSpace(c.cachedRel.TagName) == tag {
+		c.cachedAsset = asset
+		c.hasVerifiedAsset = true
+	}
+	c.mu.Unlock()
+}
+
 func (c *ReleaseChecker) clearCacheLocked() {
 	c.etag = ""
 	c.lastModified = ""
@@ -457,59 +445,4 @@ func (c *ReleaseChecker) clearCacheLocked() {
 	c.cachedRel = releaseResponse{}
 	c.hasVerifiedAsset = false
 	c.cachedAsset = ReleaseAsset{}
-}
-
-func fetchLatestTagRedirect(ctx context.Context, client *http.Client, redirectURL string) (string, string, bool) {
-	if client.Timeout == 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, apiTimeout)
-		defer cancel()
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, redirectURL, nil)
-	if err != nil {
-		return "", "", false
-	}
-	req.Header.Set("User-Agent", userAgent)
-	resp, err := noRedirectClient(client).Do(req)
-	if err != nil {
-		return "", "", false
-	}
-	defer func() { _ = resp.Body.Close() }()
-	drainBody(resp.Body)
-	if resp.StatusCode != http.StatusMovedPermanently && resp.StatusCode != http.StatusFound {
-		return "", "", false
-	}
-	return parseLatestTagLocation(resp.Header.Get("Location"))
-}
-
-func parseLatestTagLocation(loc string) (string, string, bool) {
-	if hasControlChars(loc) {
-		return "", "", false
-	}
-	raw := strings.TrimSpace(loc)
-	if raw == "" {
-		return "", "", false
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
-		return "", "", false
-	}
-	if u.Scheme != "" || u.Host != "" {
-		if !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Host, "github.com") {
-			return "", "", false
-		}
-	}
-	p := u.Path
-	if strings.Contains(p, `\`) || !strings.HasPrefix(p, githubTagPathPrefix) ||
-		slices.Contains(strings.Split(p, "/"), "..") || !strings.HasPrefix(path.Clean(p), githubTagPathPrefix) {
-		return "", "", false
-	}
-	tag := strings.TrimPrefix(p, githubTagPathPrefix)
-	if tag == "" || strings.Contains(tag, "/") || hasControlChars(tag) {
-		return "", "", false
-	}
-	if _, ok := parseSemver(tag); !ok {
-		return "", "", false
-	}
-	return tag, "https://github.com" + githubTagPathPrefix + tag, true
 }

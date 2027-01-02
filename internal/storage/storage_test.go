@@ -144,7 +144,7 @@ func TestAtomicWriteFile_DirectoryTargetLeavesNoTempFiles(t *testing.T) {
 	if err := os.Mkdir(target, 0755); err != nil {
 		t.Fatalf("mkdir target: %v", err)
 	}
-	if err := atomicWriteFile(target, []byte("data"), 0644); err == nil {
+	if err := writeStorageFile(target, []byte("data")); err == nil {
 		t.Fatal("expected error when target is directory")
 	}
 	entries, err := os.ReadDir(dir)
@@ -377,6 +377,7 @@ func TestFormatLatency(t *testing.T) {
 	}{
 		{name: "failed", d: 10 * time.Millisecond, failed: true, want: "ошибка"},
 		{name: "sub-ms", d: 500 * time.Microsecond, failed: false, want: "<1 мс"},
+		{name: "negative", d: -25 * time.Millisecond, failed: false, want: "0 мс"},
 		{name: "zero", d: 0, failed: false, want: "0 мс"},
 		{name: "normal", d: 42 * time.Millisecond, failed: false, want: "42 мс"},
 	}
@@ -402,6 +403,7 @@ func TestFormatLatencyEN(t *testing.T) {
 	}{
 		{name: "failed", d: 10 * time.Millisecond, failed: true, want: "error"},
 		{name: "sub-ms", d: 500 * time.Microsecond, failed: false, want: "<1 ms"},
+		{name: "negative", d: -5 * time.Millisecond, failed: false, want: "0 ms"},
 		{name: "zero", d: 0, failed: false, want: "0 ms"},
 		{name: "normal", d: 42 * time.Millisecond, failed: false, want: "42 ms"},
 	}

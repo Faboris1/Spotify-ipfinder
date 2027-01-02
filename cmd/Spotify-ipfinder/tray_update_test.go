@@ -94,9 +94,20 @@ func TestTrayUpdatePollingBackoffRateLimitAndTimerReset(t *testing.T) {
 			t.Fatalf("calls after manual check = %d; want 1", calls.Load())
 		}
 
+		loopStep := make(chan struct{}, 4)
+		a.updateLoopHook = func() {
+			select {
+			case loopStep <- struct{}{}:
+			default:
+			}
+		}
 		a.spawn(a.runAutoUpdateLoop)
 		a.ToggleAutoUpdate()
-		time.Sleep(40 * time.Millisecond)
+		select {
+		case <-loopStep:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for auto-update loop to defer after ToggleAutoUpdate")
+		}
 		if calls.Load() != 1 {
 			t.Fatalf("ToggleAutoUpdate during rate limit fired extra check: calls=%d", calls.Load())
 		}
@@ -116,8 +127,13 @@ func TestTrayUpdatePollingBackoffRateLimitAndTimerReset(t *testing.T) {
 			return now
 		}
 		var calls atomic.Int32
+		checkDone := make(chan struct{}, 1)
 		d.checkUpdate = func(context.Context) (watchdog.UpdateInfo, error) {
 			calls.Add(1)
+			select {
+			case checkDone <- struct{}{}:
+			default:
+			}
 			return watchdog.UpdateInfo{Available: false}, nil
 		}
 		appCfg := appcfg.Default().Normalize()
@@ -126,7 +142,7 @@ func TestTrayUpdatePollingBackoffRateLimitAndTimerReset(t *testing.T) {
 		defer cancel()
 		a, wd := initTrayAdapter(ctx, cancel, config{DryRun: true, Concurrency: 4, Timeout: time.Second, MinPass: 9}, nil, appCfg, "", nil, d)
 		a.updatePollCfg = updatePollConfig{
-			initialDelay:     40 * time.Millisecond,
+			initialDelay:     2 * time.Second,
 			pollInterval:     time.Hour,
 			staleAfter:       5 * time.Minute,
 			powerResumeDelay: 5 * time.Millisecond,
@@ -135,11 +151,28 @@ func TestTrayUpdatePollingBackoffRateLimitAndTimerReset(t *testing.T) {
 			rateLimitMax:     60 * time.Minute,
 			disableJitter:    true,
 		}
+		loopStep := make(chan struct{}, 4)
+		a.updateLoopHook = func() {
+			select {
+			case loopStep <- struct{}{}:
+			default:
+			}
+		}
 		a.spawn(a.runAutoUpdateLoop)
 
 		// Perform manual check before initialDelay expires; loop must reschedule for 1h.
 		a.CheckUpdate()
-		time.Sleep(90 * time.Millisecond)
+		select {
+		case <-checkDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for manual CheckUpdate")
+		}
+		a.wakeUpdateLoop()
+		select {
+		case <-loopStep:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for auto-update loop reschedule")
+		}
 		if calls.Load() != 1 {
 			t.Fatalf("auto-poll fired immediately after manual CheckUpdate: calls=%d; want 1", calls.Load())
 		}
@@ -153,6 +186,7 @@ func TestTrayUpdatePollingBackoffRateLimitAndTimerReset(t *testing.T) {
 		d, _, _ := newTestDeps(t)
 		entered := make(chan struct{}, 1)
 		release := make(chan struct{})
+		done := make(chan struct{}, 1)
 		var inFlight, maxInFlight, calls atomic.Int32
 		d.checkUpdate = func(context.Context) (watchdog.UpdateInfo, error) {
 			calls.Add(1)
@@ -169,6 +203,10 @@ func TestTrayUpdatePollingBackoffRateLimitAndTimerReset(t *testing.T) {
 			}
 			<-release
 			inFlight.Add(-1)
+			select {
+			case done <- struct{}{}:
+			default:
+			}
 			return watchdog.UpdateInfo{Available: false}, nil
 		}
 		appCfg := appcfg.Default().Normalize()
@@ -186,12 +224,28 @@ func TestTrayUpdatePollingBackoffRateLimitAndTimerReset(t *testing.T) {
 			rateLimitMax:     60 * time.Minute,
 			disableJitter:    true,
 		}
+		loopStep := make(chan struct{}, 4)
+		a.updateLoopHook = func() {
+			select {
+			case loopStep <- struct{}{}:
+			default:
+			}
+		}
 		a.spawn(a.runAutoUpdateLoop)
 		<-entered
 		// Manual CheckUpdate while auto-poll is in-flight must not launch a parallel check.
 		a.CheckUpdate()
 		close(release)
-		time.Sleep(30 * time.Millisecond)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for auto-poll check to finish")
+		}
+		select {
+		case <-loopStep:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for auto-poll loop step completion")
+		}
 
 		cancel()
 		wd.Stop()

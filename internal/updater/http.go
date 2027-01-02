@@ -30,35 +30,33 @@ var (
 )
 
 func newSafeClient(timeout time.Duration, checkRedirect func(*http.Request, []*http.Request) error) (*http.Client, *http.Transport) {
-	dialer := &net.Dialer{Timeout: dialPerAttemptTimeout, KeepAlive: -1}
-	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           netutil.NewSafeDialContext(net.DefaultResolver.LookupNetIP, dialer.DialContext, dialPerAttemptTimeout),
-		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
-		TLSHandshakeTimeout:   apiTimeout,
-		ResponseHeaderTimeout: apiTimeout,
-		IdleConnTimeout:       30 * time.Second,
-	}
-	return &http.Client{Transport: tr, Timeout: timeout, CheckRedirect: checkRedirect}, tr
+	return newSafeClientWith(timeout, -1, 30*time.Second, 0, checkRedirect)
 }
 
 func newPersistentSafeClient(timeout time.Duration, checkRedirect func(*http.Request, []*http.Request) error) (*http.Client, *http.Transport) {
-	dialer := &net.Dialer{Timeout: dialPerAttemptTimeout, KeepAlive: 30 * time.Second}
+	return newSafeClientWith(timeout, 30*time.Second, 90*time.Second, 4, checkRedirect)
+}
+
+func newSafeClientWith(timeout, keepAlive, idleTimeout time.Duration, maxIdlePerHost int, checkRedirect func(*http.Request, []*http.Request) error) (*http.Client, *http.Transport) {
+	dialer := &net.Dialer{Timeout: dialPerAttemptTimeout, KeepAlive: keepAlive}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           netutil.NewSafeDialContext(net.DefaultResolver.LookupNetIP, dialer.DialContext, dialPerAttemptTimeout),
 		ForceAttemptHTTP2:     true,
-		MaxIdleConnsPerHost:   4,
+		MaxIdleConnsPerHost:   maxIdlePerHost,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		TLSHandshakeTimeout:   apiTimeout,
 		ResponseHeaderTimeout: apiTimeout,
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       idleTimeout,
 	}
 	return &http.Client{Transport: tr, Timeout: timeout, CheckRedirect: checkRedirect}, tr
 }
 
 func noRedirectClient(base *http.Client) *http.Client {
-	cloned := *base
+	var cloned http.Client
+	if base != nil {
+		cloned = *base
+	}
 	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}

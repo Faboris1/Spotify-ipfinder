@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/netutil"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const internetProbeTimeout = 3 * time.Second
@@ -40,7 +43,7 @@ func (p *Prober) LightCheckWithOverrides(ctx context.Context, ip string, checks 
 		}
 		ip = canonical
 	}
-
+	normOverrides := normalizeOverrides(overrides)
 	oks := make([]bool, len(checks))
 	rtts := make([]time.Duration, len(checks))
 	jobs := makeIndexJobs(len(checks))
@@ -53,17 +56,37 @@ func (p *Prober) LightCheckWithOverrides(ctx context.Context, ip string, checks 
 				if ctx.Err() != nil {
 					return
 				}
-				targetIP := lookupOverrideIP(overrides, checks[i].Host, ip)
+				targetIP := lookupOverrideIP(normOverrides, checks[i].Host, ip)
 				oks[i], rtts[i] = p.probeDomain(ctx, targetIP, checks[i])
 			}
 		}()
 	}
 	wg.Wait()
-
 	if ctx.Err() != nil {
 		return false, 0
 	}
 	return summarizeLightResults(checks, oks, rtts)
+}
+
+func normalizeOverrides(overrides map[string]string) map[string]string {
+	if len(overrides) == 0 {
+		return nil
+	}
+	norm := make(map[string]string, len(overrides))
+	for k, v := range overrides {
+		ov := strings.TrimSpace(v)
+		if ov == "" {
+			continue
+		}
+		lk := strings.ToLower(k)
+		if prev, exists := norm[lk]; !exists || ov < prev {
+			norm[lk] = ov
+		}
+	}
+	if len(norm) == 0 {
+		return nil
+	}
+	return norm
 }
 
 func lookupOverrideIP(overrides map[string]string, host, fallback string) string {
@@ -71,6 +94,9 @@ func lookupOverrideIP(overrides map[string]string, host, fallback string) string
 		return fallback
 	}
 	if ov := strings.TrimSpace(overrides[host]); ov != "" {
+		return ov
+	}
+	if ov := strings.TrimSpace(overrides[strings.ToLower(host)]); ov != "" {
 		return ov
 	}
 	for k, v := range overrides {
@@ -126,9 +152,9 @@ func (p *Prober) CheckSingleIP(ctx context.Context, ip string, checks []domains.
 
 // InternetAvailable reports whether any of urls answers with an HTTP status within a
 // capped 3s timeout. Redirects are not followed and the status code itself is
-// irrelevant, so any HTTP response counts as being online. Probes run concurrently and
-// are cancelled as soon as one succeeds. Environment proxies are bypassed and
-// non-public IPs are blocked unless AllowNonPublic is set.
+// irrelevant, so any HTTP response counts as being online. Probes run concurrently with
+// bounded concurrency and are cancelled as soon as one succeeds. Environment proxies
+// are bypassed and non-public IPs are blocked unless AllowNonPublic is set.
 func (p *Prober) InternetAvailable(ctx context.Context, urls []string) bool {
 	if len(urls) == 0 || ctx.Err() != nil {
 		return false
@@ -139,21 +165,27 @@ func (p *Prober) InternetAvailable(ctx context.Context, urls []string) bool {
 	client, transport := p.newInternetClient()
 	defer transport.CloseIdleConnections()
 
-	found := make(chan bool, len(urls))
-	for _, u := range urls {
-		go func(target string) { found <- httpResponds(probeCtx, client, target) }(u)
-	}
-	for range urls {
-		select {
-		case ok := <-found:
-			if ok {
-				return true
+	var found atomic.Bool
+	jobs := makeIndexJobs(len(urls))
+	var wg sync.WaitGroup
+	for range min(p.opts.Concurrency, len(urls)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if probeCtx.Err() != nil {
+					return
+				}
+				if httpResponds(probeCtx, client, urls[idx]) {
+					found.Store(true)
+					cancel()
+					return
+				}
 			}
-		case <-ctx.Done():
-			return false
-		}
+		}()
 	}
-	return false
+	wg.Wait()
+	return found.Load()
 }
 
 func (p *Prober) newInternetClient() (*http.Client, *http.Transport) {
@@ -165,12 +197,12 @@ func (p *Prober) newInternetClient() (*http.Client, *http.Transport) {
 	dialFn := dialer.DialContext
 	if !p.opts.AllowNonPublic {
 		perAttempt := min(timeout, 2*time.Second)
-		dialFn = netutil.NewSafeDialContext(net.DefaultResolver.LookupNetIP, dialer.DialContext, perAttempt)
+		dialFn = netutil.NewStrictDirectDialContext(net.DefaultResolver.LookupNetIP, dialer.DialContext, perAttempt)
 	}
 	transport := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           dialFn,
-		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: p.opts.RootCAs},
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: p.opts.RootCAs, ClientSessionCache: p.tlsSessionCache},
 		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   timeout,
 		ResponseHeaderTimeout: timeout,
@@ -185,7 +217,21 @@ func (p *Prober) newInternetClient() (*http.Client, *http.Transport) {
 	return client, transport
 }
 
+func isValidProbeURL(rawURL string) bool {
+	if rawURL == "" || winutil.HasControlChars(rawURL) {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Opaque != "" || u.User != nil || u.Hostname() == "" {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https") || strings.EqualFold(u.Scheme, "http")
+}
+
 func httpResponds(ctx context.Context, client *http.Client, rawURL string) bool {
+	if !isValidProbeURL(rawURL) {
+		return false
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
 	if err != nil {
 		return false
@@ -226,6 +272,9 @@ func (p *Prober) MeasurePings(ctx context.Context, ips []string) map[string]time
 		}()
 	}
 	wg.Wait()
+	if ctx.Err() != nil {
+		return nil
+	}
 	return collectPingMap(valid, rtts)
 }
 

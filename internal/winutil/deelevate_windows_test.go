@@ -75,6 +75,10 @@ func TestLaunchDeElevatedWith_SuccessAndFailClosed(t *testing.T) {
 	}{
 		{"empty exe", "", nil, ""},
 		{"blank exe", "   ", nil, ""},
+		{"padded exe", ` C:\app.exe `, nil, ""},
+		{"relative exe", `relative\app.exe`, nil, ""},
+		{"unc exe", `\\server\share\app.exe`, nil, ""},
+		{"mixed unc exe", `/\server\share\app.exe`, nil, ""},
 		{"NUL exe", "a\x00b.exe", nil, ""},
 		{"NUL arg", `C:\app.exe`, []string{"ok", "bad\x00arg"}, ""},
 		{"NUL cwd", `C:\app.exe`, nil, "C:\\bad\x00dir"},
@@ -104,6 +108,7 @@ func TestLaunchDeElevatedWith_SuccessAndFailClosed(t *testing.T) {
 		}},
 		{"session mismatch", func(o *deElevateOps) { o.processSessionID = func(uint32) (uint32, error) { return 99, nil } }},
 		{"windowsDir fail", func(o *deElevateOps) { o.windowsDir = func() (string, error) { return "", errors.New("wd") } }},
+		{"windowsDir empty nil err", func(o *deElevateOps) { o.windowsDir = func() (string, error) { return "   ", nil } }},
 		{"queryImagePath fail", func(o *deElevateOps) {
 			o.queryImagePath = func(windows.Handle) (string, error) { return "", errors.New("qp") }
 		}},
@@ -198,15 +203,37 @@ func TestQueryProcessImagePath_GrowingBufferAndSelf(t *testing.T) {
 }
 
 func TestDeElevateTokenAndCreateProcessHelpers(t *testing.T) {
-	// Test createProcessWithToken seam: verify writable cmdBuf, zero logon/creation flags, nil Desktop, error wrapping.
+	// Test createProcessWithToken seam: verify writable cmdBuf, CREATE_UNICODE_ENVIRONMENT, envBlock, nil Desktop, error wrapping.
 	origCall := createProcessWithTokenCall
-	t.Cleanup(func() { createProcessWithTokenCall = origCall })
+	origCreateEnv := createEnvBlockFn
+	origDestroyEnv := destroyEnvBlockFn
+	t.Cleanup(func() {
+		createProcessWithTokenCall = origCall
+		createEnvBlockFn = origCreateEnv
+		destroyEnvBlockFn = origDestroyEnv
+	})
+
+	var dummyEnv uint16 = 0
+	var envDestroyed bool
+	createEnvBlockFn = func(windows.Token) (*uint16, error) {
+		envDestroyed = false
+		return &dummyEnv, nil
+	}
+	destroyEnvBlockFn = func(env *uint16) {
+		if env == &dummyEnv {
+			envDestroyed = true
+		}
+	}
 
 	var gotExe, gotCmd, gotCwd string
 	var gotDesktop *uint16
-	createProcessWithTokenCall = func(_ windows.Token, exePtr *uint16, cmdBuf []uint16, cwdPtr *uint16, si *windows.StartupInfo, pi *windows.ProcessInformation) (uintptr, error) {
+	var gotFlags uint32
+	var gotEnv *uint16
+	createProcessWithTokenCall = func(_ windows.Token, exePtr *uint16, cmdBuf []uint16, creationFlags uint32, envBlock *uint16, cwdPtr *uint16, si *windows.StartupInfo, pi *windows.ProcessInformation) (uintptr, error) {
 		gotExe = windows.UTF16PtrToString(exePtr)
 		gotCmd = windows.UTF16ToString(cmdBuf)
+		gotFlags = creationFlags
+		gotEnv = envBlock
 		gotCwd = windows.UTF16PtrToString(cwdPtr)
 		gotDesktop = si.Desktop
 		pi.Process = windows.InvalidHandle
@@ -219,14 +246,25 @@ func TestDeElevateTokenAndCreateProcessHelpers(t *testing.T) {
 	if gotExe != `C:\Program Files\Spotify\Spotify.exe` || gotCwd != `C:\Program Files\Spotify` || gotDesktop != nil {
 		t.Fatalf("got exe=%q cwd=%q desktop=%v", gotExe, gotCwd, gotDesktop)
 	}
+	if gotFlags != windows.CREATE_UNICODE_ENVIRONMENT || gotEnv != &dummyEnv || !envDestroyed {
+		t.Fatalf("env handling mismatch: flags=%#x env=%v destroyed=%v", gotFlags, gotEnv, envDestroyed)
+	}
 	wantCmd := `"C:\Program Files\Spotify\Spotify.exe" "C:\My Dir\\"`
 	if gotCmd != wantCmd {
 		t.Fatalf("gotCmd = %q; want %q", gotCmd, wantCmd)
 	}
 
+	// CreateEnvironmentBlock failure fails closed.
+	envBoom := errors.New("userenv failure")
+	createEnvBlockFn = func(windows.Token) (*uint16, error) { return nil, envBoom }
+	if err := createProcessWithToken(1, `C:\app.exe`, nil, `C:\`); !errors.Is(err, envBoom) {
+		t.Fatalf("expected envBoom, got %v", err)
+	}
+	createEnvBlockFn = func(windows.Token) (*uint16, error) { return &dummyEnv, nil }
+
 	// Verify seclogon disabled / not active diagnostics and errno 0 hygiene.
 	for _, seclogonErr := range []error{windows.ERROR_SERVICE_DISABLED, windows.ERROR_SERVICE_NOT_ACTIVE} {
-		createProcessWithTokenCall = func(windows.Token, *uint16, []uint16, *uint16, *windows.StartupInfo, *windows.ProcessInformation) (uintptr, error) {
+		createProcessWithTokenCall = func(windows.Token, *uint16, []uint16, uint32, *uint16, *uint16, *windows.StartupInfo, *windows.ProcessInformation) (uintptr, error) {
 			return 0, seclogonErr
 		}
 		err := createProcessWithToken(1, `C:\app.exe`, nil, `C:\`)
@@ -234,7 +272,7 @@ func TestDeElevateTokenAndCreateProcessHelpers(t *testing.T) {
 			t.Fatalf("seclogon err %v -> got %v", seclogonErr, err)
 		}
 	}
-	createProcessWithTokenCall = func(windows.Token, *uint16, []uint16, *uint16, *windows.StartupInfo, *windows.ProcessInformation) (uintptr, error) {
+	createProcessWithTokenCall = func(windows.Token, *uint16, []uint16, uint32, *uint16, *uint16, *windows.StartupInfo, *windows.ProcessInformation) (uintptr, error) {
 		return 0, syscall.Errno(0)
 	}
 	if err := createProcessWithToken(1, `C:\app.exe`, nil, `C:\`); err == nil || strings.Contains(strings.ToLower(err.Error()), "completed successfully") {
@@ -288,7 +326,27 @@ func TestDeElevateTokenAndCreateProcessHelpers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("duplicatePrimaryToken(self): %v", err)
 	}
-	closeWinHandle(windows.Handle(primary))
+	defer closeWinHandle(windows.Handle(primary))
+
+	envBlock, err := origCreateEnv(primary)
+	if err != nil || envBlock == nil {
+		t.Fatalf("CreateEnvironmentBlock(self primary) = (%v, %v)", envBlock, err)
+	}
+	origDestroyEnv(envBlock)
+
+	// Verify empty windowsDir error does not format literal %!w(<nil>).
+	emptyWinOps := deElevateOps{
+		getShellWindow:   func() uintptr { return 1 },
+		getWindowPID:     func(uintptr) uint32 { return 1 },
+		openProcess:      func(uint32) (windows.Handle, error) { return 1, nil },
+		currentSessionID: func() (uint32, error) { return 1, nil },
+		processSessionID: func(uint32) (uint32, error) { return 1, nil },
+		windowsDir:       func() (string, error) { return "", nil },
+		closeHandle:      func(windows.Handle) {},
+	}
+	if err := launchDeElevatedWith(emptyWinOps, `C:\app.exe`, nil, ""); err == nil || strings.Contains(err.Error(), "%!w") {
+		t.Fatalf("unexpected empty windowsDir error: %v", err)
+	}
 
 	// Invalid handles fail closed.
 	if _, err := tokenElevationFlag(0); err == nil {

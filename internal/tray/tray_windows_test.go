@@ -313,9 +313,12 @@ func TestConsoleAndOpenTargetHelpers(t *testing.T) {
 	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.HideWindow {
 		t.Fatalf("expected HideWindow=true, got %+v", cmd.SysProcAttr)
 	}
-	wantFlags := uint32(createNoWindow | detachedProcess)
+	wantFlags := uint32(windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS)
 	if cmd.SysProcAttr.CreationFlags != wantFlags {
 		t.Fatalf("CreationFlags = %#x, want %#x", cmd.SysProcAttr.CreationFlags, wantFlags)
+	}
+	if cmd.Dir == "" {
+		t.Fatalf("expected non-empty cmd.Dir on detached cmd")
 	}
 
 	if err := OpenTarget(""); err == nil {
@@ -424,11 +427,11 @@ func TestRunLifecycleAndMessages(t *testing.T) {
 	defer cancel()
 
 	var (
-		hasIconAfterTaskbar bool
-		hasIconAfterRefresh bool
-		updateTipSeen       string
-		updateActionSeen    uintptr
-		updateOKSeen        bool
+		registeredAfterTaskbar bool
+		registeredAfterRefresh bool
+		updateTipSeen          string
+		updateActionSeen       uintptr
+		updateOKSeen           bool
 	)
 	errCh := make(chan error, 1)
 	go func() {
@@ -437,7 +440,9 @@ func TestRunLifecycleAndMessages(t *testing.T) {
 			if c.taskbarCreatedMsg != 0 && hwnd != 0 {
 				procSendMessageW.Call(hwnd, uintptr(c.taskbarCreatedMsg), 0, 0)
 			}
-			hasIconAfterTaskbar = c.hasIcon
+			mu.Lock()
+			registeredAfterTaskbar = registered
+			mu.Unlock()
 
 			updated := StateSnapshot{
 				State:      "paused",
@@ -451,8 +456,8 @@ func TestRunLifecycleAndMessages(t *testing.T) {
 			if hwnd != 0 {
 				procSendMessageW.Call(hwnd, wmAppRefresh, 0, 0)
 			}
-			hasIconAfterRefresh = c.hasIcon
 			mu.Lock()
+			registeredAfterRefresh = registered
 			if len(calls) > beforeRefresh {
 				last := calls[len(calls)-1]
 				updateActionSeen = last.action
@@ -477,12 +482,12 @@ func TestRunLifecycleAndMessages(t *testing.T) {
 		t.Fatal("RunWithOptions did not exit after Stop")
 	}
 
-	if !hasIconAfterTaskbar {
-		t.Fatal("c.hasIcon poisoned to false after duplicate NIM_ADD on TaskbarCreated")
+	if !registeredAfterTaskbar {
+		t.Fatal("tray icon not registered after duplicate NIM_ADD on TaskbarCreated")
 	}
-	if !hasIconAfterRefresh || updateActionSeen != nimModify || !updateOKSeen {
-		t.Fatalf("post-TaskbarCreated updateIcon got hasIcon=%v action=%d ok=%v, want true/nimModify/true",
-			hasIconAfterRefresh, updateActionSeen, updateOKSeen)
+	if !registeredAfterRefresh || updateActionSeen != nimModify || !updateOKSeen {
+		t.Fatalf("post-TaskbarCreated updateIcon got registered=%v action=%d ok=%v, want true/nimModify/true",
+			registeredAfterRefresh, updateActionSeen, updateOKSeen)
 	}
 	if !strings.Contains(updateTipSeen, "203.0.113.9") || !strings.Contains(updateTipSeen, "Пауза") {
 		t.Fatalf("post-TaskbarCreated updateIcon tooltip = %q, want updated IP and status", updateTipSeen)
@@ -518,6 +523,12 @@ func TestApplyIconFallbackAndRecovery(t *testing.T) {
 		if !c.hasIcon {
 			t.Fatal("expected c.hasIcon == true after NIM_ADD -> NIM_MODIFY fallback")
 		}
+		// Unchanged snapshot hits P1 dirty-check (no redundant IPC call).
+		c.updateIcon()
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 calls after unchanged updateIcon (dirty-check), got %+v", calls)
+		}
+		c.backend.(*fakeBackend).snap.ActiveIP = "198.51.100.9"
 		c.updateIcon()
 		if !c.hasIcon || len(calls) != 3 {
 			t.Fatalf("expected 3 calls and hasIcon=true, got hasIcon=%v calls=%+v", c.hasIcon, calls)

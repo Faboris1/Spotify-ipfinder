@@ -56,6 +56,7 @@ func TestIconKindForState(t *testing.T) {
 		"cooldown":    IconAmber,
 		"needs_apply": IconAmber,
 		"offline":     IconAmber,
+		"pending":     IconAmber,
 		"error":       IconRed,
 		"paused":      IconGray,
 		"starting":    IconGray,
@@ -117,6 +118,23 @@ func TestClipNotify(t *testing.T) {
 	}
 	if clipRunes("abc", 1) != "…" {
 		t.Fatalf("clipRunes(abc, 1) = %q, want ellipsis", clipRunes("abc", 1))
+	}
+	// UTF-16 code unit clipping for supplementary-plane runes (emoji = 2 units each).
+	emojiTitle, emojiMsg := ClipNotify(strings.Repeat("🏆", 40), strings.Repeat("🎵", 150))
+	if utf8.RuneCountInString(emojiTitle) > 30 || !strings.HasSuffix(emojiTitle, "…") {
+		t.Fatalf("emoji title not UTF-16 bounded: runes=%d %q", utf8.RuneCountInString(emojiTitle), emojiTitle)
+	}
+	if utf8.RuneCountInString(emojiMsg) > 125 || !strings.HasSuffix(emojiMsg, "…") {
+		t.Fatalf("emoji msg not UTF-16 bounded: runes=%d %q", utf8.RuneCountInString(emojiMsg), emojiMsg)
+	}
+	if got := clipUTF16Units("abc", 0); got != "" {
+		t.Fatalf("clipUTF16Units(abc, 0) = %q, want empty", got)
+	}
+	if got := clipUTF16Units("abc", 1); got != "…" {
+		t.Fatalf("clipUTF16Units(abc, 1) = %q, want ellipsis", got)
+	}
+	if got := cleanOneLine("a\x07b\r\nc"); got != "a b c" {
+		t.Fatalf("cleanOneLine control chars = %q, want %q", got, "a b c")
 	}
 }
 
@@ -261,6 +279,12 @@ func TestBuildMenuSpecInstallUpdateBusyStates(t *testing.T) {
 		if !strings.Contains(upd.Label, "v2.4.0") {
 			t.Errorf("state %q: expected tag in busy label, got %q", st, upd.Label)
 		}
+	}
+	// M8: CmdCheckUpdate disabled while UpdateState=="checking" and LatestReleaseTag=="".
+	menuChecking := BuildMenuSpec(StateSnapshot{UpdateState: "checking"})
+	chk, ok := findItemByID(menuChecking, CmdCheckUpdate)
+	if !ok || chk.Enabled {
+		t.Fatalf("expected disabled CmdCheckUpdate while checking, got ok=%v item=%+v", ok, chk)
 	}
 }
 
@@ -562,6 +586,10 @@ func TestFormatChoiceLabelNoPing(t *testing.T) {
 		gotPos := formatChoiceLabel(IPChoice{IP: "198.51.100.7", Passed: 11, Total: 12, PingMs: 42, Working: true}, false)
 		if strings.Contains(gotPos, ", —") || !strings.Contains(gotPos, "42") {
 			t.Errorf("%s PingMs=42: unexpected label %q", lang, gotPos)
+		}
+		gotDirty := formatChoiceLabel(IPChoice{IP: "198.51.100.8\r\n", Passed: 11, Total: 12, PingMs: 42, Working: true}, false)
+		if strings.ContainsAny(gotDirty, "\r\n") {
+			t.Errorf("%s formatChoiceLabel leaked newline: %q", lang, gotDirty)
 		}
 	}
 }

@@ -75,16 +75,29 @@ func activeInterfaceAddrs(
 	if err != nil {
 		return nil, err
 	}
-	var out []net.Addr
+	var (
+		out      []net.Addr
+		firstErr error
+		upCount  int
+		okCount  int
+	)
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 {
 			continue
 		}
+		upCount++
 		addrs, err := addrsOf(iface)
 		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
+		okCount++
 		out = append(out, addrs...)
+	}
+	if upCount > 0 && okCount == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }
@@ -141,15 +154,15 @@ func collectIPv6Records(ctx context.Context, lookupIP6 func(context.Context, str
 		}(i, host)
 	}
 	wg.Wait()
-	return mergeIPv6Records(perRecords, perErr)
+	return mergeIPv6Records(ctx, perRecords, perErr)
 }
 
-func mergeIPv6Records(perRecords [][]string, perErr []error) IPv6Status {
+func mergeIPv6Records(ctx context.Context, perRecords [][]string, perErr []error) IPv6Status {
 	status := IPv6Status{HasGlobal: true}
 	seen := make(map[string]struct{})
 	for i, host := range ipv6CheckHosts {
 		if err := perErr[i]; err != nil {
-			if !isDNSNotFound(err) {
+			if !isDNSNotFound(err) && ctx.Err() == nil {
 				status.LookupErrs = append(status.LookupErrs, fmt.Sprintf("%s: %v", host, err))
 			}
 			continue
@@ -178,7 +191,7 @@ func lookupHostIPv6(
 	}
 	var out []string
 	for _, addr := range ips {
-		if addr.Is6() && !addr.Is4In6() {
+		if addr.Is6() && netutil.IsPublicAddr(addr) {
 			out = append(out, addr.String())
 		}
 	}

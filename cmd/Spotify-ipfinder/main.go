@@ -3,14 +3,12 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -19,7 +17,6 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/doctor"
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/elevate"
-	"github.com/Faboris1/Spotify-ipfinder/internal/flyout"
 	"github.com/Faboris1/Spotify-ipfinder/internal/hosts"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/probe"
@@ -28,7 +25,6 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/storage"
 	"github.com/Faboris1/Spotify-ipfinder/internal/tray"
 	"github.com/Faboris1/Spotify-ipfinder/internal/ui"
-	"github.com/Faboris1/Spotify-ipfinder/internal/updater"
 	"github.com/Faboris1/Spotify-ipfinder/internal/watchdog"
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
@@ -220,6 +216,14 @@ func resolveActiveLang(cfg config, explicit map[string]bool, appCfg appcfg.Confi
 	return appCfg.EffectiveLang()
 }
 
+func isRegularNonReparse(path string) bool {
+	if rp, err := winutil.IsReparsePoint(path); err != nil || rp {
+		return false
+	}
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
+}
+
 func defaultDepsWithConfig(cfg config, appCfg appcfg.Config, dataDir string, configLoadErr error) deps {
 	hostsPath := cfg.HostsPath
 	if hostsPath == "" {
@@ -251,11 +255,7 @@ func defaultDepsWithConfig(cfg config, appCfg appcfg.Config, dataDir string, con
 		restoreHosts: hosts.Restore, flushDNS: hosts.FlushDNS,
 		launchTrayDetached: tray.LaunchTrayDetached, autostartInstall: autostart.InstallElevated,
 		autostartUninstall: autostart.UninstallElevated, autostartQuery: autostart.QueryInstalled,
-		openTarget: tray.OpenTarget,
-		fileExists: func(path string) bool {
-			info, err := os.Lstat(path)
-			return err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
-		},
+		openTarget: tray.OpenTarget, fileExists: isRegularNonReparse,
 		now: time.Now, stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, sourceURLs: appCfg.ListURLs,
 	}
 }
@@ -274,12 +274,12 @@ func buildStatusInfo(d deps) (ui.StatusInfo, error, error) {
 			if protDir == "" {
 				protDir = hosts.ProtectedBackupDir()
 			}
-			if protDir != "" && !strings.EqualFold(filepath.Clean(protDir), filepath.Clean(d.baseDir)) {
+			if protDir != "" && !winutil.PathsEqual(protDir, d.baseDir) {
 				backupPath := filepath.Join(protDir, hosts.OrigBackupName)
 				if d.fileExists != nil {
 					info.HasOrigBackup = d.fileExists(backupPath)
-				} else if bi, err := os.Lstat(backupPath); err == nil && bi.Mode()&os.ModeSymlink == 0 && bi.Mode().IsRegular() {
-					info.HasOrigBackup = true
+				} else {
+					info.HasOrigBackup = isRegularNonReparse(backupPath)
 				}
 			}
 		}
@@ -328,7 +328,7 @@ func runWithAppConfig(ctx context.Context, cfg config, explicit map[string]bool,
 	if explicit["lang"] || appCfg.Language != "" {
 		i18n.Set(resolveActiveLang(cfg, explicit, appCfg))
 	}
-	if cfg.HostsPath != "" && !strings.EqualFold(filepath.Clean(cfg.HostsPath), filepath.Clean(hosts.DefaultHostsPath)) &&
+	if cfg.HostsPath != "" && !winutil.PathsEqual(cfg.HostsPath, hosts.DefaultHostsPath) &&
 		!d.allowCustomHostsPath && d.isAdmin != nil && d.isAdmin() {
 		fmt.Fprint(d.stderr, i18n.Tf("cli.err.params", errors.New(i18n.T("cli.err.elevated_hosts_path"))))
 		return 2, true
@@ -385,62 +385,26 @@ func runConsoleMode(ctx context.Context, cfg config, explicit map[string]bool, a
 		return runPick(ctx, cfg, explicit, appCfg, start, d), false
 	}
 	if cfg.Remove {
-		return runRemove(ctx, cfg, explicit, start, d), false
+		return runRemove(ctx, cfg, explicit, appCfg, start, d), false
 	}
 	if stop, code := maybeElevate(cfg, d); stop {
 		return code, false
 	}
 	if cfg.Restore {
-		return runRestore(ctx, cfg, start, d), false
+		return runRestore(ctx, cfg, appCfg, start, d), false
 	}
-	return runApplyAction(ctx, cfg, start, d), false
-}
-
-func shouldHideConsole(args []string) bool {
-	for _, a := range args {
-		if a == "--tray" || a == "-tray" || strings.HasPrefix(a, "--elevated-") || strings.HasPrefix(a, "-elevated-") {
-			return true
-		}
-	}
-	return false
-}
-
-func shouldCleanupOldBinary(cfg config) bool {
-	return !isReadOnlyMode(cfg) && !cfg.Tray
-}
-
-func cleanupOldBinaryIfNeeded(cfg config) {
-	if !shouldCleanupOldBinary(cfg) {
-		return
-	}
-	if exe, exeErr := resolveExecutablePath(); exeErr == nil {
-		updater.CleanupOldBinary(exe)
-	}
-}
-
-func parseCLIOrExit(args []string, stop func(), restoreConsole func()) (config, map[string]bool) {
-	explicitDataDir, _ := extractFlagValue(args, "data-dir")
-	i18n.Set(detectInitialLang(args, appcfg.ResolveDataDir(explicitDataDir, false)))
-	cfg, explicit, err := parseFlagsRaw(args, os.Stderr)
-	if err != nil {
-		stop()
-		restoreConsole()
-		if errors.Is(err, flag.ErrHelp) {
-			os.Exit(0)
-		}
-		fmt.Fprint(os.Stderr, i18n.Tf("cli.err.params", err))
-		os.Exit(2)
-	}
-	return cfg, explicit
+	return runApplyAction(ctx, cfg, appCfg, start, d), false
 }
 
 func main() {
 	_ = winutil.EnableSafeDLLSearch()
-	flyout.EnableDPIAwareness()
-	if shouldHideConsole(os.Args[1:]) {
+	if shouldHideConsole(os.Args[1:]) && ui.IsStandaloneConsole() {
 		tray.HideConsoleWindow()
 	}
-	restoreConsole := ui.InitConsole()
+	restoreConsole := func() {}
+	if !isElevatedArgs(os.Args[1:]) {
+		restoreConsole = ui.InitConsole()
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	cfg, explicit := parseCLIOrExit(os.Args[1:], stop, restoreConsole)
 	if handled, code := dispatchElevated(cfg); handled {
@@ -449,16 +413,8 @@ func main() {
 		os.Exit(code)
 	}
 	cleanupOldBinaryIfNeeded(cfg)
-	allowFallback := !isReadOnlyMode(cfg)
-	allowCreate := allowFallback && hasActionFlag(cfg)
-	dataDir := appcfg.ResolveDataDir(cfg.DataDir, allowFallback)
-	appCfg, loadErr := appcfg.Load(filepath.Join(dataDir, configFileName), allowCreate)
-	i18n.Set(resolveActiveLang(cfg, explicit, appCfg))
-	if loadErr != nil {
-		fmt.Fprint(os.Stderr, i18n.Tf("cli.err.config_warn", loadErr))
-	}
-	cfg = applyAppConfigDefaults(cfg, explicit, appCfg)
-	if err := validateMinPass(cfg); err != nil {
+	appCfg, dataDir, loadErr, err := loadCLIConfig(&cfg, explicit)
+	if err != nil {
 		stop()
 		restoreConsole()
 		fmt.Fprint(os.Stderr, i18n.Tf("cli.err.params", err))
@@ -473,4 +429,17 @@ func main() {
 	}
 	restoreConsole()
 	os.Exit(code)
+}
+
+func loadCLIConfig(cfg *config, explicit map[string]bool) (appcfg.Config, string, error, error) {
+	allowFallback := !isReadOnlyMode(*cfg)
+	allowCreate := allowFallback && hasActionFlag(*cfg)
+	dataDir := appcfg.ResolveDataDir(cfg.DataDir, allowFallback)
+	appCfg, loadErr := appcfg.Load(filepath.Join(dataDir, configFileName), allowCreate)
+	i18n.Set(resolveActiveLang(*cfg, explicit, appCfg))
+	if loadErr != nil {
+		fmt.Fprint(os.Stderr, i18n.Tf("cli.err.config_warn", loadErr))
+	}
+	*cfg = applyAppConfigDefaults(*cfg, explicit, appCfg)
+	return appCfg, dataDir, loadErr, validateMinPass(*cfg)
 }

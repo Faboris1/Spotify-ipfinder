@@ -113,6 +113,9 @@ func (s *Service) applyIP(ctx context.Context, reason string, best probe.IPResul
 		changed bool
 		err     error
 	)
+	if err := ctx.Err(); err != nil {
+		return ScanSummary{BestIP: best.IP, Message: err.Error()}
+	}
 	if isAdmin {
 		changed, err = s.updateHosts(best.IP, best.PassedDomains, overrides, managed, cfg.KeepBackups, false)
 	} else if allowUAC && (s.d.ElevatedApply != nil || s.d.ElevatedApplyDomainIPs != nil) {
@@ -133,6 +136,9 @@ func (s *Service) handleApplyError(ctx context.Context, best probe.IPResult, ove
 		s.storePending(best, overrides, s.d.Now(), notify, i18n.T("watchdog.status_uac_cancelled"))
 		return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: true, Message: i18n.T("watchdog.msg_uac_cancelled")}
 	}
+	if cerr := ctx.Err(); cerr != nil {
+		return ScanSummary{BestIP: best.IP, Message: cerr.Error()}
+	}
 	now := s.d.Now()
 	msg := i18n.Tf("watchdog.event_hosts_update_err", err.Error())
 	pending := newPendingApply(best, overrides, now)
@@ -144,7 +150,7 @@ func (s *Service) handleApplyError(ctx context.Context, best probe.IPResult, ove
 	ev := s.appendEventLocked(eventErr, msg)
 	s.mu.Unlock()
 	s.dispatchEvent(ev)
-	if notify && ctx.Err() == nil {
+	if notify {
 		s.notify(i18n.T("watchdog.notify_title"), msg)
 	}
 	return ScanSummary{BestIP: best.IP, Pending: true, NeedsAdmin: !s.d.IsAdmin(), Message: msg}
@@ -161,22 +167,10 @@ func (s *Service) finishApplySuccess(ctx context.Context, reason string, best pr
 	if !changed {
 		msg = i18n.Tf("watchdog.msg_already_active", best.IP, best.PassedCount, best.TotalDomains)
 	}
-
-	s.mu.Lock()
-	if changed || reason == "watchdog" {
-		s.lastSwitchOK = now
-	}
-	s.snap.PendingApply = nil
-	s.snap.CoverFallbackIP = primaryCoverOverrideIP(overrides)
-	s.snap.Failures = 0
-	s.snap.State = StateOK
-	s.snap.StatusText = msg
-	s.snap.NextCheckAt = s.nextCheckAtLocked(now, cfg.Watchdog.IntervalSec)
-	ev := s.appendEventLocked(eventOK, msg)
-	s.mu.Unlock()
+	autoRestart, ev := s.commitApplySuccessLocked(now, reason, msg, best.Latency, overrides, changed)
 	s.dispatchEvent(ev)
 
-	if changed && cfg.Watchdog.AutoRestartSpotify {
+	if changed && autoRestart {
 		s.maybeAutoRestartSpotify(ctx)
 	}
 	if notify && ctx.Err() == nil {
@@ -191,6 +185,32 @@ func (s *Service) finishApplySuccess(ctx context.Context, reason string, best pr
 		Applied:      true,
 		Message:      msg,
 	}
+}
+
+func (s *Service) commitApplySuccessLocked(now time.Time, reason, msg string, latency time.Duration, overrides map[string]string, changed bool) (bool, Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if changed || reason == "watchdog" {
+		s.lastSwitchOK = now
+	}
+	s.snap.PendingApply = nil
+	if changed {
+		s.snap.CoverFallbackIP = primaryCoverOverrideIP(overrides)
+	}
+	if latency > 0 {
+		s.snap.LastPingMs = durationToPingMs(latency)
+	}
+	s.snap.Failures = 0
+	s.snap.StatusText = msg
+	if !s.cfg.Watchdog.Enabled || s.snap.ManualPaused {
+		s.snap.State = StatePaused
+		s.snap.NextCheckAt = time.Time{}
+	} else {
+		s.snap.State = StateOK
+		s.snap.NextCheckAt = s.nextCheckAtLocked(now, s.cfg.Watchdog.IntervalSec)
+	}
+	ev := s.appendEventLocked(eventOK, msg)
+	return s.cfg.Watchdog.AutoRestartSpotify, ev
 }
 
 func (s *Service) maybeAutoRestartSpotify(ctx context.Context) {
@@ -279,17 +299,17 @@ func (s *Service) ApplySpecificIP(ctx context.Context, ip string, allowUAC bool)
 	s.mu.Unlock()
 	defer s.endScan()
 
-	checks := domains.DefaultDomains(cfg.ExtraCDN)
-	if s.d.FetchRegionalDomains != nil {
-		checks = domains.MergeRegionalChecks(checks, s.d.FetchRegionalDomains(ctx, nil))
-	}
-	res, err := s.d.Prober.CheckSingleIP(ctx, ip, checks)
+	res, err := s.d.Prober.CheckSingleIP(ctx, ip, s.buildScanChecks(ctx, cfg))
 	if err != nil {
 		return s.handleSpecificIPError(ctx, ip, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return ScanSummary{BestIP: ip, Message: err.Error()}
 	}
+	return s.applyVerifiedSpecificIP(ctx, res, cfg, allowUAC)
+}
+
+func (s *Service) applyVerifiedSpecificIP(ctx context.Context, res probe.IPResult, cfg config.Config, allowUAC bool) ScanSummary {
 	summary := ScanSummary{
 		Scanned:    1,
 		BestIP:     res.IP,

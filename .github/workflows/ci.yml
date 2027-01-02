@@ -50,13 +50,21 @@ jobs:
           RUNNER_OS: ${{ runner.os }}
         run: |
           set -euo pipefail
-          race_flag=""
+          extra_flags=()
           if [ "$RUNNER_OS" = "Linux" ]; then
-            race_flag="-race"
+            extra_flags+=("-race")
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            # Pure-Go unsafe pointer checks on Windows without requiring MinGW gcc for -race.
+            extra_flags+=("-gcflags=all=-d=checkptr")
           fi
           out="${RUNNER_TEMP}/go-test.out"
-          go test ${race_flag} -count=1 -timeout=60s -cover ./... | tee "$out"
+          go test "${extra_flags[@]}" -count=1 -timeout=60s -cover ./... | tee "$out"
           awk '
+            /\[no test files\]/ {
+              printf "FAIL: %s has no test files (fails >=80.0%% coverage floor)\n", $2 > "/dev/stderr"
+              fail = 1
+              next
+            }
             /coverage: [0-9.]+% of statements/ {
               pkg = $2
               for (i = 1; i <= NF; i++) {
@@ -179,6 +187,10 @@ jobs:
             subject="${line#* }"
             if [[ "$subject" =~ ^Merge\  ]]; then
               echo "OK (merge): $sha $subject"
+              continue
+            fi
+            if [[ "$subject" =~ ^Revert\ \" ]]; then
+              echo "OK (revert): $sha $subject"
               continue
             fi
             if [[ "$subject" =~ $pattern ]]; then

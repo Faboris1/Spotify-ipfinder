@@ -49,11 +49,17 @@ func (s *Service) preparePingRefresh(minAge time.Duration) ([]string, uint64, in
 	if minAge > 0 && !s.lastPingRefreshAt.IsZero() && s.d.Now().Sub(s.lastPingRefreshAt) < minAge {
 		return nil, 0, 0, false
 	}
+	seen := make(map[string]struct{}, len(s.snap.LastResults))
 	var ips []string
 	for _, entry := range s.snap.LastResults {
-		if entry.Working && entry.IP != "" {
-			ips = append(ips, entry.IP)
+		if !entry.Working || entry.IP == "" {
+			continue
 		}
+		if _, dup := seen[entry.IP]; dup {
+			continue
+		}
+		seen[entry.IP] = struct{}{}
+		ips = append(ips, entry.IP)
 	}
 	if len(ips) == 0 {
 		return nil, 0, 0, false
@@ -61,11 +67,24 @@ func (s *Service) preparePingRefresh(minAge time.Duration) ([]string, uint64, in
 	return ips, s.scanGen, max(1, s.cfg.Concurrency), true
 }
 
+func openSpotifyLightCheck() []domains.DomainCheck {
+	light := domains.LightCheckDomains()
+	for _, c := range light {
+		if c.Host == "open.spotify.com" {
+			return []domains.DomainCheck{c}
+		}
+	}
+	if len(light) > 0 {
+		return light[:1]
+	}
+	return nil
+}
+
 func (s *Service) measureWorkingPings(ctx context.Context, ips []string, concurrency int) map[string]time.Duration {
 	if pp, ok := s.d.Prober.(pingProber); ok {
 		return pp.MeasurePings(ctx, ips)
 	}
-	checks := domains.LightCheckDomains()[:1]
+	checks := openSpotifyLightCheck()
 	jobs := make(chan int, len(ips))
 	for i := range ips {
 		jobs <- i

@@ -20,6 +20,10 @@ func ProtectedExePath() string {
 	return ""
 }
 
+func isLockedFileErr(error) bool {
+	return false
+}
+
 func defaultRunner(_ context.Context, _ string, _ ...string) ([]byte, error) {
 	return nil, ErrUnsupported
 }

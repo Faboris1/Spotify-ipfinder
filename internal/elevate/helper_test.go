@@ -1,6 +1,7 @@
 package elevate
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -113,6 +114,11 @@ func TestReadJSONBounded_Errors(t *testing.T) {
 	if err := ReadJSONBounded(bad, 1024, &ElevatedResult{}); err == nil {
 		t.Error("expected decode error")
 	}
+	for _, unsafe := range []string{"", "   ", "relative.json", `\\srv\s\f.json`, `/\srv\s\f.json`, `\/srv\s\f.json`} {
+		if err := ReadJSONBounded(unsafe, 1024, &ElevatedResult{}); err == nil {
+			t.Errorf("ReadJSONBounded(%q) expected defense-in-depth rejection", unsafe)
+		}
+	}
 }
 
 func TestRunHelperWithResult_SuccessAndCleanup(t *testing.T) {
@@ -224,6 +230,40 @@ func TestRunHelperWithResult_FallbackAndErrors(t *testing.T) {
 	if _, statErr := os.Stat(timedOutJobDir); statErr != nil {
 		t.Fatalf("expected timed-out jobDir to be preserved, got %v", statErr)
 	}
+	// context.Canceled also preserves jobDir because child may still be running.
+	var canceledJobDir string
+	cancelDir := t.TempDir()
+	_, err = RunHelperWithResult(cancelDir, "can", func(args []string, _ time.Duration) (int, error) {
+		canceledJobDir = filepath.Dir(args[0])
+		return -1, context.Canceled
+	}, argsFn, ElevatedUpdateRequest{TargetExe: `C:\app\a.exe`}, time.Second)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, statErr := os.Stat(canceledJobDir); statErr != nil {
+		t.Fatalf("expected canceled jobDir to be preserved, got %v", statErr)
+	}
+	// Typed pointer and value requests inject result fields without losing fields.
+	for _, req := range []any{
+		&ElevatedApplyRequest{IP: "1.2.3.4"},
+		&ElevatedUpdateRequest{TargetExe: `C:\a.exe`},
+		&ElevatedActionRequest{FlushDNS: true},
+		ElevatedAutostartRequest{Lang: "en"},
+		&ElevatedAutostartRequest{Lang: "ru"},
+		(*ElevatedApplyRequest)(nil),
+		(*ElevatedUpdateRequest)(nil),
+		(*ElevatedActionRequest)(nil),
+		(*ElevatedAutostartRequest)(nil),
+		map[string]any(nil),
+	} {
+		out, err := injectResultFields(req, `C:\r.json`, "ipc.json")
+		if err != nil {
+			t.Fatalf("injectResultFields(%T): %v", req, err)
+		}
+		if out == nil {
+			t.Fatalf("injectResultFields(%T) returned nil", req)
+		}
+	}
 	// UAC cancelled.
 	if _, err := RunHelperWithResult("", "x", func([]string, time.Duration) (int, error) { return -1, ErrUACCancelled }, argsFn, map[string]any{}, time.Second); !errors.Is(err, ErrUACCancelled) {
 		t.Fatalf("expected ErrUACCancelled, got %v", err)
@@ -282,6 +322,9 @@ func TestValidateHelperResultPath(t *testing.T) {
 	}
 	if err := ValidateHelperResultPath(req, `\\server\share\apply-result.json`, "apply"); err == nil {
 		t.Error("expected UNC rejection")
+	}
+	if err := ValidateHelperResultPath(req, `/\server\share\apply-result.json`, "apply"); err == nil {
+		t.Error("expected mixed-slash UNC rejection")
 	}
 	if err := ValidateHelperResultPath(req, "apply-result.json", "apply"); err == nil {
 		t.Error("expected relative path rejection")

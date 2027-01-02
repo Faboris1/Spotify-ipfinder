@@ -39,8 +39,24 @@ func TestOtherPlatformStubs(t *testing.T) {
 	if err := ApplyProtectedSDDL("/tmp/ignored", "D:P"); err != nil {
 		t.Fatalf("ApplyProtectedSDDL = %v; want nil", err)
 	}
+	if err := ApplyProtectedSDDL("", "D:P"); err == nil {
+		t.Fatal("ApplyProtectedSDDL(empty) = nil; want error")
+	}
 	if err := CopyFileDACL("/tmp/src", "/tmp/dst"); err != nil {
 		t.Fatalf("CopyFileDACL = %v; want nil", err)
+	}
+	if err := CopyFileDACL("", "/tmp/dst"); err == nil {
+		t.Fatal("CopyFileDACL(empty src) = nil; want error")
+	}
+	if err := CopyFileDACL("/tmp/src", "a\x00b"); err == nil {
+		t.Fatal("CopyFileDACL(NUL dst) = nil; want error")
+	}
+	HideConsoleCmd(nil)
+	if got := EffectiveSystemDir(); got == "" {
+		t.Fatal("EffectiveSystemDir returned empty string")
+	}
+	if err := LaunchDetached("/bin/true", nil); !errors.Is(err, errUnsupportedPlatform) {
+		t.Fatalf("LaunchDetached = %v; want errUnsupportedPlatform", err)
 	}
 }
 

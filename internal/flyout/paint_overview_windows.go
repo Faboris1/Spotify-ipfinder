@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Faboris1/Spotify-ipfinder/internal/brand"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
@@ -93,13 +92,16 @@ func paintHeroMetaRow(gp *gpGraphics, s *State, card Rect) {
 	gp.drawText(admText, Rect{innerR - admW - 2, r3Y, admW + 2, 16}, FontSizeTimestamp, 400, admCol, gpStringAlignFar)
 	drawIconShield(gp, innerR-admW-4-5, r3Y+8, 12, admCol, s.Snap.IsAdmin)
 	rightStart := innerR - admW - 4 - 10
+	paintHeroCoversMeta(gp, s.Snap, r3Y, leftEnd, rightStart)
+}
 
+func paintHeroCoversMeta(gp *gpGraphics, snap Snapshot, r3Y, leftEnd, rightStart float32) {
 	covText, covIconCol, covTextCol := i18n.T("flyout.hero.covers_off"), ColorTextMuted, ColorTextMuted
 	covOK := false
 	switch {
-	case s.Snap.CoverFallbackIP != "":
+	case snap.CoverFallbackIP != "":
 		covText, covIconCol, covTextCol, covOK = i18n.T("flyout.hero.cover_fallback"), ColorBrandGreenHover, ColorBrandGreenHover, true
-	case s.Snap.HasCovers:
+	case snap.HasCovers:
 		covText, covIconCol, covTextCol, covOK = i18n.T("flyout.hero.covers_on"), ColorBrandGreen, ColorTextSecondary, true
 	}
 	covW := gp.measureTextWidth(covText, FontSizeTimestamp, 400)
@@ -113,11 +115,16 @@ func paintHeroMetaRow(gp *gpGraphics, s *State, card Rect) {
 	} else {
 		drawIconMinusCircle(gp, covX+6, r3Y+8, 12, covIconCol)
 	}
-	gp.drawText(covText, Rect{covX + 17, r3Y, min32(covW+4, rightStart-(covX+17)-6), 16}, FontSizeTimestamp, 400, covTextCol, gpStringAlignNear)
+	maxW := min32(covW+4, rightStart-(covX+17)-6)
+	if maxW < 0 {
+		maxW = 0
+	}
+	gp.drawText(covText, Rect{covX + 17, r3Y, maxW, 16}, FontSizeTimestamp, 400, covTextCol, gpStringAlignNear)
 }
 
 func paintSparkline(gp *gpGraphics, snap Snapshot, box Rect) {
-	pts := SparklinePoints(snap.PingHistory, box, MaxSparklineSamples)
+	gp.sparkPts = appendSparklinePoints(gp.sparkPts, snap.PingHistory, box, MaxSparklineSamples)
+	pts := gp.sparkPts
 	if len(pts) < 2 {
 		midY := box.Y + box.H/2
 		msg := i18n.T("flyout.hero.ping_empty")
@@ -134,25 +141,17 @@ func paintSparkline(gp *gpGraphics, snap Snapshot, box Rect) {
 		gp.drawText(msg, box, FontSizeTimestamp, 400, ColorTextMuted, gpStringAlignCenter)
 		return
 	}
-	segs := CatmullRomToCubic(pts)
+	gp.sparkSegs = appendCatmullRom(gp.sparkSegs, pts)
 	degraded := snap.State == "suspect" || snap.State == "offline" || snap.State == "error" || snap.LastPingMs > 200
-	strokeCol := ColorBrandGreen
-	topCol := ColorSparkGreenTop
-	botCol := ColorSparkGreenBottom
+	strokeCol, topCol, botCol := ColorBrandGreen, ColorSparkGreenTop, ColorSparkGreenBottom
 	if degraded {
-		strokeCol = ColorWarnAmber
-		topCol = ColorSparkAmberTop
-		botCol = ColorSparkAmberBottom
+		strokeCol, topCol, botCol = ColorWarnAmber, ColorSparkAmberTop, ColorSparkAmberBottom
 	}
-	gp.drawSparkline(pts, segs, box.Y+box.H, strokeCol, topCol, botCol)
+	gp.drawSparkline(pts, gp.sparkSegs, box.Y+box.H, strokeCol, topCol, botCol)
 	last := pts[len(pts)-1]
 	glowARGB := (uint32(0x48) << 24) | (strokeCol & 0x00FFFFFF)
 	gp.fillEllipse(last.X, last.Y, 5.5, 5.5, glowARGB)
 	gp.fillEllipse(last.X, last.Y, 2.8, 2.8, strokeCol)
-}
-
-func isUpdateBusy(state string) bool {
-	return state == "checking" || state == "downloading" || state == "verifying" || state == "installing" || state == "restarting"
 }
 
 func updateSubtitle(snap Snapshot) (string, uint32) {
@@ -169,8 +168,7 @@ func updateSubtitle(snap Snapshot) (string, uint32) {
 		return i18n.T("flyout.update.restarting"), ColorTextSecondary
 	case "error":
 		if msg := strings.TrimSpace(snap.UpdateError); msg != "" {
-			msg = strings.Join(strings.Fields(msg), " ")
-			return msg, ColorErrorRed
+			return strings.Join(strings.Fields(msg), " "), ColorErrorRed
 		}
 		return i18n.T("flyout.update.err"), ColorErrorRed
 	default:
@@ -240,10 +238,8 @@ func paintPendingCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 
 	card := shiftRect(lay.PendingCard, dx, 0)
 	gp.fillAndStrokeRoundRect(card, RadiusCard, ColorBgPendingTint, ColorPendingBorder, 1.0)
-
 	drawIconAlertTriangle(gp, card.X+23, card.Y+19, 14, ColorWarnAmber)
 	gp.drawText(i18n.T("flyout.pending.title"), Rect{card.X + 36, card.Y + 10, 202, 18}, FontSizeBody, 700, ColorWarnAmber, gpStringAlignNear)
-
 	var meta string
 	if s.Snap.PendingPingMs > 0 {
 		meta = i18n.Tf("flyout.pending.meta_ping", s.Snap.PendingIP, s.Snap.PendingPassed, s.Snap.PendingTotal, s.Snap.PendingPingMs)
@@ -259,14 +255,38 @@ func paintPendingCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	drawFocusIfFocused(gp, s, ControlPendingApply, btn, RadiusPendingPill, false)
 }
 
+func ctaPhaseLabel(phase CTAPhase) string {
+	switch phase {
+	case CTALoading:
+		return i18n.T("flyout.cta.scanning")
+	case CTASuccess:
+		return i18n.T("flyout.cta.success")
+	case CTAError:
+		return i18n.T("flyout.cta.error")
+	default:
+		return i18n.T("flyout.cta.scan")
+	}
+}
+
+func drawCTAPhaseIcon(gp *gpGraphics, s *State, cx, cy float32) {
+	switch s.Anim.CTAPhase {
+	case CTALoading:
+		drawIconEQ(gp, cx, cy, 14, ColorTextOnAccent, s.Anim.EQBars())
+	case CTASuccess:
+		drawIconCheckmark(gp, cx, cy, 16, ColorTextOnAccent, s.Anim.CheckmarkProgress())
+	case CTAError:
+		drawIconErrorCross(gp, cx, cy, 16, ColorTextOnAccent)
+	default:
+		drawIconScanRadar(gp, cx, cy, 16, ColorTextOnAccent)
+	}
+}
+
 func paintPrimaryCTA(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	shakeX := float32(s.Anim.ShakeOffsetX())
-	press := s.Anim.PressScale(ControlPrimaryCTA)
-	ctaScale := s.Anim.CTAScale.Current * press
+	ctaScale := s.Anim.CTAScale.Current * s.Anim.PressScale(ControlPrimaryCTA)
 	r := scaleRectCenter(shiftRect(lay.PrimaryCTA, dx+shakeX, 0), ctaScale)
 
-	hover := s.Anim.HoverAlpha(ControlPrimaryCTA)
-	bg := LerpARGB(ColorBrandGreen, ColorBrandGreenHover, hover)
+	bg := LerpARGB(ColorBrandGreen, ColorBrandGreenHover, s.Anim.HoverAlpha(ControlPrimaryCTA))
 	if s.Pressed == ControlPrimaryCTA && s.Anim.CTAPhase == CTAIdle {
 		bg = ColorBrandGreenPress
 	}
@@ -275,32 +295,10 @@ func paintPrimaryCTA(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	}
 	gp.fillRoundRect(r, RadiusCTA, bg)
 
-	var text string
-	switch s.Anim.CTAPhase {
-	case CTALoading:
-		text = i18n.T("flyout.cta.scanning")
-	case CTASuccess:
-		text = i18n.T("flyout.cta.success")
-	case CTAError:
-		text = i18n.T("flyout.cta.error")
-	default:
-		text = i18n.T("flyout.cta.scan")
-	}
+	text := ctaPhaseLabel(s.Anim.CTAPhase)
 	tw := gp.measureTextWidth(text, FontSizeCTA, 700)
-	total := 16 + 7 + tw
-	startX := r.X + (r.W-total)/2
-	iconCX := startX + 8
-	iconCY := r.Y + r.H/2
-	switch s.Anim.CTAPhase {
-	case CTALoading:
-		drawIconEQ(gp, iconCX, iconCY, 14, ColorTextOnAccent, s.Anim.EQBars())
-	case CTASuccess:
-		drawIconCheckmark(gp, iconCX, iconCY, 16, ColorTextOnAccent, s.Anim.CheckmarkProgress())
-	case CTAError:
-		drawIconErrorCross(gp, iconCX, iconCY, 16, ColorTextOnAccent)
-	default:
-		drawIconScanRadar(gp, iconCX, iconCY, 16, ColorTextOnAccent)
-	}
+	startX := r.X + (r.W-(16+7+tw))/2
+	drawCTAPhaseIcon(gp, s, startX+8, r.Y+r.H/2)
 	gp.drawText(text, Rect{startX + 23, r.Y, tw + 4, r.H}, FontSizeCTA, 700, ColorTextOnAccent, gpStringAlignNear)
 	drawFocusIfFocused(gp, s, ControlPrimaryCTA, r, RadiusCTA, true)
 }
@@ -311,16 +309,7 @@ func paintSecondaryButtons(gp *gpGraphics, s *State, lay Layout, dx float32) {
 }
 
 func quickCheckEQBars(t float64, reduced bool) [3]float64 {
-	if reduced {
-		return [3]float64{0.55, 0.90, 0.65}
-	}
-	freqs := [3]float64{1.6, 2.2, 1.8}
-	phases := [3]float64{0, 2.1, 4.2}
-	var out [3]float64
-	for i := 0; i < 3; i++ {
-		out[i] = 0.28 + 0.72*(0.5+0.5*math.Sin(2*math.Pi*freqs[i]*t+phases[i]))
-	}
-	return out
+	return eqBarsWithFreqs(t, reduced, quickEQFreqs)
 }
 
 func paintQuickCheckBtn(gp *gpGraphics, s *State, base Rect) {
@@ -329,9 +318,10 @@ func paintQuickCheckBtn(gp *gpGraphics, s *State, base Rect) {
 	hover := s.Anim.HoverAlpha(ControlQuickCheck)
 	mix := Clamp01(s.Anim.QuickMix.Current)
 	bg, border, borderW, fg, weight, label := quickCheckStyle(s, hover, mix)
-	gp.fillRoundRect(r, RadiusSecondaryPill, bg)
 	if border != 0 {
-		gp.strokeRoundRect(r, RadiusSecondaryPill, border, borderW)
+		gp.fillAndStrokeRoundRect(r, RadiusSecondaryPill, bg, border, borderW)
+	} else {
+		gp.fillRoundRect(r, RadiusSecondaryPill, bg)
 	}
 	startX, tw := centeredIconLabelX(gp, r, label, weight)
 	iconCX, iconCY := startX+7, r.Y+r.H/2
@@ -346,6 +336,9 @@ func paintQuickCheckBtn(gp *gpGraphics, s *State, base Rect) {
 		drawIconPulseBolt(gp, iconCX, iconCY, 14, fg)
 	}
 	maxW := min32(tw+4, r.X+r.W-(startX+20)-6)
+	if maxW < 0 {
+		maxW = 0
+	}
 	gp.drawText(label, Rect{startX + 20, r.Y, maxW, r.H}, FontSizeBody, weight, fg, gpStringAlignNear)
 	drawFocusIfFocused(gp, s, ControlQuickCheck, r, RadiusSecondaryPill, false)
 }
@@ -392,10 +385,23 @@ func paintSecondaryPill(gp *gpGraphics, s *State, id ControlID, base Rect, label
 func paintActivityCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	card := shiftRect(lay.ActivityCard, dx, 0)
 	gp.fillAndStrokeRoundRect(card, RadiusCard, ColorBgCard, ColorBorderSubtle, 1.0)
-
 	logBtn := shiftRect(lay.ActivityOpenLog, dx, 0)
 	gp.drawText(i18n.T("flyout.activity.header"), Rect{card.X + 12, logBtn.Y, 220, logBtn.H}, FontSizeSectionCap, 700, ColorTextMuted, gpStringAlignNear)
+	paintActivityOpenLogBtn(gp, s, logBtn)
 
+	events := s.Snap.Events
+	if len(events) == 0 {
+		emptyBox := Rect{card.X + 12, card.Y + 34, card.W - 24, card.H - 42}
+		gp.drawText(i18n.T("flyout.activity.empty"), emptyBox, FontSizeBody, 400, ColorTextMuted, gpStringAlignCenter)
+		return
+	}
+	for i := 0; i < lay.ActivityRowCount && i < len(events); i++ {
+		ev := events[len(events)-1-i]
+		paintActivityRow(gp, ev, shiftRect(lay.ActivityRows[i], dx, 0))
+	}
+}
+
+func paintActivityOpenLogBtn(gp *gpGraphics, s *State, logBtn Rect) {
 	hover := s.Anim.HoverAlpha(ControlOpenLog)
 	logCol := LerpARGB(ColorTextSecondary, ColorTextPrimary, hover)
 	logLabel := i18n.T("flyout.activity.open_log")
@@ -421,28 +427,11 @@ func paintActivityCard(gp *gpGraphics, s *State, lay Layout, dx float32) {
 	gp.drawText(logLabel, Rect{startX, pill.Y, tw + 4, pill.H}, FontSizeTimestamp, 600, logCol, gpStringAlignNear)
 	drawIconExternalArrow(gp, startX+tw+arrowGap+arrowVis/2, pill.Y+pill.H/2, arrowSize, logCol)
 	drawFocusIfFocused(gp, s, ControlOpenLog, pill, RadiusInner, false)
-
-	events := s.Snap.Events
-	if len(events) == 0 {
-		emptyBox := Rect{card.X + 12, card.Y + 34, card.W - 24, card.H - 42}
-		gp.drawText(i18n.T("flyout.activity.empty"), emptyBox, FontSizeBody, 400, ColorTextMuted, gpStringAlignCenter)
-		return
-	}
-	start := 0
-	if len(events) > lay.ActivityRowCount {
-		start = len(events) - lay.ActivityRowCount
-	}
-	for i := 0; i < lay.ActivityRowCount && start+i < len(events); i++ {
-		ev := events[len(events)-1-i]
-		row := shiftRect(lay.ActivityRows[i], dx, 0)
-		paintActivityRow(gp, ev, row)
-	}
 }
 
 func paintActivityRow(gp *gpGraphics, ev EventItem, row Rect) {
 	msgCol := ColorTextSecondary
-	lvl := strings.ToLower(ev.Level)
-	switch lvl {
+	switch strings.ToLower(ev.Level) {
 	case "warn", "warning":
 		msgCol = ColorWarnAmber
 		drawIconAlertTriangle(gp, row.X+6, row.Y+row.H/2, 12, ColorWarnAmber)
@@ -452,181 +441,14 @@ func paintActivityRow(gp *gpGraphics, ev EventItem, row Rect) {
 	default:
 		drawIconCheckCircle(gp, row.X+6, row.Y+row.H/2, 12, ColorBrandGreen)
 	}
-	gp.drawText(ev.Message, Rect{row.X + 18, row.Y, row.W - 60, row.H}, FontSizeBody, 400, msgCol, gpStringAlignNear)
+	msgW := row.W - 60
+	if msgW < 0 {
+		msgW = 0
+	}
+	gp.drawText(ev.Message, Rect{row.X + 18, row.Y, msgW, row.H}, FontSizeBody, 400, msgCol, gpStringAlignNear)
 	ts := ""
 	if !ev.At.IsZero() {
 		ts = ev.At.Format("15:04")
 	}
 	gp.drawText(ts, Rect{row.X + row.W - 40, row.Y, 40, row.H}, FontSizeTimestamp, 400, ColorTextMuted, gpStringAlignFar)
-}
-
-func paintServersTab(gp *gpGraphics, s *State, lay Layout, dx float32) {
-	hdr := shiftRect(lay.ServersHeader, dx, 0)
-	count := len(lay.ServersRows)
-	if s.Snap.State == "scanning" {
-		drawIconEQ(gp, hdr.X+8, hdr.Y+hdr.H/2, 12, ColorBrandGreenHover, s.Anim.EQBars())
-		gp.drawText(i18n.T("flyout.status.scanning"), Rect{hdr.X + 20, hdr.Y, 180, hdr.H}, FontSizeSectionCap, 700, ColorBrandGreenHover, gpStringAlignNear)
-	} else {
-		gp.drawText(i18n.Tf("flyout.servers.header", count), Rect{hdr.X, hdr.Y, 200, hdr.H}, FontSizeSectionCap, 700, ColorTextMuted, gpStringAlignNear)
-	}
-	colW := hdr.W - 200
-	if count > 0 {
-		colW = hdr.W - 200 - 22
-	}
-	gp.drawText(i18n.T("flyout.servers.columns"), Rect{hdr.X + 200, hdr.Y, colW, hdr.H}, FontSizeTimestamp, 400, ColorTextMuted, gpStringAlignFar)
-
-	if count == 0 {
-		paintServersEmpty(gp, s, lay, dx)
-		return
-	}
-	paintServersRescanBtn(gp, s, shiftRect(lay.ServersRescanBtn, dx, 0))
-
-	vp := shiftRect(lay.ServersViewport, dx, 0)
-	gp.setClipRect(vp)
-	prevAlpha := gp.alphaMul
-	for _, row := range lay.ServersRows {
-		if row.Visual.Y+row.Visual.H <= ServerListTop || row.Visual.Y >= ServerListBottom {
-			continue
-		}
-		stagA := s.Anim.RowStaggerAlpha(row.Index)
-		stagDY := float32(s.Anim.RowStaggerDY(row.Index))
-		gp.alphaMul = prevAlpha * stagA
-		paintServerRow(gp, s, row, dx, stagDY)
-	}
-	gp.alphaMul = prevAlpha
-	if lay.MaxScrollY > 0 {
-		if s.ScrollY > 0.5 {
-			gp.fillRectGradV(Rect{vp.X, vp.Y, vp.W, 12}, ColorBgCanvas, 0x00121212)
-		}
-		if s.ScrollY < lay.MaxScrollY-0.5 {
-			gp.fillRectGradV(Rect{vp.X, vp.Y + vp.H - 20, vp.W, 20}, 0x00121212, ColorBgCanvas)
-		}
-	}
-	gp.resetClip()
-
-	if lay.ScrollbarVisible {
-		thumb := shiftRect(lay.ScrollbarThumb, dx, 0)
-		gp.fillRoundRect(thumb, RadiusScrollbar, ColorBorderControl)
-	}
-}
-
-func paintServersRescanBtn(gp *gpGraphics, s *State, base Rect) {
-	r := scaleRectCenter(base, s.Anim.PressScale(ControlServersRescan))
-	hover := s.Anim.HoverAlpha(ControlServersRescan)
-	cx, cy := r.X+r.W/2, r.Y+r.H/2
-	if s.Snap.State == "scanning" {
-		drawIconEQ(gp, cx, cy, 12, ColorBrandGreenHover, s.Anim.EQBars())
-	} else {
-		fg := LerpARGB(ColorTextSecondary, ColorTextPrimary, hover)
-		drawIconRefresh(gp, cx, cy, 12, fg)
-	}
-	drawFocusIfFocused(gp, s, ControlServersRescan, r, RadiusHeaderPill, false)
-}
-
-func paintServersEmpty(gp *gpGraphics, s *State, lay Layout, dx float32) {
-	cx := LogicalWidth/2 + dx
-	cta := scaleRectCenter(shiftRect(lay.ServersEmptyCTA, dx, 0), s.Anim.PressScale(ControlServersEmptyCTA))
-	if s.Snap.State == "scanning" {
-		drawIconSignalScanning(gp, cx, 214, 48, s.Anim.EQTime, s.Anim.ReducedMotion)
-		gp.drawText(i18n.T("flyout.servers.scanning_title"), Rect{32 + dx, 252, 336, 22}, FontSizeBrandTitle, 700, ColorTextPrimary, gpStringAlignCenter)
-		gp.drawTextWrap(i18n.T("flyout.servers.scanning_hint"), Rect{48 + dx, 278, 304, 44}, FontSizeBody, 400, ColorTextSecondary, gpStringAlignCenter)
-		gp.fillRoundRect(cta, RadiusEmptyCTA, ColorBgActiveTint)
-		gp.strokeRoundRect(cta, RadiusEmptyCTA, ColorUpdateBorder, 1.0)
-		label := i18n.T("flyout.cta.scanning")
-		tw := gp.measureTextWidth(label, FontSizeCTA, 700)
-		startX := cta.X + (cta.W-(14+7+tw))/2
-		drawIconEQ(gp, startX+7, cta.Y+cta.H/2, 14, ColorBrandGreenHover, s.Anim.EQBars())
-		gp.drawText(label, Rect{startX + 21, cta.Y, tw + 4, cta.H}, FontSizeCTA, 700, ColorBrandGreenHover, gpStringAlignNear)
-		drawFocusIfFocused(gp, s, ControlServersEmptyCTA, cta, RadiusEmptyCTA, false)
-		return
-	}
-	drawIconSignalEmpty(gp, cx, 214, 48, ColorTextMuted)
-	gp.drawText(i18n.T("flyout.servers.empty_title"), Rect{32 + dx, 252, 336, 22}, FontSizeBrandTitle, 700, ColorTextPrimary, gpStringAlignCenter)
-	gp.drawTextWrap(i18n.T("flyout.servers.empty_hint"), Rect{48 + dx, 278, 304, 44}, FontSizeBody, 400, ColorTextSecondary, gpStringAlignCenter)
-
-	bg := LerpARGB(ColorBrandGreen, ColorBrandGreenHover, s.Anim.HoverAlpha(ControlServersEmptyCTA))
-	gp.fillRoundRect(cta, RadiusEmptyCTA, bg)
-	gp.drawText(i18n.T("flyout.servers.empty_cta"), cta, FontSizeCTA, 700, ColorTextOnAccent, gpStringAlignCenter)
-	drawFocusIfFocused(gp, s, ControlServersEmptyCTA, cta, RadiusEmptyCTA, true)
-}
-
-func paintServerRow(gp *gpGraphics, s *State, row ServerRowLayout, dx, dy float32) {
-	id := ControlServerRowBase + ControlID(row.Index)
-	vis := shiftRect(row.Visual, dx, dy)
-	hover := s.Anim.HoverAlpha(id)
-	isActive := row.Server.Active
-	bg := ColorBgCanvas
-	if isActive {
-		bg = LerpARGB(ColorBgActiveTint, 0xFF213A2B, hover)
-	} else if hover > 0.01 {
-		bg = LerpARGB(ColorBgCanvas, ColorBgElevated, hover)
-	}
-	if bg != ColorBgCanvas {
-		gp.fillRoundRect(vis, RadiusInner, bg)
-	}
-	if isActive {
-		gp.fillRoundRect(Rect{vis.X, vis.Y + 8, 3, vis.H - 16}, RadiusIndicator, ColorBrandGreen)
-	}
-	paintServerRowLead(gp, s, row, shiftRect(row.ColIndex, dx, dy), hover)
-	paintServerRowMetrics(gp, row, dx, dy, hover)
-	drawFocusIfFocused(gp, s, id, vis.Inset(3, 3), RadiusInner, false)
-}
-
-func paintServerRowLead(gp *gpGraphics, s *State, row ServerRowLayout, c1 Rect, hover float64) {
-	cx, cy := c1.X+c1.W/2, c1.Y+c1.H/2
-	switch {
-	case row.Server.Active && s.Snap.State == "scanning":
-		drawIconEQ(gp, c1.X+19.5, cy, 14, ColorBrandGreenHover, s.Anim.EQBars())
-	case row.Server.Active:
-		drawIconStatusEmblem(gp, Rect{c1.X + 10.5, cy - 9, 18, 18}, brand.StatusOK)
-	case hover > 0.45:
-		drawIconPlayTriangle(gp, cx, cy, 12, ColorTextPrimary)
-	case row.Index == 0:
-		drawIconCrownStar(gp, cx, cy, 14, ColorBrandGreenHover)
-	default:
-		rankCol := ColorTextMuted
-		if hover > 0.1 {
-			rankCol = ColorTextMutedElev
-		}
-		gp.drawText(fmt.Sprintf("%d", row.Index+1), c1, FontSizeBody, 600, rankCol, gpStringAlignCenter)
-	}
-}
-
-func paintServerRowMetrics(gp *gpGraphics, row ServerRowLayout, dx, dy float32, hover float64) {
-	c2 := shiftRect(row.ColInfo, dx, dy)
-	ipCol := ColorTextPrimary
-	if row.Server.Active {
-		ipCol = ColorBrandGreenHover
-	}
-	gp.drawText(row.Server.IP, Rect{c2.X, c2.Y + 5, c2.W, 18}, FontSizeRowPrimary, 600, ipCol, gpStringAlignNear)
-	subCol := ColorTextMuted
-	if row.Server.Active && hover > 0.1 {
-		subCol = ColorTextSecondary
-	} else if row.Server.Active || hover > 0.25 {
-		subCol = ColorTextMutedElev
-	}
-	gp.drawText(buildServerSubtitle(row.Index, row.Server), Rect{c2.X, c2.Y + 24, c2.W, 16}, FontSizeTimestamp, 400, subCol, gpStringAlignNear)
-	c3 := shiftRect(row.ColDomains, dx, dy)
-	gp.drawText(fmt.Sprintf("%d/%d", row.Server.Passed, row.Server.Total), c3, FontSizeBody, 600, ColorTextSecondary, gpStringAlignFar)
-	c4 := shiftRect(row.ColPing, dx, dy)
-	if row.Server.PingMs > 0 {
-		gp.drawText(i18n.Tf("flyout.hero.ping_ms", row.Server.PingMs), Rect{c4.X, c4.Y, c4.W - 8, c4.H}, FontSizeBody, 600, PingColor(row.Server.PingMs), gpStringAlignFar)
-	} else {
-		gp.drawText("—", Rect{c4.X, c4.Y, c4.W - 8, c4.H}, FontSizeBody, 600, ColorTextMuted, gpStringAlignFar)
-	}
-}
-
-func buildServerSubtitle(idx int, srv ServerItem) string {
-	parts := make([]string, 0, 2)
-	if srv.Active {
-		parts = append(parts, i18n.T("flyout.servers.badge_active"))
-	} else if idx == 0 {
-		parts = append(parts, i18n.T("flyout.servers.badge_best"))
-	}
-	if srv.HasCovers {
-		parts = append(parts, i18n.T("flyout.hero.covers_on"))
-	} else {
-		parts = append(parts, i18n.T("flyout.hero.covers_off"))
-	}
-	return strings.Join(parts, " · ")
 }

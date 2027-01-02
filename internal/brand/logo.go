@@ -30,20 +30,33 @@ type statusPalette struct {
 }
 
 var (
-	waveOrigin = vec2{-0.35, 0.37}
-	waveRadii  = [3]float64{0.425, 0.695, 0.965}
-	wavePeakW  = [3]float64{0.084, 0.086, 0.088}
-	waveTipW   = [3]float64{0.064, 0.066, 0.068}
-	whiteLin   = hexLin(0xFFFFFF, 1)
+	waveOrigin  = vec2{-0.35, 0.37}
+	waveRadii   = [3]float64{0.425, 0.695, 0.965}
+	wavePeakW   = [3]float64{0.084, 0.086, 0.088}
+	waveTipW    = [3]float64{0.064, 0.066, 0.068}
+	waveEPPlus  [3]vec2
+	waveEPMinus [3]vec2
+	whiteLin    = hexLin(0xFFFFFF, 1)
 )
 
 const (
-	discOuterR   = 0.91
-	waveMidAng   = -math.Pi / 4.0
-	waveHalfSpan = 0.635 // ~73 deg total sweep
-	waveDotR     = 0.172
-	waveCoreR    = 0.072
+	discOuterR    = 0.91
+	waveMidAng    = -math.Pi / 4.0
+	waveHalfSpan  = 0.635 // ~73 deg total sweep
+	waveDotR      = 0.172
+	waveCoreR     = 0.072
+	maxRenderSize = 4096
 )
+
+func init() {
+	cp, sp := math.Cos(waveMidAng+waveHalfSpan), math.Sin(waveMidAng+waveHalfSpan)
+	cm, sm := math.Cos(waveMidAng-waveHalfSpan), math.Sin(waveMidAng-waveHalfSpan)
+	for i := 0; i < 3; i++ {
+		r := waveRadii[i]
+		waveEPPlus[i] = vec2{waveOrigin.x + r*cp, waveOrigin.y + r*sp}
+		waveEPMinus[i] = vec2{waveOrigin.x + r*cm, waveOrigin.y + r*sm}
+	}
+}
 
 var statusPalettes = [5]statusPalette{
 	StatusOK: {
@@ -105,19 +118,63 @@ func paletteForStatus(status Status) statusPalette {
 	return statusPalettes[status]
 }
 
-// renderPremulBGRA renders the Variant 1 Refined Signal Disc into dst as packed
-// little-endian 0xAARRGGBB (B, G, R, A byte order in memory) premultiplied sRGB.
-// When scanPhase < 0, the static icon is rendered.
-func renderPremulBGRA(dst []uint32, size int, status Status, scanPhase float64) {
-	if size <= 0 || len(dst) < size*size {
-		return
+type scanWeights struct {
+	active bool
+	wave   [3]float64
+	core   float64
+}
+
+func makeScanWeights(scanPhase float64) scanWeights {
+	if !(scanPhase >= 0) || math.IsInf(scanPhase, 0) {
+		return scanWeights{}
 	}
-	pal := paletteForStatus(status)
+	phase := scanPhase - math.Floor(scanPhase)
+	var w scanWeights
+	w.active = true
+	for i := 0; i < 3; i++ {
+		w.wave[i] = 0.5 + 0.5*math.Cos(2.0*math.Pi*(phase-float64(i)/3.0))
+	}
+	w.core = 0.5 + 0.5*math.Cos(2.0*math.Pi*phase)
+	return w
+}
+
+type renderConfig struct {
+	size      int
+	pal       statusPalette
+	sw        scanWeights
+	aa        float64
+	invSize   float64
+	maxDistSq float64
+}
+
+func newRenderConfig(size int, status Status, scanPhase float64) renderConfig {
 	aa := 0.28 / float64(size)
-	for py := 0; py < size; py++ {
-		row := py * size
-		for px := 0; px < size; px++ {
-			dst[row+px] = packPremulBGRA(samplePixel4x4(px, py, size, aa, pal, scanPhase))
+	invSize := 2.0 / float64(size)
+	maxDist := discOuterR + aa + 0.5*math.Sqrt2*invSize
+	return renderConfig{
+		size:      size,
+		pal:       paletteForStatus(status),
+		sw:        makeScanWeights(scanPhase),
+		aa:        aa,
+		invSize:   invSize,
+		maxDistSq: maxDist * maxDist,
+	}
+}
+
+func (rc renderConfig) samplePixel(px, py int) linColor {
+	cx := (float64(px)+0.5)*rc.invSize - 1.0
+	cy := (float64(py)+0.5)*rc.invSize - 1.0
+	if cx*cx+cy*cy > rc.maxDistSq {
+		return linColor{}
+	}
+	return samplePixel4x4(px, py, rc)
+}
+
+func (rc renderConfig) renderRows(emit func(idx int, acc linColor)) {
+	for py := 0; py < rc.size; py++ {
+		row := py * rc.size
+		for px := 0; px < rc.size; px++ {
+			emit(row+px, rc.samplePixel(px, py))
 		}
 	}
 }
@@ -127,52 +184,46 @@ func renderPremulBGRA(dst []uint32, size int, status Status, scanPhase float64) 
 // sRGB, matching Win32 CreateIconIndirect / DrawIconEx expectations for 32bpp icons.
 // When scanPhase < 0, the static icon is rendered.
 func RenderStraightBGRA(dst []uint32, size int, status Status, scanPhase float64) {
-	if size <= 0 || len(dst) < size*size {
+	if size <= 0 || size > maxRenderSize || len(dst) < size*size {
 		return
 	}
-	pal := paletteForStatus(status)
-	aa := 0.28 / float64(size)
-	for py := 0; py < size; py++ {
-		row := py * size
-		for px := 0; px < size; px++ {
-			dst[row+px] = packStraightBGRA(samplePixel4x4(px, py, size, aa, pal, scanPhase))
-		}
-	}
+	rc := newRenderConfig(size, status, scanPhase)
+	rc.renderRows(func(idx int, acc linColor) {
+		dst[idx] = packStraightBGRA(acc)
+	})
 }
 
 // RenderPremulBGRABytes renders the icon into a newly allocated size*size*4 byte
 // buffer in B, G, R, A premultiplied sRGB order.
 func RenderPremulBGRABytes(size int, status Status, scanPhase float64) []byte {
-	if size <= 0 {
+	if size <= 0 || size > maxRenderSize {
 		return nil
 	}
-	pal := paletteForStatus(status)
-	aa := 0.28 / float64(size)
+	rc := newRenderConfig(size, status, scanPhase)
 	out := make([]byte, size*size*4)
-	for py := 0; py < size; py++ {
-		row := py * size * 4
-		for px := 0; px < size; px++ {
-			v := packPremulBGRA(samplePixel4x4(px, py, size, aa, pal, scanPhase))
-			j := row + px*4
-			out[j] = byte(v)
-			out[j+1] = byte(v >> 8)
-			out[j+2] = byte(v >> 16)
-			out[j+3] = byte(v >> 24)
+	rc.renderRows(func(idx int, acc linColor) {
+		if acc.a <= 1e-6 {
+			return
 		}
-	}
+		v := packPremulBGRA(acc)
+		j := idx * 4
+		out[j] = byte(v)
+		out[j+1] = byte(v >> 8)
+		out[j+2] = byte(v >> 16)
+		out[j+3] = byte(v >> 24)
+	})
 	return out
 }
 
-func samplePixel4x4(px, py, size int, aa float64, pal statusPalette, scanPhase float64) linColor {
+func samplePixel4x4(px, py int, rc renderConfig) linColor {
 	const ss = 4
 	const invN = 1.0 / float64(ss*ss)
 	var acc linColor
-	invSize := 2.0 / float64(size)
 	for sy := 0; sy < ss; sy++ {
-		ny := (float64(py)+(float64(sy)+0.5)/float64(ss))*invSize - 1.0
+		ny := (float64(py)+(float64(sy)+0.5)/float64(ss))*rc.invSize - 1.0
 		for sx := 0; sx < ss; sx++ {
-			nx := (float64(px)+(float64(sx)+0.5)/float64(ss))*invSize - 1.0
-			s := shadeRefinedSignalDisc(nx, ny, aa, pal, scanPhase)
+			nx := (float64(px)+(float64(sx)+0.5)/float64(ss))*rc.invSize - 1.0
+			s := shadeRefinedSignalDisc(nx, ny, rc.aa, rc.pal, rc.sw)
 			acc.r += s.r
 			acc.g += s.g
 			acc.b += s.b
@@ -220,14 +271,14 @@ func minU32(a, b uint32) uint32 {
 	return b
 }
 
-func shadeRefinedSignalDisc(x, y, aa float64, pal statusPalette, scanPhase float64) linColor {
-	dist := math.Hypot(x, y)
+func shadeRefinedSignalDisc(x, y, aa float64, pal statusPalette, sw scanWeights) linColor {
+	dist := math.Sqrt(x*x + y*y)
 	outerCov := sdfCov(dist-discOuterR, aa)
 	if outerCov <= 0 {
 		return linColor{}
 	}
 	bg := shadeDiscBase(x, y, dist, aa, pal)
-	bg = shadeWavesAndCore(bg, vec2{x, y}, aa, pal, scanPhase)
+	bg = shadeWavesAndCore(bg, vec2{x, y}, aa, pal, sw)
 	bg.r *= outerCov
 	bg.g *= outerCov
 	bg.b *= outerCov
@@ -244,8 +295,8 @@ func shadeDiscBase(x, y, dist, aa float64, pal statusPalette) linColor {
 		bg = lerpLin(pal.cMid, pal.cBotRight, (dt-0.48)/0.52)
 	}
 
-	hlR := math.Hypot(x+0.34, y+0.44)
-	bg = over(bg, linColor{r: 1, g: 1, b: 1, a: math.Exp(-hlR*hlR*2.8) * 0.22}, 1.0)
+	hlX, hlY := x+0.34, y+0.44
+	bg = over(bg, linColor{r: 1, g: 1, b: 1, a: math.Exp(-(hlX*hlX+hlY*hlY)*2.8) * 0.22}, 1.0)
 
 	if y < 0.08 {
 		topFactor := clamp01((-y + 0.08) / discOuterR)
@@ -263,27 +314,48 @@ func shadeDiscBase(x, y, dist, aa float64, pal statusPalette) linColor {
 	return over(bg, linColor{r: pal.cBevel.r, g: pal.cBevel.g, b: pal.cBevel.b, a: edgeLine}, 1.0)
 }
 
-func waveDistances(p vec2) (dDot float64, arcs [3]float64, dMin float64) {
-	dDot = p.sub(waveOrigin).len() - waveDotR
+func wrapWaveAngle(v vec2) float64 {
+	dAng := math.Atan2(v.y, v.x) - waveMidAng
+	if dAng > math.Pi {
+		dAng -= 2.0 * math.Pi
+	} else if dAng < -math.Pi {
+		dAng += 2.0 * math.Pi
+	}
+	return dAng
+}
+
+func waveDistances(p vec2) (vLen, dDot float64, arcs [3]float64, dMin float64) {
+	v := p.sub(waveOrigin)
+	vLen = v.len()
+	dAng := wrapWaveAngle(v)
+	dDot = vLen - waveDotR
 	dMin = dDot
 	for i := 0; i < 3; i++ {
-		da := sdTaperedArc(p, waveOrigin, waveRadii[i], waveMidAng, waveHalfSpan, wavePeakW[i], waveTipW[i])
+		da := sdTaperedArc(p, vLen, dAng, waveRadii[i], waveHalfSpan, wavePeakW[i], waveTipW[i], waveEPPlus[i], waveEPMinus[i])
 		arcs[i] = da
 		if da < dMin {
 			dMin = da
 		}
 	}
-	return dDot, arcs, dMin
+	return vLen, dDot, arcs, dMin
 }
 
 func waveMinDist(p vec2) float64 {
-	_, _, d := waveDistances(p)
-	return d
+	v := p.sub(waveOrigin)
+	vLen := v.len()
+	dAng := wrapWaveAngle(v)
+	dMin := vLen - waveDotR
+	for i := 0; i < 3; i++ {
+		if da := sdTaperedArc(p, vLen, dAng, waveRadii[i], waveHalfSpan, wavePeakW[i], waveTipW[i], waveEPPlus[i], waveEPMinus[i]); da < dMin {
+			dMin = da
+		}
+	}
+	return dMin
 }
 
-func shadeWavesAndCore(bg linColor, p vec2, aa float64, pal statusPalette, scanPhase float64) linColor {
-	dDot, arcs, dWaves := waveDistances(p)
-	if dWaves > -0.02 {
+func shadeWavesAndCore(bg linColor, p vec2, aa float64, pal statusPalette, sw scanWeights) linColor {
+	dOrigin, dDot, arcs, dWaves := waveDistances(p)
+	if dWaves > -0.02 && dWaves < 0.045 {
 		if dLip := waveMinDist(vec2{p.x, p.y - 0.022}); dLip < 0.02 {
 			bg = over(bg, linColor{r: 1, g: 1, b: 1, a: sdfCov(dLip, aa) * 0.24}, 1.0)
 		}
@@ -295,40 +367,32 @@ func shadeWavesAndCore(bg linColor, p vec2, aa float64, pal statusPalette, scanP
 		bg = over(bg, obs, dc)
 	}
 
-	hasScan := scanPhase >= 0
-	var phase float64
-	if hasScan {
-		phase = scanPhase - math.Floor(scanPhase)
-	}
 	for i := 0; i < 3; i++ {
 		cov := sdfCov(arcs[i], aa)
 		if cov <= 0 {
 			continue
 		}
 		waveCol := obs
-		if hasScan {
-			mix := 0.5 + 0.5*math.Cos(2.0*math.Pi*(phase-float64(i)/3.0))
-			waveCol = lerpLin(pal.glyphDark, pal.cTopLeft, mix*0.38)
+		if sw.active {
+			waveCol = lerpLin(pal.glyphDark, pal.cTopLeft, sw.wave[i]*0.38)
 			waveCol.a = 1.0
 		}
 		bg = over(bg, waveCol, cov)
 	}
 
-	return shadeOriginCore(bg, p, aa, pal, hasScan, phase)
+	return shadeOriginCore(bg, dOrigin, aa, pal, sw)
 }
 
-func shadeOriginCore(bg linColor, p vec2, aa float64, pal statusPalette, hasScan bool, phase float64) linColor {
-	dOrigin := p.sub(waveOrigin).len()
+func shadeOriginCore(bg linColor, dOrigin, aa float64, pal statusPalette, sw scanWeights) linColor {
 	cc := sdfCov(dOrigin-waveCoreR, aa)
 	if cc <= 0 {
 		return bg
 	}
 	cr := clamp01(dOrigin / waveCoreR)
 	coreCol := lerpLin(pal.hiLight, pal.bright, cr*0.75)
-	if hasScan {
-		pulse := 0.5 + 0.5*math.Cos(2.0*math.Pi*phase)
+	if sw.active {
 		scanCore := lerpLin(whiteLin, pal.hiLight, cr*0.65)
-		coreCol = lerpLin(coreCol, scanCore, pulse*0.85)
+		coreCol = lerpLin(coreCol, scanCore, sw.core*0.85)
 	}
 	coreCol.a = 1.0
 	return over(bg, coreCol, cc)

@@ -22,15 +22,6 @@ func writeTempExe(t *testing.T, name string) string {
 	return p
 }
 
-func TestBuildTaskCommand(t *testing.T) {
-	t.Parallel()
-	got := BuildTaskCommand(` C:\Program Files\Spotify-ipfinder\app.exe `)
-	want := `"C:\Program Files\Spotify-ipfinder\app.exe" --tray --silent`
-	if got != want {
-		t.Fatalf("BuildTaskCommand = %q; want %q", got, want)
-	}
-}
-
 func TestResolveSystemDir(t *testing.T) {
 	t.Parallel()
 	if got := winutil.ResolveSystemDir(func() (string, error) { return `E:\Win\System32`, nil }, `D:\Other`); got != `E:\Win\System32` {
@@ -60,6 +51,8 @@ func TestValidateExePath(t *testing.T) {
 		`%APPDATA%\app.exe`,
 		"C:\\bad\x01\\app.exe",
 		`\\server\share\app.exe`,
+		`/\server\share\app.exe`,
+		`\/server\share\app.exe`,
 		`relative\app.exe`,
 		notExe,
 		dirExe,
@@ -146,6 +139,110 @@ func TestBuildTaskXML_ValidationAndEscaping(t *testing.T) {
 	}
 	if _, err := buildTaskXML(exe, "", testSID); err == nil {
 		t.Error("expected empty workingDir rejection")
+	}
+	if _, err := buildTaskXML("C:\\bad\x01\\app.exe", dir, testSID); err == nil {
+		t.Error("expected control char exe rejection")
+	}
+	if _, err := buildTaskXML(exe, "C:\\bad\x07dir", testSID); err == nil {
+		t.Error("expected control char workingDir rejection")
+	}
+}
+
+func TestTaskXMLTempDir_FailsClosed(t *testing.T) {
+	t.Parallel()
+	missing := filepath.Join(t.TempDir(), "does-not-exist", "Spotify-ipfinder.exe")
+	if _, err := taskXMLTempDir(missing); err == nil {
+		t.Fatal("taskXMLTempDir must fail closed when directory does not exist")
+	}
+	fileTarget := writeTempExe(t, "notadir.exe")
+	if _, err := taskXMLTempDir(filepath.Join(fileTarget, "Spotify-ipfinder.exe")); err == nil {
+		t.Fatal("taskXMLTempDir must fail closed when parent is not a directory")
+	}
+	valid := filepath.Join(t.TempDir(), "Spotify-ipfinder.exe")
+	if got, err := taskXMLTempDir(valid); err != nil || got != filepath.Dir(valid) {
+		t.Fatalf("taskXMLTempDir(valid) = (%q, %v)", got, err)
+	}
+}
+
+func TestReplaceExeWithOldFallback_AndLockedDelete(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "app.exe")
+	tmp := filepath.Join(dir, ".autostart-new.tmp")
+	if err := os.WriteFile(dst, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmp, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origRename := renameFile
+	origLockedCheck := lockedFileCheck
+	t.Cleanup(func() {
+		renameFile = origRename
+		lockedFileCheck = origLockedCheck
+	})
+
+	// Non-locked error passes straight through.
+	if err := replaceExeWithOldFallback(tmp, dst); err != nil {
+		t.Fatalf("direct replace failed: %v", err)
+	}
+	if got, _ := os.ReadFile(dst); string(got) != "new" {
+		t.Fatalf("dst = %q; want new", got)
+	}
+	lockErr := lockedTestErr()
+	if !isLockedFileErr(lockErr) {
+		lockErr = errors.New("simulated locked file")
+		lockedFileCheck = func(err error) bool { return errors.Is(err, lockErr) }
+	}
+	if err := os.WriteFile(tmp, []byte("v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst+".old", []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first := true
+	renameFile = func(oldp, newp string) error {
+		if first && oldp == tmp && newp == dst {
+			first = false
+			return lockErr
+		}
+		return os.Rename(oldp, newp)
+	}
+	if err := replaceExeWithOldFallback(tmp, dst); err != nil {
+		t.Fatalf("fallback replace failed: %v", err)
+	}
+	if got, _ := os.ReadFile(dst); string(got) != "v2" {
+		t.Fatalf("dst = %q; want v2", got)
+	}
+	if got, _ := os.ReadFile(dst + ".old"); string(got) != "new" {
+		t.Fatalf("dst.old = %q; want new", got)
+	}
+
+	// Rollback path when installing tmp after moving dst to dst.old fails.
+	if err := os.WriteFile(tmp, []byte("v3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	renameFile = func(oldp, newp string) error {
+		if oldp == tmp && newp == dst {
+			return lockErr
+		}
+		return os.Rename(oldp, newp)
+	}
+	if err := replaceExeWithOldFallback(tmp, dst); err == nil || !strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("expected rollback error, got %v", err)
+	}
+	if got, _ := os.ReadFile(dst); string(got) != "v2" {
+		t.Fatalf("dst after rollback = %q; want v2", got)
+	}
+
+	// Exercise removeOrDeferLockedTarget error and normal paths.
+	if err := removeOrDeferLockedTarget(dir); err == nil {
+		t.Fatal("expected error removing directory target")
+	}
+	if err := removeOrDeferLockedTarget(filepath.Join(dir, "absent.exe")); err != nil {
+		t.Fatalf("expected nil removing absent target, got %v", err)
+	}
+	if err := removeOrDeferLockedTarget(dst); err != nil {
+		t.Fatalf("expected nil removing regular target, got %v", err)
 	}
 }
 
@@ -459,5 +556,34 @@ func TestManager_CreateTaskFailsClosedWhenProtectedPathEmpty(t *testing.T) {
 		if err := m.createTask(context.Background(), src); err == nil {
 			t.Fatalf("createTask(ProtectedExePath=%q) succeeded; want fail-closed error", rawTarget)
 		}
+	}
+}
+
+func TestManager_CancelledContextAndVerifyProtectedTarget(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if ok, err := QueryInstalled(ctx); ok || !errors.Is(err, context.Canceled) {
+		t.Errorf("QueryInstalled(canceled) = (%v, %v); want (false, context.Canceled)", ok, err)
+	}
+	if IsInstalled(ctx) {
+		t.Error("IsInstalled(canceled) = true; want false")
+	}
+	if err := InstallElevated(ctx, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("InstallElevated(canceled) = %v; want context.Canceled", err)
+	}
+	if err := UninstallElevated(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("UninstallElevated(canceled) = %v; want context.Canceled", err)
+	}
+
+	dir := t.TempDir()
+	// Directory path fails VerifyAdminOwnedFile on both Windows and Unix.
+	if err := verifyProtectedTarget(dir); err == nil {
+		t.Fatal("verifyProtectedTarget(dir) succeeded; want error")
+	}
+	blocker := writeTempExe(t, "blocker")
+	if err := verifyProtectedTarget(filepath.Join(blocker, "app.exe")); err == nil {
+		t.Fatal("verifyProtectedTarget(file-parent) succeeded; want error")
 	}
 }

@@ -79,6 +79,10 @@ func (a *trayAdapter) runPingRefreshLoop() {
 			if a.ctx.Err() != nil {
 				return
 			}
+			snap := a.svc.Snapshot()
+			if !snap.WatchdogEnabled || snap.ManualPaused {
+				continue
+			}
 			if !a.pingRefreshBusy.CompareAndSwap(false, true) {
 				continue
 			}

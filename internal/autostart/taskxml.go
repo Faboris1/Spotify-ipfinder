@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/fsutil"
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
@@ -86,27 +87,6 @@ type taskExec struct {
 	WorkingDirectory string `xml:"WorkingDirectory"`
 }
 
-func isValidSID(sid string) bool {
-	if len(sid) == 0 || len(sid) > 184 || !strings.HasPrefix(sid, "S-1-") {
-		return false
-	}
-	parts := strings.Split(sid[len("S-1-"):], "-")
-	if len(parts) < 2 {
-		return false
-	}
-	for _, p := range parts {
-		if len(p) == 0 {
-			return false
-		}
-		for i := 0; i < len(p); i++ {
-			if p[i] < '0' || p[i] > '9' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // buildTaskXML constructs a Windows Task Scheduler 1.2 XML definition using
 // encoding/xml so executable and working directory paths are always escaped.
 func buildTaskXML(exePath, workingDir, userSID string) ([]byte, error) {
@@ -116,7 +96,10 @@ func buildTaskXML(exePath, workingDir, userSID string) ([]byte, error) {
 	if exe == "" || workDir == "" {
 		return nil, errors.New("task executable and working directory must not be empty")
 	}
-	if !isValidSID(sid) {
+	if winutil.HasControlChars(exe) || winutil.HasControlChars(workDir) {
+		return nil, errors.New("task executable and working directory must not contain control characters")
+	}
+	if !winutil.IsValidSID(sid) {
 		return nil, fmt.Errorf("invalid task user SID %q", sid)
 	}
 	doc := scheduledTaskXML{
@@ -169,7 +152,7 @@ func writeTaskXMLTemp(dir string, data []byte) (string, error) {
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
-	if err := writeBytesSyncClose(tmp, data); err != nil {
+	if err := fsutil.WriteSyncClose(tmp, data); err != nil {
 		cleanup()
 		return "", err
 	}
@@ -178,18 +161,6 @@ func writeTaskXMLTemp(dir string, data []byte) (string, error) {
 		return "", err
 	}
 	return tmpPath, nil
-}
-
-func writeBytesSyncClose(f *os.File, data []byte) error {
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	return f.Close()
 }
 
 func restrictTaskXMLFile(path string) error {
@@ -202,10 +173,14 @@ func restrictTaskXMLFile(path string) error {
 	return nil
 }
 
-func taskXMLTempDir(target string) string {
+func taskXMLTempDir(target string) (string, error) {
 	dir := filepath.Dir(target)
-	if info, err := os.Lstat(dir); err == nil && info.IsDir() {
-		return dir
+	if err := winutil.CheckNoSymlinkAncestors(dir); err != nil {
+		return "", fmt.Errorf("validate autostart task XML dir %s: %w", dir, err)
 	}
-	return os.TempDir()
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("autostart task XML directory %s is unavailable", dir)
+	}
+	return dir, nil
 }

@@ -21,7 +21,10 @@ const (
 	watchCardInner    = tableInnerWidth - 2 // 60 visible columns between "│ " and " │"
 )
 
-var sparkBlocks = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
+var (
+	sparkBlocks        = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
+	singleLineReplacer = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ")
+)
 
 // RenderSparkline maps positive ping ms samples to Unicode block characters
 // styled by latency thresholds (#1ED760 <100ms, #B3B3B3 <=200ms, #F59E0B >200ms).
@@ -29,7 +32,11 @@ func RenderSparkline(t Theme, samples []int, maxWidth int) string {
 	if maxWidth <= 0 {
 		return ""
 	}
-	pos := make([]int, 0, len(samples))
+	var stack [32]int
+	pos := stack[:0]
+	if len(samples) > len(stack) {
+		pos = make([]int, 0, len(samples))
+	}
 	for _, v := range samples {
 		if v > 0 {
 			pos = append(pos, v)
@@ -215,15 +222,7 @@ func RunWatchDashboard(
 		_, err := io.WriteString(out, renderWatchCard(t, snapFn(), time.Now(), false))
 		return err
 	}
-	opts := []tea.ProgramOption{
-		tea.WithInput(in),
-		tea.WithOutput(out),
-		tea.WithContext(ctx),
-	}
-	if ctx != nil {
-		opts = append(opts, tea.WithoutSignalHandler())
-	}
-	prog := tea.NewProgram(newWatchModel(t, snapFn, onAction), opts...)
+	prog := newInlineProgram(ctx, in, out, newWatchModel(t, snapFn, onAction))
 	_, err := prog.Run()
 	return err
 }
@@ -269,7 +268,7 @@ func formatWatchStatusRow(t Theme, s watchdog.Snapshot) string {
 	badge := formatWatchStateBadge(t, s.State)
 	ip := "—"
 	if s.ActiveIP != "" {
-		ip = s.ActiveIP
+		ip = SanitizeText(s.ActiveIP)
 	}
 	coverLabel := i18n.T("ui.watch.covers")
 	cover := t.Muted(coverLabel + " —")
@@ -376,7 +375,7 @@ func formatWatchEventRow(t Theme, ev watchdog.Event) string {
 }
 
 func normalizeSingleLine(s string) string {
-	s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(s)
+	s = singleLineReplacer.Replace(s)
 	return strings.Join(strings.Fields(SanitizeText(s)), " ")
 }
 

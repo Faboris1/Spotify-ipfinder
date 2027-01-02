@@ -73,14 +73,14 @@ func TestFinishFailedScanOnlyStampsWatchdogCooldown(t *testing.T) {
 		Now:        clk.Now,
 		ReadStatus: func(string, string) (hosts.Status, error) { return hosts.Status{}, nil },
 	})
-	svc.finishFailedScan("tray-servers", cfg, "no working", false)
+	svc.finishFailedScan("tray-servers", cfg, 0, "no working", false)
 	svc.mu.Lock()
 	gotDiscover := svc.lastFailedScan
 	svc.mu.Unlock()
 	if !gotDiscover.IsZero() {
 		t.Fatalf("discover failure must not stamp lastFailedScan, got %v", gotDiscover)
 	}
-	svc.finishFailedScan("watchdog", cfg, "no working", false)
+	svc.finishFailedScan("watchdog", cfg, 0, "no working", false)
 	svc.mu.Lock()
 	gotWD := svc.lastFailedScan
 	svc.mu.Unlock()

@@ -645,13 +645,15 @@ func TestReleaseCheckerProactiveRateLimitAndSingleflight(t *testing.T) {
 
 		c := NewReleaseCheckerWithClient(srv.Client(), srv.URL)
 		var wg sync.WaitGroup
-		shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		shortCtx, shortCancel := context.WithCancel(context.Background())
 		defer shortCancel()
 
 		var shortErr error
+		shortDone := make(chan struct{})
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer close(shortDone)
 			_, _, shortErr = c.CheckLatest(shortCtx, "v2.3.0")
 		}()
 
@@ -673,14 +675,32 @@ func TestReleaseCheckerProactiveRateLimitAndSingleflight(t *testing.T) {
 			}(i)
 		}
 
-		// Wait until shortCtx expires, then release the single in-flight request.
-		<-shortCtx.Done()
-		time.Sleep(15 * time.Millisecond)
+		// Deterministically wait until all waiters joined the single flight.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			c.mu.Lock()
+			w := 0
+			if c.flight != nil {
+				w = c.flight.waiters
+			}
+			c.mu.Unlock()
+			if w == 1+followers {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %d waiters, got %d", 1+followers, w)
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Cancel shortCtx and wait for short caller to exit (releaseWaiter done) before releasing HTTP.
+		shortCancel()
+		<-shortDone
 		close(release)
 		wg.Wait()
 
-		if !errors.Is(shortErr, context.DeadlineExceeded) {
-			t.Fatalf("short caller err = %v; want context.DeadlineExceeded", shortErr)
+		if !errors.Is(shortErr, context.Canceled) {
+			t.Fatalf("short caller err = %v; want context.Canceled", shortErr)
 		}
 		for i, e := range errs {
 			if e != nil {
@@ -711,5 +731,251 @@ func TestReleaseCheckerProactiveRateLimitAndSingleflight(t *testing.T) {
 			t.Fatal("expected persistent client to be reused across checks")
 		}
 		c.Close()
+	})
+}
+
+func TestReleaseCheckerRegressionsH03H04M10(t *testing.T) {
+	hash := sha256Hex([]byte("reg-bin"))
+
+	t.Run("H03 403 and 429 RateLimitError set backoff window", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			header map[string]string
+			wantAt time.Duration
+		}{
+			{
+				name:   "429 Retry-After",
+				status: http.StatusTooManyRequests,
+				header: map[string]string{"Retry-After": "90"},
+				wantAt: 90 * time.Second,
+			},
+			{
+				name:   "403 X-RateLimit-Remaining 0",
+				status: http.StatusForbidden,
+				header: map[string]string{"X-RateLimit-Remaining": "0"},
+				wantAt: defaultProactiveRateLimitBackoff,
+			},
+			{
+				name:   "429 fallback backoff without headers",
+				status: http.StatusTooManyRequests,
+				wantAt: defaultProactiveRateLimitBackoff,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+				var calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					n := calls.Add(1)
+					if n == 1 {
+						for k, v := range tc.header {
+							w.Header().Set(k, v)
+						}
+						w.WriteHeader(tc.status)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(validReleasePayload("v2.4.0", "sha256:"+hash, "", "", 100))
+				}))
+				defer srv.Close()
+
+				c := NewReleaseCheckerWithClient(srv.Client(), srv.URL)
+				c.now = func() time.Time { return now }
+
+				_, _, err := c.CheckLatest(context.Background(), "v2.3.0")
+				var rlErr *RateLimitError
+				if !errors.As(err, &rlErr) || calls.Load() != 1 {
+					t.Fatalf("call 1: err=%v calls=%d", err, calls.Load())
+				}
+				// Subsequent call before backoff expiry must be blocked proactively (0 extra HTTP calls).
+				_, _, err = c.CheckLatest(context.Background(), "v2.3.0")
+				if !errors.As(err, &rlErr) || calls.Load() != 1 {
+					t.Fatalf("call 2: expected proactive backoff with 1 call, err=%v calls=%d", err, calls.Load())
+				}
+				if !rlErr.ResetAt.Equal(now.Add(tc.wantAt)) {
+					t.Fatalf("ResetAt=%v want=%v", rlErr.ResetAt, now.Add(tc.wantAt))
+				}
+				// After backoff expiry, request succeeds.
+				now = now.Add(tc.wantAt + time.Second)
+				asset, avail, err := c.CheckLatest(context.Background(), "v2.3.0")
+				if err != nil || !avail || asset.Tag != "v2.4.0" || calls.Load() != 2 {
+					t.Fatalf("call 3: asset=%+v avail=%v err=%v calls=%d", asset, avail, err, calls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("H04 last waiter cancel removes flight immediately so new caller succeeds", func(t *testing.T) {
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				close(firstEntered)
+				<-releaseFirst
+				return
+			}
+			_ = json.NewEncoder(w).Encode(validReleasePayload("v2.4.0", "sha256:"+hash, "", "", 100))
+		}))
+		defer srv.Close()
+		defer close(releaseFirst)
+
+		c := NewReleaseCheckerWithClient(srv.Client(), srv.URL)
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		err1Ch := make(chan error, 1)
+		go func() {
+			_, _, err := c.CheckLatest(ctx1, "v2.3.0")
+			err1Ch <- err
+		}()
+		<-firstEntered
+		cancel1()
+		if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+			t.Fatalf("caller 1 err = %v; want context.Canceled", err)
+		}
+		// While call 1's HTTP handler is still blocked, caller 2 must start a NEW flight and succeed.
+		asset, avail, err := c.CheckLatest(context.Background(), "v2.3.0")
+		if err != nil || !avail || asset.Tag != "v2.4.0" {
+			t.Fatalf("caller 2: asset=%+v avail=%v err=%v", asset, avail, err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected 2 distinct upstream calls, got %d", calls.Load())
+		}
+	})
+
+	t.Run("M10 coalesces distinct versions and evaluates CompareSemver per caller", func(t *testing.T) {
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			entered <- struct{}{}
+			<-release
+			w.Header().Set("ETag", `"v24"`)
+			_ = json.NewEncoder(w).Encode(validReleasePayload("v2.4.0", "sha256:"+hash, "", "", 100))
+		}))
+		defer srv.Close()
+
+		c := NewReleaseCheckerWithClient(srv.Client(), srv.URL)
+		var wg sync.WaitGroup
+		var a1, a2 ReleaseAsset
+		var av1, av2 bool
+		var e1, e2 error
+
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			a1, av1, e1 = c.CheckLatest(context.Background(), "v2.3.0")
+		}()
+		<-entered
+		go func() {
+			defer wg.Done()
+			a2, av2, e2 = c.CheckLatest(context.Background(), "v2.4.0")
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			c.mu.Lock()
+			w := 0
+			if c.flight != nil {
+				w = c.flight.waiters
+			}
+			c.mu.Unlock()
+			if w == 2 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for 2 coalesced waiters, got %d", w)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(release)
+		wg.Wait()
+
+		if calls.Load() != 1 {
+			t.Fatalf("calls = %d; want 1", calls.Load())
+		}
+		if e1 != nil || !av1 || a1.Tag != "v2.4.0" {
+			t.Fatalf("caller v2.3.0: asset=%+v avail=%v err=%v", a1, av1, e1)
+		}
+		if e2 != nil || av2 || a2.Tag != "v2.4.0" {
+			t.Fatalf("caller v2.4.0: asset=%+v avail=%v err=%v", a2, av2, e2)
+		}
+	})
+
+	t.Run("M10 updateRateLimitWindow is monotonic", func(t *testing.T) {
+		c := NewReleaseChecker()
+		t1 := time.Date(2026, 12, 31, 13, 0, 0, 0, time.UTC)
+		tEarlier := t1.Add(-5 * time.Minute)
+		tLater := t1.Add(10 * time.Minute)
+
+		c.updateRateLimitWindow(t1)
+		c.updateRateLimitWindow(time.Time{})
+		c.updateRateLimitWindow(tEarlier)
+		if !c.apiRateLimitUntil.Equal(t1) {
+			t.Fatalf("window regressed: got %v, want %v", c.apiRateLimitUntil, t1)
+		}
+		c.updateRateLimitWindow(tLater)
+		if !c.apiRateLimitUntil.Equal(tLater) {
+			t.Fatalf("window did not advance: got %v, want %v", c.apiRateLimitUntil, tLater)
+		}
+	})
+
+	t.Run("M10 stage1 up-to-date coalesced with older caller falls back to stage2", func(t *testing.T) {
+		headEntered := make(chan struct{}, 1)
+		releaseHead := make(chan struct{})
+		var apiCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/latest" {
+				select {
+				case headEntered <- struct{}{}:
+				default:
+				}
+				<-releaseHead
+				w.Header().Set("Location", "https://github.com/Faboris1/Spotify-ipfinder/releases/tag/v2.4.0")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			apiCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(validReleasePayload("v2.4.0", "sha256:"+hash, "", "", 100))
+		}))
+		defer srv.Close()
+
+		c := newReleaseCheckerWithRedirect(srv.Client(), srv.URL+"/latest", srv.URL+"/api")
+		var wg sync.WaitGroup
+		var avCur, avOld bool
+		var errCur, errOld error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, avCur, errCur = c.CheckLatest(context.Background(), "v2.4.0")
+		}()
+		<-headEntered
+		go func() {
+			defer wg.Done()
+			_, avOld, errOld = c.CheckLatest(context.Background(), "v2.3.0")
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			c.mu.Lock()
+			w := 0
+			if c.flight != nil {
+				w = c.flight.waiters
+			}
+			c.mu.Unlock()
+			if w == 2 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for 2 waiters, got %d", w)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(releaseHead)
+		wg.Wait()
+		if errCur != nil || avCur {
+			t.Fatalf("current caller: avail=%v err=%v", avCur, errCur)
+		}
+		if errOld != nil || !avOld || apiCalls.Load() != 1 {
+			t.Fatalf("older caller: avail=%v err=%v apiCalls=%d", avOld, errOld, apiCalls.Load())
+		}
 	})
 }

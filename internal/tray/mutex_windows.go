@@ -3,6 +3,7 @@
 package tray
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -27,7 +28,13 @@ var createMutexFn = func(namePtr *uint16) (uintptr, error) {
 // tray instance's mutex) returns (noop, false, nil); other OS/UTF-16 errors
 // return (noop, false, err).
 func AcquireSingleInstance(name string, retry time.Duration) (func(), bool, error) {
-	return acquireSingleInstanceWith(name, retry, createMutexFn)
+	return AcquireSingleInstanceContext(context.Background(), name, retry)
+}
+
+// AcquireSingleInstanceContext behaves like AcquireSingleInstance while
+// allowing ctx cancellation to interrupt the retry loop immediately.
+func AcquireSingleInstanceContext(ctx context.Context, name string, retry time.Duration) (func(), bool, error) {
+	return acquireSingleInstanceWithCtx(ctx, name, retry, createMutexFn)
 }
 
 func acquireSingleInstanceWith(
@@ -35,7 +42,19 @@ func acquireSingleInstanceWith(
 	retry time.Duration,
 	createFn func(*uint16) (uintptr, error),
 ) (func(), bool, error) {
+	return acquireSingleInstanceWithCtx(context.Background(), name, retry, createFn)
+}
+
+func acquireSingleInstanceWithCtx(
+	ctx context.Context,
+	name string,
+	retry time.Duration,
+	createFn func(*uint16) (uintptr, error),
+) (func(), bool, error) {
 	noop := func() {}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if name == "" {
 		name = DefaultMutexName
 	}
@@ -43,7 +62,6 @@ func acquireSingleInstanceWith(
 	if err != nil {
 		return noop, false, fmt.Errorf("tray: invalid mutex name: %w", err)
 	}
-
 	deadline := time.Now().Add(retry)
 	for {
 		handle, callErr := createFn(namePtr)
@@ -59,7 +77,20 @@ func acquireSingleInstanceWith(
 		if retry <= 0 || !time.Now().Before(deadline) {
 			return noop, false, nil
 		}
-		time.Sleep(50 * time.Millisecond)
+		if !waitMutexRetry(ctx) {
+			return noop, false, ctx.Err()
+		}
+	}
+}
+
+func waitMutexRetry(ctx context.Context) bool {
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 

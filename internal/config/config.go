@@ -7,16 +7,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
+	"github.com/Faboris1/Spotify-ipfinder/internal/fsutil"
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
+	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 	"github.com/Faboris1/Spotify-ipfinder/internal/sources"
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
@@ -25,10 +28,10 @@ const (
 	maxConfigBytes = 1 << 20
 	maxIntervalSec = 86400
 	maxListURLs    = 32
-	appDirName     = "Spotify-ipfinder"
 	currentVersion = 1
-	utf8BOM        = "\xef\xbb\xbf"
 )
+
+var utf8BOMBytes = []byte(winutil.UTF8BOM)
 
 // WatchdogConfig controls the background connectivity watchdog.
 type WatchdogConfig struct {
@@ -88,8 +91,8 @@ func Default() Config {
 
 // Normalize returns a copy of c with out-of-range values clamped to safe bounds.
 // Watchdog intervals are capped at 24h to prevent duration overflows.
-// ListURLs is filtered to valid HTTPS URLs without userinfo, capped at 32 entries;
-// an empty result falls back to the default source list.
+// ListURLs is filtered to valid HTTPS URLs without userinfo or non-public IP literals,
+// capped at 32 entries; an empty result falls back to the default source list.
 func (c Config) Normalize() Config {
 	c.Version = max(c.Version, currentVersion)
 	if strings.TrimSpace(c.Language) != "" {
@@ -101,7 +104,7 @@ func (c Config) Normalize() Config {
 	} else {
 		c.Language = ""
 	}
-	c.MinPassedDomains = clamp(c.MinPassedDomains, 1, len(domains.DefaultDomains(c.ExtraCDN)))
+	c.MinPassedDomains = clamp(c.MinPassedDomains, 1, domains.DefaultDomainCount(c.ExtraCDN))
 	c.Concurrency = clamp(c.Concurrency, 1, 128)
 	c.TimeoutSec = clamp(c.TimeoutSec, 1, 30)
 	c.KeepBackups = clamp(c.KeepBackups, 1, 100)
@@ -141,15 +144,41 @@ func normalizeListURLs(raw []string) []string {
 	if len(filtered) == 0 {
 		return sources.DefaultURLs()
 	}
-	return slices.Clone(filtered)
+	return filtered
 }
 
 func isValidListURL(rawURL string) bool {
+	if !utf8.ValidString(rawURL) || winutil.HasControlChars(rawURL) {
+		return false
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(u.Scheme, "https") && u.Host != "" && u.Hostname() != "" && u.User == nil
+	host := u.Hostname()
+	if !strings.EqualFold(u.Scheme, "https") || u.Host == "" || host == "" || u.User != nil {
+		return false
+	}
+	return !isDisallowedIPHost(host)
+}
+
+func isDisallowedIPHost(host string) bool {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	if addr.Is4In6() {
+		return !iputil.IsPublicIPv4(addr.Unmap())
+	}
+	if addr.Is4() {
+		return !iputil.IsPublicIPv4(addr)
+	}
+	return addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified()
 }
 
 func clamp(v, lo, hi int) int {
@@ -157,20 +186,28 @@ func clamp(v, lo, hi int) int {
 }
 
 // ResolveDataDir picks the directory for config, state and results. An explicit
-// path always wins. When allowWrites is true, a writable executable directory is
-// used; otherwise it falls back to %LOCALAPPDATA%\Spotify-ipfinder (or user config dir).
+// path always wins. The protected install directory (<ProgramFiles>\Spotify-ipfinder)
+// is never treated as a portable data directory and always routes to fallbackDataDir.
+// When allowWrites is true, a writable non-protected executable directory is used;
+// otherwise it falls back to %LOCALAPPDATA%\Spotify-ipfinder (or user config dir).
 // When allowWrites is false and the executable directory has neither config.json nor
-// ips.txt, an existing %LOCALAPPDATA%\Spotify-ipfinder (or user config dir) is used.
-// It never falls back to the shared system temp directory.
+// ips.txt, an existing fallback dir is used. It never falls back to the system temp dir.
 func ResolveDataDir(explicit string, allowWrites bool) string {
 	return resolveDataDir(explicit, allowWrites, executableDir)
 }
 
 func resolveDataDir(explicit string, allowWrites bool, exeDir func() (string, error)) string {
+	return resolveDataDirWithProtected(explicit, allowWrites, exeDir, protectedInstallDir())
+}
+
+func resolveDataDirWithProtected(explicit string, allowWrites bool, exeDir func() (string, error), protectedDir string) string {
 	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
 		return filepath.Clean(trimmed)
 	}
 	dir, err := exeDir()
+	if err == nil && isProtectedInstallDir(dir, protectedDir) {
+		return resolveFallbackOrLastResort()
+	}
 	if allowWrites {
 		if err == nil && isDirWritable(dir) {
 			return dir
@@ -178,7 +215,10 @@ func resolveDataDir(explicit string, allowWrites bool, exeDir func() (string, er
 		if fb := fallbackDataDir(); fb != "" {
 			return fb
 		}
-		return dir
+		if err == nil && strings.TrimSpace(dir) != "" {
+			return dir
+		}
+		return resolveFallbackOrLastResort()
 	}
 	if err == nil && hasDataFiles(dir) {
 		return dir
@@ -186,10 +226,28 @@ func resolveDataDir(explicit string, allowWrites bool, exeDir func() (string, er
 	if fb := existingFallbackDataDir(); fb != "" {
 		return fb
 	}
-	if err == nil {
+	if err == nil && strings.TrimSpace(dir) != "" {
 		return dir
 	}
-	return fallbackDataDir()
+	return resolveFallbackOrLastResort()
+}
+
+func protectedInstallDir() string {
+	if runtime.GOOS != "windows" {
+		return ""
+	}
+	pf, err := winutil.KnownFolderProgramFiles()
+	if err != nil || strings.TrimSpace(pf) == "" {
+		return ""
+	}
+	return filepath.Join(pf, winutil.AppDirName)
+}
+
+func isProtectedInstallDir(dir, protectedDir string) bool {
+	if strings.TrimSpace(dir) == "" || strings.TrimSpace(protectedDir) == "" {
+		return false
+	}
+	return winutil.PathsEqual(dir, protectedDir)
 }
 
 func hasDataFiles(dir string) bool {
@@ -197,7 +255,8 @@ func hasDataFiles(dir string) bool {
 		return false
 	}
 	for _, name := range []string{"config.json", "ips.txt"} {
-		if info, err := os.Stat(filepath.Join(dir, name)); err == nil && info.Mode().IsRegular() {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
 			return true
 		}
 	}
@@ -206,7 +265,8 @@ func hasDataFiles(dir string) bool {
 
 func existingFallbackDataDir() string {
 	if fb := fallbackDataDir(); fb != "" {
-		if info, err := os.Stat(fb); err == nil && info.IsDir() {
+		info, err := os.Lstat(fb)
+		if err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
 			return fb
 		}
 	}
@@ -225,13 +285,45 @@ func executableDir() (string, error) {
 }
 
 func fallbackDataDir() string {
-	if base := os.Getenv("LOCALAPPDATA"); base != "" {
-		return filepath.Join(base, appDirName)
+	if runtime.GOOS == "windows" {
+		if base := cleanFallbackBase(os.Getenv("LOCALAPPDATA")); base != "" {
+			return filepath.Join(base, winutil.AppDirName)
+		}
 	}
-	if base, err := os.UserConfigDir(); err == nil && base != "" {
-		return filepath.Join(base, appDirName)
+	if base, err := os.UserConfigDir(); err == nil {
+		if clean := cleanFallbackBase(base); clean != "" {
+			return filepath.Join(clean, winutil.AppDirName)
+		}
 	}
 	return ""
+}
+
+func cleanFallbackBase(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || winutil.IsUNCPath(trimmed) || winutil.HasControlChars(trimmed) {
+		return ""
+	}
+	if !filepath.IsAbs(trimmed) {
+		return ""
+	}
+	return filepath.Clean(trimmed)
+}
+
+func resolveFallbackOrLastResort() string {
+	if fb := fallbackDataDir(); fb != "" {
+		return fb
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if clean := cleanFallbackBase(home); clean != "" {
+			return filepath.Join(clean, winutil.AppDirName)
+		}
+	}
+	if wd, err := os.Getwd(); err == nil {
+		if clean := cleanFallbackBase(wd); clean != "" {
+			return filepath.Join(clean, winutil.AppDirName)
+		}
+	}
+	return winutil.AppDirName
 }
 
 // isDirWritable verifies writability by creating and removing a real temp file.
@@ -242,15 +334,28 @@ func isDirWritable(dir string) bool {
 	}
 	name := f.Name()
 	closeErr := f.Close()
-	removeErr := os.Remove(name)
+	removeErr := removeWithRetry(name)
 	return closeErr == nil && removeErr == nil
+}
+
+func removeWithRetry(path string) error {
+	var err error
+	for i := range 3 {
+		if err = os.Remove(path); err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if i < 2 {
+			time.Sleep(time.Duration(10*(i+1)) * time.Millisecond)
+		}
+	}
+	return err
 }
 
 // Load reads the config at path, layering it over Default() and normalizing the result.
 // A missing file yields Default(); it is written to disk only when createIfMissing is true.
 // Symlinks, non-regular files and files over 1 MB are refused.
 func Load(path string, createIfMissing bool) (Config, error) {
-	f, err := openRegularFile(path)
+	f, _, err := fsutil.OpenRegularFileLimited(path, maxConfigBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		cfg := Default().Normalize()
 		if createIfMissing {
@@ -261,52 +366,10 @@ func Load(path string, createIfMissing bool) (Config, error) {
 		return cfg, nil
 	}
 	if err != nil {
-		return Default().Normalize(), err
+		return Default().Normalize(), fmt.Errorf("open config %s: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
 	return readConfig(path, f)
-}
-
-func openRegularFile(path string) (*os.File, error) {
-	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
-		return nil, fmt.Errorf("refusing symlink or reparse-point ancestor for config %s: %w", path, err)
-	}
-	if reparse, err := winutil.IsReparsePoint(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("inspect config %s: %w", path, err)
-	} else if reparse {
-		return nil, fmt.Errorf("refusing reparse point config %s: %w", path, winutil.ErrReparsePoint)
-	}
-	linfo, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("stat config %s: %w", path, err)
-	}
-	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("refusing non-regular or symlink config %s", path)
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open config %s: %w", path, err)
-	}
-	finfo, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("stat open config %s: %w", path, err)
-	}
-	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
-		_ = f.Close()
-		return nil, fmt.Errorf("config %s changed or is not regular during open", path)
-	}
-	if finfo.Size() > maxConfigBytes {
-		_ = f.Close()
-		return nil, fmt.Errorf("config %s exceeds maximum allowed size (%d bytes)", path, maxConfigBytes)
-	}
-	return f, nil
 }
 
 func readConfig(path string, f *os.File) (Config, error) {
@@ -317,8 +380,7 @@ func readConfig(path string, f *os.File) (Config, error) {
 	if len(data) > maxConfigBytes {
 		return Default().Normalize(), fmt.Errorf("config %s exceeds maximum allowed size (%d bytes)", path, maxConfigBytes)
 	}
-
-	data = bytes.TrimPrefix(data, []byte(utf8BOM))
+	data = bytes.TrimPrefix(data, utf8BOMBytes)
 	cfg := Default()
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Default().Normalize(), fmt.Errorf("parse config %s: %w", path, err)
@@ -326,98 +388,29 @@ func readConfig(path string, f *os.File) (Config, error) {
 	return cfg.Normalize(), nil
 }
 
-func checkReplaceTarget(dst string) error {
-	if err := winutil.CheckNoSymlinkAncestors(dst); err != nil {
-		return fmt.Errorf("refusing symlink or reparse-point ancestor for config %s: %w", dst, err)
-	}
-	if reparse, err := winutil.IsReparsePoint(dst); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect config %s: %w", dst, err)
-		}
-	} else if reparse {
-		return fmt.Errorf("refusing to replace reparse point config %s: %w", dst, winutil.ErrReparsePoint)
-	}
-	info, err := os.Lstat(dst)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("stat config %s: %w", dst, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return fmt.Errorf("refusing to replace non-regular or symlink config %s", dst)
-	}
-	return nil
-}
-
 // Save atomically writes the normalized cfg to path as indented JSON. Existing symlinks
 // and non-regular files at path are refused.
 func Save(path string, cfg Config) error {
-	if err := checkReplaceTarget(path); err != nil {
-		return err
-	}
-
 	data, err := json.MarshalIndent(cfg.Normalize(), "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode config: %w", err)
 	}
 	data = append(data, '\n')
-	return atomicWrite(path, data)
+	return writeConfigFile(path, data)
 }
 
-// renameFile is swapped in tests to simulate rename failures.
-var renameFile = os.Rename
-
-func atomicWrite(path string, data []byte) error {
+func writeConfigFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("create directory %s: %w", dir, err)
-	}
-	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
-	}
-	tmpPath := tmp.Name()
-	fail := func(op string, err error) error {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("%s temp file %s: %w", op, tmpPath, err)
-	}
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fail("write", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fail("sync", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fail("close", err)
-	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(tmpPath, 0o644); err != nil {
-			return fail("chmod", err)
-		}
-	}
-	if err := renameWithRetry(tmpPath, path); err != nil {
-		return fail("rename", err)
-	}
-	return nil
-}
-
-func renameWithRetry(src, dst string) error {
-	const attempts = 4
-	var err error
-	for i := range attempts {
-		if err = checkReplaceTarget(dst); err != nil {
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		if err := fsutil.CheckReplaceTarget(path); err != nil {
 			return err
 		}
-		if err = renameFile(src, dst); err == nil {
-			return nil
-		}
-		if i < attempts-1 {
-			time.Sleep(time.Duration(25*(i+1)) * time.Millisecond)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create directory %s: %w", dir, err)
 		}
 	}
-	return err
+	return fsutil.AtomicWriteFile(path, data, fsutil.AtomicWriteOptions{
+		Perm:       0o644,
+		TempPrefix: ".config-",
+	})
 }

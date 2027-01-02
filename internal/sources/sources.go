@@ -3,6 +3,7 @@ package sources
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 	"github.com/Faboris1/Spotify-ipfinder/internal/netutil"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
 
 const (
@@ -31,6 +33,12 @@ const (
 	maxRedirects          = 10
 	maxSourceURLs         = 32
 	utf8BOM               = "\xef\xbb\xbf"
+)
+
+var (
+	utf8BOMBytes = []byte(utf8BOM)
+	spotifyToken = []byte("spotify")
+	scdnToken    = []byte("scdn")
 )
 
 var defaultURLList = []string{
@@ -83,7 +91,7 @@ func closeDefaultIdleConns(client *http.Client) {
 }
 
 func validateSourceURL(rawURL string) error {
-	if strings.ContainsFunc(rawURL, func(r rune) bool { return r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) }) {
+	if winutil.HasControlChars(rawURL) {
 		return errors.New("refusing source URL with control characters")
 	}
 	u, err := url.Parse(rawURL)
@@ -130,13 +138,6 @@ func sanitizeURLError(err error) error {
 	return err
 }
 
-// FetchOnlineIPs fetches up to 32 URLs concurrently with a per-request timeout and 5 MB body cap.
-// When client is nil, a default client honoring environment proxies (HTTP_PROXY/HTTPS_PROXY/NO_PROXY)
-// with TLS 1.2+, HTTPS-only validation, dial-time SSRF protection, and redirect checks is used.
-// Caller-supplied client.Timeout is respected when non-zero.
-// Lines are stripped of a leading UTF-8 BOM (line 1) and '#' comments before matching spotify.com,
-// scdn.co, spotifycdn.com, or spotifycdn.net on domain boundaries (case-insensitive), then
-// validated as public IPv4. Partial failures and truncation are reported via sanitized warnings.
 func capSourceURLs(urls []string) ([]string, []string) {
 	if len(urls) <= maxSourceURLs {
 		return urls, nil
@@ -154,6 +155,13 @@ func makeIndexJobs(n int) chan int {
 	return jobs
 }
 
+// FetchOnlineIPs fetches up to 32 URLs concurrently with a per-request timeout and 5 MB body cap.
+// When client is nil, a default client honoring environment proxies (HTTP_PROXY/HTTPS_PROXY/NO_PROXY)
+// with TLS 1.2+, HTTPS-only validation, dial-time SSRF protection, and redirect checks is used.
+// Caller-supplied client.Timeout is respected when non-zero.
+// Lines are stripped of a leading UTF-8 BOM (line 1) and '#' comments before matching spotify.com,
+// scdn.co, spotifycdn.com, or spotifycdn.net on domain boundaries (case-insensitive), then
+// validated as public IPv4. Partial failures and truncation are reported via sanitized warnings.
 func FetchOnlineIPs(ctx context.Context, urls []string, client *http.Client, concurrency int) (ips []string, warnings []string) {
 	if len(urls) == 0 {
 		return nil, nil
@@ -167,6 +175,12 @@ func FetchOnlineIPs(ctx context.Context, urls []string, client *http.Client, con
 		client = newDefaultClient()
 		defer closeDefaultIdleConns(client)
 	}
+	perURLIPs, perURLWarn, perURLErr := runSourceWorkers(ctx, client, urls, concurrency, strict)
+	ips, warnings = dedupePerURL(ctx.Err(), urls, perURLIPs, perURLWarn, perURLErr)
+	return ips, append(extraWarn, warnings...)
+}
+
+func runSourceWorkers(ctx context.Context, client *http.Client, urls []string, concurrency int, strict bool) ([][]string, []string, []error) {
 	if concurrency <= 0 {
 		concurrency = defaultConcurrency
 	}
@@ -191,17 +205,16 @@ func FetchOnlineIPs(ctx context.Context, urls []string, client *http.Client, con
 		}()
 	}
 	wg.Wait()
-
-	ips, warnings = dedupePerURL(ctx.Err() != nil, urls, perURLIPs, perURLWarn, perURLErr)
-	return ips, append(extraWarn, warnings...)
+	return perURLIPs, perURLWarn, perURLErr
 }
 
-func dedupePerURL(ctxDone bool, urls []string, perURLIPs [][]string, perURLWarn []string, perURLErr []error) (ips, warnings []string) {
+func dedupePerURL(ctxErr error, urls []string, perURLIPs [][]string, perURLWarn []string, perURLErr []error) (ips, warnings []string) {
+	ctxDone := ctxErr != nil
 	seen := make(map[string]struct{})
 	var cancelErr error
 	for i := range urls {
 		if err := perURLErr[i]; err != nil {
-			if ctxDone && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			if ctxDone && isContextErr(err) {
 				if cancelErr == nil {
 					cancelErr = err
 				}
@@ -213,15 +226,12 @@ func dedupePerURL(ctxDone bool, urls []string, perURLIPs [][]string, perURLWarn 
 		if perURLWarn[i] != "" {
 			warnings = append(warnings, sanitizeWarning(perURLWarn[i]))
 		}
-		for _, ip := range perURLIPs[i] {
-			if _, exists := seen[ip]; exists {
-				continue
-			}
-			seen[ip] = struct{}{}
-			ips = append(ips, ip)
-		}
+		ips = appendUnique(ips, seen, perURLIPs[i])
 	}
-	if cancelErr != nil {
+	if ctxDone {
+		if cancelErr == nil {
+			cancelErr = ctxErr
+		}
 		if errors.Is(cancelErr, context.DeadlineExceeded) {
 			warnings = append(warnings, context.DeadlineExceeded.Error())
 		} else {
@@ -232,35 +242,14 @@ func dedupePerURL(ctxDone bool, urls []string, perURLIPs [][]string, perURLWarn 
 }
 
 func fetchOne(ctx context.Context, client *http.Client, rawURL string, strict bool) ([]string, string, error) {
-	if strict {
-		if err := validateSourceURL(rawURL); err != nil {
-			return nil, "", err
-		}
-	}
-	reqCtx := ctx
-	cancel := func() {}
-	if client.Timeout == 0 {
-		reqCtx, cancel = context.WithTimeout(ctx, defaultRequestTimeout)
+	resp, cancel, err := doSourceGET(ctx, client, rawURL, strict)
+	if err != nil {
+		return nil, "", err
 	}
 	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, "", fmt.Errorf("create request: %w", err)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, "", fmt.Errorf("fetch: %w", sanitizeURLError(err))
-	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorDrainBytes))
-		return nil, "", fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
-	}
 
 	limited := io.LimitReader(resp.Body, maxResponseBodyBytes+1)
 	ips, truncated, err := parseSpotifyCandidates(limited)
@@ -274,42 +263,130 @@ func fetchOne(ctx context.Context, client *http.Client, rawURL string, strict bo
 	return ips, warn, nil
 }
 
+func doSourceGET(ctx context.Context, client *http.Client, rawURL string, strict bool) (*http.Response, context.CancelFunc, error) {
+	if strict {
+		if err := validateSourceURL(rawURL); err != nil {
+			return nil, nil, err
+		}
+	}
+	reqCtx := ctx
+	cancel := func() {}
+	if client.Timeout == 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, defaultRequestTimeout)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		cancel()
+		return nil, nil, fmt.Errorf("create request: %w", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		cancel()
+		return nil, nil, fmt.Errorf("fetch: %w", sanitizeURLError(err))
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorDrainBytes))
+		_ = resp.Body.Close()
+		cancel()
+		return nil, nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+	return resp, cancel, nil
+}
+
 func parseSpotifyCandidates(r io.Reader) ([]string, bool, error) {
 	br := bufio.NewReader(r)
 	seen := make(map[string]struct{})
 	var ips []string
+	var longLine []byte
 	var totalBytes int64
 	firstLine := true
-	truncated := false
 
 	for {
-		line, err := br.ReadString('\n')
-		totalBytes += int64(len(line))
+		frag, err := br.ReadSlice('\n')
+		totalBytes += int64(len(frag))
 		if totalBytes > maxResponseBodyBytes {
-			truncated = true
-			break
+			return ips, true, nil
 		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			longLine = append(longLine, frag...)
+			continue
+		}
+		var line []byte
+		line, longLine = finalizeLine(frag, longLine, &firstLine)
 		if len(line) > 0 {
-			if firstLine {
-				line = strings.TrimPrefix(line, utf8BOM)
-				firstLine = false
-			}
-			if ip, ok := extractSpotifyIP(line); ok {
-				if _, exists := seen[ip]; !exists {
-					seen[ip] = struct{}{}
-					ips = append(ips, ip)
-				}
-			}
+			ips = maybeAppendSpotifyLine(ips, seen, line)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				break
+				return ips, false, nil
 			}
 			return nil, false, err
 		}
 	}
+}
 
-	return ips, truncated, nil
+func finalizeLine(frag, longLine []byte, firstLine *bool) ([]byte, []byte) {
+	line := frag
+	if len(longLine) > 0 {
+		longLine = append(longLine, frag...)
+		line = longLine
+		longLine = longLine[:0]
+	}
+	if len(line) > 0 && *firstLine {
+		line = bytes.TrimPrefix(line, utf8BOMBytes)
+		*firstLine = false
+	}
+	return line, longLine
+}
+
+func maybeAppendSpotifyLine(ips []string, seen map[string]struct{}, line []byte) []string {
+	if idx := bytes.IndexByte(line, '#'); idx >= 0 {
+		line = line[:idx]
+	}
+	if !mayContainSpotifyHost(line) {
+		return ips
+	}
+	if ip, ok := extractSpotifyIP(string(line)); ok {
+		if _, exists := seen[ip]; !exists {
+			seen[ip] = struct{}{}
+			ips = append(ips, ip)
+		}
+	}
+	return ips
+}
+
+func mayContainSpotifyHost(line []byte) bool {
+	return containsASCIIFoldBytes(line, spotifyToken) || containsASCIIFoldBytes(line, scdnToken)
+}
+
+func containsASCIIFoldBytes(haystack, lowerNeedle []byte) bool {
+	nLen := len(lowerNeedle)
+	if len(haystack) < nLen || nLen == 0 {
+		return false
+	}
+	firstLo := lowerNeedle[0]
+	firstHi := firstLo - ('a' - 'A')
+	limit := len(haystack) - nLen
+	for i := 0; i <= limit; i++ {
+		if haystack[i] != firstLo && haystack[i] != firstHi {
+			continue
+		}
+		match := true
+		for j := 1; j < nLen; j++ {
+			c := haystack[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func extractSpotifyIP(line string) (string, bool) {
@@ -337,8 +414,9 @@ func extractSpotifyIP(line string) (string, bool) {
 	return addr.String(), true
 }
 
-// sanitizeWarning strips ANSI CSI escape sequences and C0/C1 control characters
-// from warning strings so untrusted network/URL data cannot spoof terminal output.
+// sanitizeWarning strips ANSI CSI escape sequences, C0/C1 control characters,
+// and Unicode BiDi override/isolate runes from warning strings so untrusted
+// network/URL data cannot spoof terminal output.
 func sanitizeWarning(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -352,7 +430,7 @@ func sanitizeWarning(s string) string {
 			i = skipCSI(s, i+size)
 			continue
 		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		if isUnsafeWarningRune(r) {
 			i += size
 			continue
 		}
@@ -360,6 +438,13 @@ func sanitizeWarning(s string) string {
 		i += size
 	}
 	return b.String()
+}
+
+func isUnsafeWarningRune(r rune) bool {
+	if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return true
+	}
+	return (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069)
 }
 
 func skipCSI(s string, i int) int {

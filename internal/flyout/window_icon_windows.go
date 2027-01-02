@@ -76,8 +76,35 @@ func iconMetricForDPI(index, dpi, minSize, maxSize int) int {
 	return n
 }
 
+func createIconColorDIB(hdc uintptr, size int, status brand.Status) (uintptr, error) {
+	bmi := newTopDownBitmapInfo(size, size)
+	var bits unsafe.Pointer
+	hbmColor, _, _ := procCreateDIBSection.Call(hdc, uintptr(unsafe.Pointer(&bmi)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
+	runtime.KeepAlive(&bmi)
+	runtime.KeepAlive(&bits)
+	if hbmColor == 0 || bits == nil {
+		if hbmColor != 0 {
+			procDeleteObject.Call(hbmColor)
+		}
+		return 0, fmt.Errorf("CreateDIBSection failed")
+	}
+	pixels := unsafe.Slice((*uint32)(bits), size*size)
+	brand.RenderStraightBGRA(pixels, size, status, -1)
+	return hbmColor, nil
+}
+
+func createZeroMaskBitmap(size int) (uintptr, error) {
+	mask := make([]byte, ((size+15)/16)*2*size)
+	hbmMask, _, _ := procCreateBitmap.Call(uintptr(size), uintptr(size), 1, 1, uintptr(unsafe.Pointer(&mask[0])))
+	runtime.KeepAlive(mask)
+	if hbmMask == 0 {
+		return 0, fmt.Errorf("CreateBitmap mask failed")
+	}
+	return hbmMask, nil
+}
+
 func createBrandHICON(size int, status brand.Status) (uintptr, error) {
-	if size <= 0 {
+	if size <= 0 || size > 1024 {
 		return 0, fmt.Errorf("invalid icon size %d", size)
 	}
 	hdc, _, _ := procGetDC.Call(0)
@@ -86,33 +113,15 @@ func createBrandHICON(size int, status brand.Status) (uintptr, error) {
 	}
 	defer procReleaseDC.Call(0, hdc)
 
-	var bmi bitmapInfo
-	bmi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bmi.BmiHeader))
-	bmi.BmiHeader.BiWidth = int32(size)
-	bmi.BmiHeader.BiHeight = -int32(size) // top-down
-	bmi.BmiHeader.BiPlanes = 1
-	bmi.BmiHeader.BiBitCount = 32
-	bmi.BmiHeader.BiCompression = biRGB
-
-	var bits unsafe.Pointer
-	hbmColor, _, _ := procCreateDIBSection.Call(hdc, uintptr(unsafe.Pointer(&bmi)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
-	runtime.KeepAlive(&bmi)
-	if hbmColor == 0 || bits == nil {
-		if hbmColor != 0 {
-			procDeleteObject.Call(hbmColor)
-		}
-		return 0, fmt.Errorf("CreateDIBSection failed")
+	hbmColor, err := createIconColorDIB(hdc, size, status)
+	if err != nil {
+		return 0, err
 	}
 	defer procDeleteObject.Call(hbmColor)
 
-	pixels := unsafe.Slice((*uint32)(bits), size*size)
-	brand.RenderStraightBGRA(pixels, size, status, -1)
-
-	mask := make([]byte, ((size+15)/16)*2*size)
-	hbmMask, _, _ := procCreateBitmap.Call(uintptr(size), uintptr(size), 1, 1, uintptr(unsafe.Pointer(&mask[0])))
-	runtime.KeepAlive(mask)
-	if hbmMask == 0 {
-		return 0, fmt.Errorf("CreateBitmap mask failed")
+	hbmMask, err := createZeroMaskBitmap(size)
+	if err != nil {
+		return 0, err
 	}
 	defer procDeleteObject.Call(hbmMask)
 

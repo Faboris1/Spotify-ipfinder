@@ -35,10 +35,14 @@ func (s *Service) setWatchdogEnabledLocked(enabled bool) {
 			s.snap.State = StatePaused
 			s.snap.StatusText = i18n.T("watchdog.status_disabled")
 		}
-	} else if !s.snap.ManualPaused && s.snap.State == StatePaused {
-		s.snap.State = StateStarting
-		s.snap.StatusText = i18n.T("watchdog.status_enabled")
-		s.snap.NextCheckAt = time.Time{}
+	} else if s.snap.State == StatePaused {
+		if s.snap.ManualPaused {
+			s.snap.StatusText = i18n.T("watchdog.status_paused")
+		} else {
+			s.snap.State = StateStarting
+			s.snap.StatusText = i18n.T("watchdog.status_enabled")
+			s.snap.NextCheckAt = time.Time{}
+		}
 	}
 }
 
@@ -69,7 +73,7 @@ func (s *Service) setManualPausedLocked(paused bool) {
 	if paused {
 		s.snap.Failures = 0
 		s.snap.NextCheckAt = time.Time{}
-		if !s.scanning {
+		if !s.scanning && s.snap.State != StateNeedsApply {
 			s.snap.State = StatePaused
 			s.snap.StatusText = i18n.T("watchdog.status_paused")
 		}
@@ -189,11 +193,7 @@ func (s *Service) relocalizeStatusLocked() {
 	case StateStarting:
 		s.snap.StatusText = i18n.T("watchdog.status_init")
 	case StateOK:
-		target := s.snap.ActiveIP
-		if target == "" {
-			target = "DNS"
-		}
-		s.snap.StatusText = i18n.Tf("watchdog.status_ok", target, s.snap.LastPingMs)
+		s.snap.StatusText = i18n.Tf("watchdog.status_ok", okTarget(s.snap.ActiveIP), s.snap.LastPingMs)
 	case StateSuspect:
 		s.snap.StatusText = i18n.Tf("watchdog.status_suspect", s.snap.Failures, s.snap.FailThreshold)
 	case StateOffline:
@@ -201,28 +201,36 @@ func (s *Service) relocalizeStatusLocked() {
 	case StateScanning:
 		s.snap.StatusText = i18n.T("watchdog.status_scanning")
 	case StateCooldown:
-		key := matchLocalizedKey(s.snap.StatusText, "watchdog.status_cooldown_fail")
-		if key == "" {
-			key = "watchdog.status_cooldown_switch"
-		}
-		s.snap.StatusText = i18n.T(key)
+		s.snap.StatusText = relocalizeByKey(s.snap.StatusText, "watchdog.status_cooldown_switch", "watchdog.status_cooldown_fail")
 	case StatePaused:
-		if !s.cfg.Watchdog.Enabled {
-			s.snap.StatusText = i18n.T("watchdog.status_disabled")
-		} else {
-			s.snap.StatusText = i18n.T("watchdog.status_paused")
-		}
+		s.snap.StatusText = i18n.T(pausedStatusKey(s.cfg.Watchdog.Enabled))
 	case StateNeedsApply:
-		key := matchLocalizedKey(s.snap.StatusText,
-			"watchdog.status_pending_auto_off",
-			"watchdog.status_needs_admin",
-			"watchdog.status_uac_cancelled",
-		)
-		if key == "" {
-			key = "watchdog.status_pending"
-		}
-		s.snap.StatusText = i18n.T(key)
+		s.snap.StatusText = relocalizeByKey(s.snap.StatusText, "watchdog.status_pending",
+			"watchdog.status_pending_auto_off", "watchdog.status_needs_admin", "watchdog.status_uac_cancelled")
+	case StateError:
+		// Preserve dynamic error message as-is across language toggles.
 	}
+}
+
+func okTarget(activeIP string) string {
+	if activeIP == "" {
+		return "DNS"
+	}
+	return activeIP
+}
+
+func pausedStatusKey(enabled bool) string {
+	if !enabled {
+		return "watchdog.status_disabled"
+	}
+	return "watchdog.status_paused"
+}
+
+func relocalizeByKey(text, fallback string, candidates ...string) string {
+	if key := matchLocalizedKey(text, candidates...); key != "" {
+		return i18n.T(key)
+	}
+	return i18n.T(fallback)
 }
 
 func matchLocalizedKey(text string, keys ...string) string {

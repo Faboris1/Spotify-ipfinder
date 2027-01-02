@@ -7,7 +7,7 @@ type vec2 struct {
 }
 
 func (a vec2) sub(b vec2) vec2 { return vec2{a.x - b.x, a.y - b.y} }
-func (a vec2) len() float64    { return math.Hypot(a.x, a.y) }
+func (a vec2) len() float64    { return math.Sqrt(a.x*a.x + a.y*a.y) }
 
 type linColor struct {
 	r, g, b, a float64
@@ -68,7 +68,7 @@ func over(dst, src linColor, cov float64) linColor {
 }
 
 func clamp01(x float64) float64 {
-	if x < 0 {
+	if !(x > 0) {
 		return 0
 	}
 	if x > 1 {
@@ -94,19 +94,21 @@ func sdfCov(d, aa float64) float64 {
 
 // sdTaperedArc returns signed distance to a circular arc whose half-width tapers smoothly
 // from peakHalfW at midAng down to tipHalfW at the rounded capsule endpoints.
-func sdTaperedArc(p, c vec2, radius, midAng, halfSpan, peakHalfW, tipHalfW float64) float64 {
-	v := p.sub(c)
-	ang := math.Atan2(v.y, v.x)
-	dAng := math.Remainder(ang-midAng, 2.0*math.Pi)
-	if math.Abs(dAng) <= halfSpan {
-		t := math.Abs(dAng) / halfSpan
+// Callers supply precomputed vLen (|p - c|), dAng (signed angular offset from midAng
+// wrapped to [-pi, pi]), and the two precomputed capsule endpoints epPlus/epMinus.
+func sdTaperedArc(p vec2, vLen, dAng, radius, halfSpan, peakHalfW, tipHalfW float64, epPlus, epMinus vec2) float64 {
+	if halfSpan <= 0 {
+		return p.sub(epPlus).len() - tipHalfW
+	}
+	absAng := math.Abs(dAng)
+	if absAng <= halfSpan {
+		t := absAng / halfSpan
 		hw := peakHalfW + (tipHalfW-peakHalfW)*(t*t)
-		return math.Abs(v.len()-radius) - hw
+		return math.Abs(vLen-radius) - hw
 	}
-	epAng := midAng + halfSpan
+	ep := epPlus
 	if dAng < 0 {
-		epAng = midAng - halfSpan
+		ep = epMinus
 	}
-	ep := vec2{c.x + radius*math.Cos(epAng), c.y + radius*math.Sin(epAng)}
 	return p.sub(ep).len() - tipHalfW
 }

@@ -4,6 +4,7 @@ package spotify
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
@@ -18,7 +20,6 @@ import (
 )
 
 const (
-	createNoWindow            = 0x08000000
 	detachedProcess           = 0x00000008
 	fsctlGetReparsePoint      = 0x000900A8
 	maxReparseDataBufferBytes = 16384
@@ -27,6 +28,7 @@ const (
 )
 
 var (
+	spotifyExeUTF16    = utf16.Encode([]rune(spotifyExeName))
 	isAdminFn          = winutil.IsElevated
 	launchDeElevatedFn = winutil.LaunchDeElevated
 	isAppExecLinkFn    = isAppExecLink
@@ -37,12 +39,12 @@ var (
 // IsRunning reports whether a Spotify.exe process is currently running in the
 // current Windows session.
 func IsRunning() bool {
-	_, ok := findProcessID(spotifyExeName)
-	return ok
-}
-
-func systemDir() string {
-	return winutil.ResolveSystemDir(winutil.SystemDirectory, os.Getenv("SystemRoot"))
+	found := false
+	forEachProcessIDUTF16(spotifyExeUTF16, func(uint32) bool {
+		found = true
+		return false
+	})
+	return found
 }
 
 func currentSessionID() (int, bool) {
@@ -64,30 +66,67 @@ func sameSession(pid uint32, mySession int, hasMySession bool) bool {
 	return int(procSession) == mySession
 }
 
-// findProcessID returns the ID of the first running process in the current
-// session whose image name equals name (case-insensitive).
-func findProcessID(name string) (uint32, bool) {
+func matchUTF16FoldASCII(entry, target []uint16) bool {
+	n := 0
+	for n < len(entry) && entry[n] != 0 {
+		n++
+	}
+	if n != len(target) {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		a, b := entry[i], target[i]
+		if a == b {
+			continue
+		}
+		if a >= 'A' && a <= 'Z' {
+			a += 'a' - 'A'
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
+func forEachProcessIDUTF16(targetUTF16 []uint16, visit func(pid uint32) bool) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return 0, false
+		return
 	}
 	defer func() { _ = windows.CloseHandle(snap) }()
 
 	mySession, hasSession := currentSessionID()
 	var entry windows.ProcessEntry32
 	entry.Size = uint32(unsafe.Sizeof(entry))
-
 	if err := windows.Process32First(snap, &entry); err != nil {
-		return 0, false
+		return
 	}
 	for {
-		if strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), name) && sameSession(entry.ProcessID, mySession, hasSession) {
-			return entry.ProcessID, true
+		if matchUTF16FoldASCII(entry.ExeFile[:], targetUTF16) && sameSession(entry.ProcessID, mySession, hasSession) {
+			if !visit(entry.ProcessID) {
+				return
+			}
 		}
 		if err := windows.Process32Next(snap, &entry); err != nil {
-			return 0, false
+			return
 		}
 	}
+}
+
+// findProcessID returns the ID of the first running process in the current
+// session whose image name equals name (case-insensitive).
+func findProcessID(name string) (uint32, bool) {
+	var found uint32
+	var ok bool
+	forEachProcessIDUTF16(utf16.Encode([]rune(name)), func(pid uint32) bool {
+		found, ok = pid, true
+		return false
+	})
+	return found, ok
 }
 
 // processImagePath returns the full image path of process pid using a growing buffer.
@@ -106,11 +145,16 @@ func processImagePath(pid uint32) (string, bool) {
 }
 
 func runningExecutablePath() (string, bool) {
-	pid, ok := findProcessID(spotifyExeName)
-	if !ok {
-		return "", false
-	}
-	return processImagePath(pid)
+	var img string
+	var ok bool
+	forEachProcessIDUTF16(spotifyExeUTF16, func(pid uint32) bool {
+		if path, found := processImagePath(pid); found {
+			img, ok = path, true
+			return false
+		}
+		return true
+	})
+	return img, ok
 }
 
 func readRegistryString(root windows.Handle, subkey, name string) (string, bool) {
@@ -162,31 +206,45 @@ func registryExecutablePathFrom(root windows.Handle) (string, bool) {
 	return path, true
 }
 
-// isAppExecLink reports whether path is an MSIX App Execution Alias
-// (IO_REPARSE_TAG_APPEXECLINK, 0x8000001B) and not a directory.
-func isAppExecLink(path string) bool {
+func openReparseHandle(path string) (windows.Handle, bool) {
 	ptr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return false
-	}
-	var data windows.Win32finddata
-	h, err := windows.FindFirstFile(ptr, &data)
-	if err != nil {
-		return false
-	}
-	_ = windows.FindClose(h)
-	return data.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 &&
-		data.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 &&
-		data.Reserved0 == ioReparseTagAppExecLink
-}
-
-func readAppExecLinkAUMID(path string) (string, bool) {
-	ptr, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return "", false
+		return 0, false
 	}
 	h, err := windows.CreateFile(ptr, 0, shareAll, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
+		return 0, false
+	}
+	return h, true
+}
+
+// isAppExecLink reports whether path is an MSIX App Execution Alias
+// (IO_REPARSE_TAG_APPEXECLINK, 0x8000001B) and not a directory.
+func isAppExecLink(path string) bool {
+	h, ok := openReparseHandle(path)
+	if !ok {
+		return false
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return false
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		return false
+	}
+	var buf [maxReparseDataBufferBytes]byte
+	var returned uint32
+	if err := windows.DeviceIoControl(h, fsctlGetReparsePoint, nil, 0, &buf[0], uint32(len(buf)), &returned, nil); err != nil || returned < 4 {
+		return false
+	}
+	return binary.LittleEndian.Uint32(buf[0:4]) == ioReparseTagAppExecLink
+}
+
+func readAppExecLinkAUMID(path string) (string, bool) {
+	h, ok := openReparseHandle(path)
+	if !ok {
 		return "", false
 	}
 	defer func() { _ = windows.CloseHandle(h) }()
@@ -208,11 +266,22 @@ func readAppExecLinkAUMID(path string) (string, bool) {
 // (3) %APPDATA%\Spotify\Spotify.exe / %LOCALAPPDATA%\Microsoft\WindowsApps\Spotify.exe,
 // (4) running Spotify.exe process image in the current session.
 func FindExecutable() (string, bool) {
+	appData := os.Getenv("APPDATA")
+	localAppData := os.Getenv("LOCALAPPDATA")
 	sources := []pathSource{
 		func() (string, bool) { return registryExecutablePathFrom(windows.HKEY_LOCAL_MACHINE) },
 		func() (string, bool) { return registryExecutablePathFrom(windows.HKEY_CURRENT_USER) },
 		func() (string, bool) {
-			return findExecutableIn(os.Getenv("APPDATA"), os.Getenv("LOCALAPPDATA"), os.Lstat)
+			if appData == "" {
+				return "", false
+			}
+			return filepath.Join(appData, "Spotify", spotifyExeName), true
+		},
+		func() (string, bool) {
+			if localAppData == "" {
+				return "", false
+			}
+			return filepath.Join(localAppData, "Microsoft", "WindowsApps", spotifyExeName), true
 		},
 		runningExecutablePath,
 	}
@@ -227,7 +296,7 @@ func Restart(ctx context.Context) error {
 }
 
 func defaultStopFunc(ctx context.Context) error {
-	tkPath := taskkillPathFromDir(systemDir())
+	tkPath := taskkillPathFromDir(winutil.EffectiveSystemDir())
 	sid, ok := currentSessionID()
 	if !ok {
 		return errors.New("resolve current Windows session ID")
@@ -237,13 +306,26 @@ func defaultStopFunc(ctx context.Context) error {
 
 func defaultRunCmd(ctx context.Context, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	winutil.HideConsoleCmd(cmd)
 	return cmd.Run()
+}
+
+func isWindowsAppsPath(exePath string) bool {
+	return strings.Contains(strings.ToLower(strings.ReplaceAll(exePath, "/", `\`)), `\program files\windowsapps\`)
 }
 
 func defaultLaunchFunc(exePath string) error {
 	if isAppExecLinkFn != nil && isAppExecLinkFn(exePath) {
 		return launchStoreAlias(exePath)
+	}
+	if isWindowsAppsPath(exePath) {
+		if local := os.Getenv("LOCALAPPDATA"); local != "" {
+			alias := filepath.Join(local, "Microsoft", "WindowsApps", spotifyExeName)
+			if isAppExecLinkFn != nil && isAppExecLinkFn(alias) {
+				return launchStoreAlias(alias)
+			}
+		}
+		return fmt.Errorf("cannot directly launch packaged Store executable %s", exePath)
 	}
 	if isAdminFn() {
 		return launchDeElevatedFn(exePath, nil, filepath.Dir(exePath))
@@ -253,10 +335,14 @@ func defaultLaunchFunc(exePath string) error {
 
 func launchStoreAlias(aliasPath string) error {
 	winDir, err := windowsDirFn()
-	if err != nil || strings.TrimSpace(winDir) == "" {
+	if err != nil {
 		return fmt.Errorf("resolve Windows directory for Store launch: %w", err)
 	}
-	explorerExe := filepath.Join(strings.TrimSpace(winDir), "explorer.exe")
+	winDir = strings.TrimSpace(winDir)
+	if winDir == "" {
+		return errors.New("resolve Windows directory for Store launch: empty path")
+	}
+	explorerExe := filepath.Join(winDir, "explorer.exe")
 	target := aliasPath
 	if readStoreAUMIDFn != nil {
 		if aumid, ok := readStoreAUMIDFn(aliasPath); ok && isSafeAUMID(aumid) {

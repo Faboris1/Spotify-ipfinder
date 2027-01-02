@@ -515,3 +515,60 @@ func TestSecureAdminDirHandle_AndApplySDDL_Errors(t *testing.T) {
 		t.Errorf("expected boom, got %v", err)
 	}
 }
+
+func TestCloudPlaceholderAllowlist_AndHelpers(t *testing.T) {
+	t.Parallel()
+	for _, allowed := range []uint32{0x9000001A, 0x9000101A, 0x9000201A, 0x9000F01A} {
+		if !isAllowedCloudPlaceholderTag(allowed) {
+			t.Errorf("expected cloud tag %#x allowed", allowed)
+		}
+	}
+	for _, denied := range []uint32{0, 0xA000000C, 0xA0000003, 0x8000001B, 0x9000001B, 0x9100001A, 0x8000001A} {
+		if isAllowedCloudPlaceholderTag(denied) {
+			t.Errorf("expected reparse tag %#x rejected (fail closed)", denied)
+		}
+	}
+	for _, noDACL := range []error{windows.ERROR_OBJECT_NOT_FOUND, windows.ERROR_INVALID_FUNCTION, windows.ERROR_NOT_SUPPORTED} {
+		if !isNoDACLSupportErr(noDACL) {
+			t.Errorf("expected isNoDACLSupportErr(%v) = true", noDACL)
+		}
+	}
+	if isNoDACLSupportErr(windows.ERROR_ACCESS_DENIED) {
+		t.Error("ERROR_ACCESS_DENIED must not be treated as missing DACL support")
+	}
+
+	// cachedString retries transient failures and caches first success.
+	var cs cachedString
+	attempts := 0
+	boom := errors.New("transient")
+	if _, err := cs.get(func() (string, error) { attempts++; return "", boom }); !errors.Is(err, boom) {
+		t.Fatalf("expected transient error, got %v", err)
+	}
+	got, err := cs.get(func() (string, error) { attempts++; return "ok", nil })
+	if err != nil || got != "ok" {
+		t.Fatalf("second get = (%q, %v); want (ok, nil)", got, err)
+	}
+	got2, err := cs.get(func() (string, error) { attempts++; return "other", nil })
+	if err != nil || got2 != "ok" || attempts != 2 {
+		t.Fatalf("cached get = (%q, %v, attempts=%d); want (ok, nil, 2)", got2, err, attempts)
+	}
+
+	if got := EffectiveSystemDir(); !strings.Contains(strings.ToLower(got), "system32") {
+		t.Errorf("EffectiveSystemDir = %q; want System32", got)
+	}
+	HideConsoleCmd(nil)
+	cmd := exec.Command("cmd")
+	HideConsoleCmd(cmd)
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.HideWindow || cmd.SysProcAttr.CreationFlags&windows.CREATE_NO_WINDOW == 0 {
+		t.Fatalf("HideConsoleCmd did not configure SysProcAttr: %+v", cmd.SysProcAttr)
+	}
+
+	for _, bad := range []string{"", "   ", "relative\\a.exe", `\\server\share\a.exe`, `/\server\share\a.exe`, "C:\\a\x01.exe"} {
+		if err := LaunchDetached(bad, nil); err == nil {
+			t.Errorf("LaunchDetached(%q) expected validation error", bad)
+		}
+	}
+	if err := LaunchDetached(`C:\Windows\System32\cmd.exe`, []string{"bad\x00arg"}); err == nil {
+		t.Error("LaunchDetached(NUL arg) expected validation error")
+	}
+}

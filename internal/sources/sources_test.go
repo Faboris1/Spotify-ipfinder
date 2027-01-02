@@ -333,11 +333,45 @@ func TestFetchOnlineIPs(t *testing.T) {
 			t.Errorf("strictWarns len = %d (%v); want 5", len(strictWarns), strictWarns)
 		}
 
-		// Sanitize ANSI CSI and C0/C1 control chars from warning text.
-		dirty := "bad\x1b[31mRED\x07\x7f\u0085\u009b32mOK\nEND"
+		// Sanitize ANSI CSI, C0/C1 control chars, and Unicode BiDi override/isolate runes.
+		dirty := "bad\x1b[31mRED\x07\x7f\u0085\u009b32mOK\u202eSPOOF\u2066ISO\u2069\nEND"
 		clean := sanitizeWarning(dirty)
-		if clean != "badREDOKEND" {
-			t.Errorf("sanitizeWarning = %q; want %q", clean, "badREDOKEND")
+		if clean != "badREDOKSPOOFISOEND" {
+			t.Errorf("sanitizeWarning = %q; want %q", clean, "badREDOKSPOOFISOEND")
+		}
+	})
+
+	t.Run("long line over 4KB buffer parsed intact", func(t *testing.T) {
+		longPad := strings.Repeat("a", 5000)
+		payload := "1.2.3.4 open.spotify.com # " + longPad + "\n8.8.4.4 i.scdn.co\n"
+		ips, truncated, err := parseSpotifyCandidates(strings.NewReader(payload))
+		if err != nil || truncated {
+			t.Fatalf("parseSpotifyCandidates err=%v truncated=%v", err, truncated)
+		}
+		want := []string{"1.2.3.4", "8.8.4.4"}
+		if !slices.Equal(ips, want) {
+			t.Fatalf("ips = %v; want %v", ips, want)
+		}
+	})
+
+	t.Run("cancellation with queued jobs emits warning even if earlier worker succeeded", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		client := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				cancel()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("1.1.1.1 open.spotify.com\n")),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+		ips, warns := FetchOnlineIPs(ctx, []string{"https://example.test/1", "https://example.test/2"}, client, 1)
+		if !slices.Equal(ips, []string{"1.1.1.1"}) {
+			t.Fatalf("ips = %v; want [1.1.1.1]", ips)
+		}
+		if len(warns) != 1 || !strings.Contains(warns[0], context.Canceled.Error()) {
+			t.Fatalf("warns = %v; want 1 cancellation warning", warns)
 		}
 	})
 

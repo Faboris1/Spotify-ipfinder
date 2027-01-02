@@ -28,6 +28,10 @@ var (
 	asciiRenderer     *lipgloss.Renderer
 	fgStyles          map[fgStyleKey]lipgloss.Style
 	rowStyles         map[fgStyleKey]lipgloss.Style
+	borderColorStyles map[lipgloss.Color]lipgloss.Style
+	borderPlainStyle  lipgloss.Style
+	yesPillStyle      lipgloss.Style
+	noPillStyle       lipgloss.Style
 	boldStyle         lipgloss.Style
 )
 
@@ -42,8 +46,21 @@ func init() {
 	asciiRenderer = lipgloss.NewRenderer(io.Discard)
 	asciiRenderer.SetColorProfile(termenv.Ascii)
 	boldStyle = trueColorRenderer.NewStyle().Bold(true)
+	yesPillStyle = trueColorRenderer.NewStyle().Foreground(colorDarkText).Background(colorGreen).Bold(true)
+	noPillStyle = trueColorRenderer.NewStyle().Foreground(colorDarkText).Background(colorRed).Bold(true)
+	borderPlainStyle = asciiRenderer.NewStyle().
+		Border(lipgloss.ThickBorder(), false, false, false, true).
+		PaddingLeft(2)
+	borderColors := []lipgloss.Color{colorGreen, colorAmber, colorRed, colorMuted}
+	borderColorStyles = make(map[lipgloss.Color]lipgloss.Style, len(borderColors))
+	for _, c := range borderColors {
+		borderColorStyles[c] = trueColorRenderer.NewStyle().
+			Border(lipgloss.ThickBorder(), false, false, false, true).
+			BorderForeground(c).
+			PaddingLeft(2)
+	}
 	colors := []lipgloss.Color{
-		colorGreen, colorBrightGreen, colorWhite, colorDarkText,
+		colorGreen, colorBrightGreen, colorWhite,
 		colorSecondary, colorMuted, colorAmber, colorRed,
 	}
 	fgStyles = make(map[fgStyleKey]lipgloss.Style, len(colors)*2)
@@ -86,6 +103,19 @@ func (t Theme) renderer() *lipgloss.Renderer {
 		return trueColorRenderer
 	}
 	return asciiRenderer
+}
+
+func (t Theme) borderStyle(barColor lipgloss.Color) lipgloss.Style {
+	if !t.Color {
+		return borderPlainStyle
+	}
+	if st, ok := borderColorStyles[barColor]; ok {
+		return st
+	}
+	return trueColorRenderer.NewStyle().
+		Border(lipgloss.ThickBorder(), false, false, false, true).
+		BorderForeground(barColor).
+		PaddingLeft(2)
 }
 
 func (t Theme) renderFG(fg lipgloss.Color, bold bool, s string) string {
@@ -150,42 +180,26 @@ func (t Theme) boldGreen(s string) string { return t.renderFG(colorGreen, true, 
 // AccentDot returns the Spotify brand status dot in green (#1DB954).
 func (t Theme) AccentDot() string { return t.Green("●") }
 
-// StripANSI removes ANSI CSI, OSC, C1 control introducer, and 2-byte ESC sequences from s.
+// StripANSI removes ANSI CSI, OSC, DCS/SOS/PM/APC, C1 control introducers, and 2-byte/nF ESC sequences from s.
 func StripANSI(s string) string {
-	if !strings.ContainsAny(s, "\x1b\u009b\u009d") {
+	if !hasEscapeLead(s) {
 		return s
 	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); {
-		if s[i] == '\x1b' {
-			i = skipESCSequence(s, i)
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == 0x9b {
-			i = skipCSI(s, i+size)
-			continue
-		}
-		if r == 0x9d {
-			i = skipOSC(s, i+size)
-			continue
-		}
-		b.WriteRune(r)
-		i += size
-	}
-	return b.String()
+	return stripEscapes(s, false)
 }
 
-// SanitizeText strips ANSI CSI/OSC escape sequences and C0/C1 control characters
-// (including \r, \n, \x00..\x1f, \x7f, and U+0080..U+009f) while preserving valid UTF-8.
+// SanitizeText strips ANSI escape sequences, C0/C1 control characters
+// (including \r, \n, \x00..\x1f, \x7f, and U+0080..U+009f), Unicode line/paragraph
+// separators (U+2028..U+2029), and BiDi override/isolate controls (U+202A..U+202E,
+// U+2066..U+2069) while preserving valid UTF-8.
 func SanitizeText(s string) string {
-	if s == "" {
-		return ""
-	}
-	if isCleanPrintableASCII(s) {
+	if s == "" || isCleanUTF8(s) {
 		return s
 	}
+	return stripEscapes(s, true)
+}
+
+func stripEscapes(s string, stripControls bool) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); {
@@ -194,15 +208,11 @@ func SanitizeText(s string) string {
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == 0x9b {
-			i = skipCSI(s, i+size)
+		if next, ok := skipC1Introducer(s, i+size, r); ok {
+			i = next
 			continue
 		}
-		if r == 0x9d {
-			i = skipOSC(s, i+size)
-			continue
-		}
-		if r <= 0x1f || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		if stripControls && isForbiddenRune(r) {
 			i += size
 			continue
 		}
@@ -212,10 +222,60 @@ func SanitizeText(s string) string {
 	return b.String()
 }
 
-func isCleanPrintableASCII(s string) bool {
+func skipC1Introducer(s string, next int, r rune) (int, bool) {
+	switch r {
+	case 0x9b:
+		return skipCSI(s, next), true
+	case 0x9d:
+		return skipOSC(s, next), true
+	case 0x90, 0x98, 0x9e, 0x9f:
+		return skipStringSeq(s, next), true
+	default:
+		return 0, false
+	}
+}
+
+func isForbiddenRune(r rune) bool {
+	return r <= 0x1f || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
+		(r >= 0x2028 && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069)
+}
+
+func hasEscapeLead(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] >= 0x7f {
+		b := s[i]
+		if b == '\x1b' {
+			return true
+		}
+		if b == 0xc2 && i+1 < len(s) {
+			switch s[i+1] {
+			case 0x90, 0x98, 0x9b, 0x9d, 0x9e, 0x9f:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isCleanUTF8(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 {
 			return false
+		}
+		if b < 0x7f {
+			continue
+		}
+		if b == 0x7f {
+			return false
+		}
+		if b == 0xc2 && i+1 < len(s) && s[i+1] >= 0x80 && s[i+1] <= 0x9f {
+			return false
+		}
+		if b == 0xe2 && i+2 < len(s) {
+			b1, b2 := s[i+1], s[i+2]
+			if (b1 == 0x80 && b2 >= 0xa8 && b2 <= 0xae) || (b1 == 0x81 && b2 >= 0xa6 && b2 <= 0xa9) {
+				return false
+			}
 		}
 	}
 	return true
@@ -225,19 +285,41 @@ func skipESCSequence(s string, i int) int {
 	if i+1 >= len(s) {
 		return i + 1
 	}
-	switch s[i+1] {
+	next := s[i+1]
+	switch next {
 	case '[':
 		return skipCSI(s, i+2)
 	case ']':
 		return skipOSC(s, i+2)
-	default:
-		return i + 2
+	case 'P', 'X', '^', '_':
+		return skipStringSeq(s, i+2)
 	}
+	if next >= 0x20 && next <= 0x2f {
+		return skipNF(s, i+2)
+	}
+	return i + 2
+}
+
+func skipNF(s string, i int) int {
+	for i < len(s) {
+		c := s[i]
+		if c == '\x1b' {
+			return i
+		}
+		i++
+		if c >= 0x30 && c <= 0x7e {
+			return i
+		}
+	}
+	return i
 }
 
 func skipCSI(s string, i int) int {
 	for i < len(s) {
 		c := s[i]
+		if c == '\x1b' {
+			return i
+		}
 		i++
 		if c >= 0x40 && c <= 0x7e {
 			return i
@@ -251,6 +333,20 @@ func skipOSC(s string, i int) int {
 		if s[i] == '\x07' {
 			return i + 1
 		}
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '\\' {
+			return i + 2
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == 0x9c {
+			return i + size
+		}
+		i += size
+	}
+	return i
+}
+
+func skipStringSeq(s string, i int) int {
+	for i < len(s) {
 		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '\\' {
 			return i + 2
 		}

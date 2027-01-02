@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 )
 
 var errUnsupportedPlatform = errors.New("operation supported only on Windows")
@@ -15,6 +16,11 @@ func EnableSafeDLLSearch() error { return nil }
 
 // SystemDirectory returns an empty string on non-Windows platforms.
 func SystemDirectory() (string, error) { return "", nil }
+
+// EffectiveSystemDir returns ResolveSystemDir using SystemDirectory and SystemRoot.
+func EffectiveSystemDir() string {
+	return ResolveSystemDir(SystemDirectory, os.Getenv("SystemRoot"))
+}
 
 // KnownFolderProgramFiles returns an error on non-Windows platforms.
 func KnownFolderProgramFiles() (string, error) { return "", errUnsupportedPlatform }
@@ -27,6 +33,12 @@ func CurrentUserSID() (string, error) { return "", errUnsupportedPlatform }
 
 // DecodeOEM returns raw as a string on non-Windows platforms.
 func DecodeOEM(raw []byte) string { return string(raw) }
+
+// HideConsoleCmd is a no-op on non-Windows platforms.
+func HideConsoleCmd(_ *exec.Cmd) {}
+
+// LaunchDetached returns errUnsupportedPlatform on non-Windows platforms.
+func LaunchDetached(_ string, _ []string) error { return errUnsupportedPlatform }
 
 // IsReparsePoint reports whether path is a symlink on non-Windows platforms.
 func IsReparsePoint(path string) (bool, error) {
@@ -45,6 +57,7 @@ func IsReparsePoint(path string) (bool, error) {
 func IsElevated() bool { return os.Geteuid() == 0 }
 
 // EnsureAdminOwnedDir creates dir and verifies no symlink ancestors on non-Windows.
+// It intentionally skips IsElevated() on non-Windows so non-root Unix tests pass.
 func EnsureAdminOwnedDir(dir string, userReadOnly bool) error {
 	clean, err := cleanNonEmptyPath(dir)
 	if err != nil {
@@ -89,8 +102,17 @@ func VerifyAdminOwnedFile(path string) error {
 	return nil
 }
 
-// ApplyProtectedSDDL is a no-op on non-Windows platforms.
-func ApplyProtectedSDDL(path, sddl string) error { return nil }
+// ApplyProtectedSDDL validates path and is otherwise a no-op on non-Windows platforms.
+func ApplyProtectedSDDL(path, _ string) error {
+	_, err := cleanNonEmptyPath(path)
+	return err
+}
 
-// CopyFileDACL is a no-op on non-Windows platforms.
-func CopyFileDACL(src, dst string) error { return nil }
+// CopyFileDACL validates src and dst and is otherwise a no-op on non-Windows platforms.
+func CopyFileDACL(src, dst string) error {
+	if _, err := cleanNonEmptyPath(src); err != nil {
+		return err
+	}
+	_, err := cleanNonEmptyPath(dst)
+	return err
+}

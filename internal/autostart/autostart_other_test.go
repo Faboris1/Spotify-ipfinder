@@ -34,4 +34,11 @@ func TestUnsupportedOnNonWindows(t *testing.T) {
 	if err := UninstallElevated(context.Background()); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("UninstallElevated = %v; want ErrUnsupported", err)
 	}
+	if isLockedFileErr(errors.New("err")) {
+		t.Error("isLockedFileErr must be false on non-Windows")
+	}
+}
+
+func lockedTestErr() error {
+	return errors.New("not locked on non-windows")
 }

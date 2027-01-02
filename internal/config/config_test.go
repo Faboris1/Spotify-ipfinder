@@ -7,12 +7,23 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 	"github.com/Faboris1/Spotify-ipfinder/internal/sources"
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 )
+
+func setTestFallbackBase(t *testing.T, dir string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Setenv("LOCALAPPDATA", dir)
+	} else {
+		t.Setenv("XDG_CONFIG_HOME", dir)
+	}
+}
 
 func TestDefault(t *testing.T) {
 	t.Parallel()
@@ -171,7 +182,7 @@ func TestResolveDataDirInjected(t *testing.T) {
 	writable := t.TempDir()
 	missing := filepath.Join(writable, "does", "not", "exist")
 	local := t.TempDir()
-	t.Setenv("LOCALAPPDATA", local)
+	setTestFallbackBase(t, local)
 
 	tests := []struct {
 		name  string
@@ -181,8 +192,8 @@ func TestResolveDataDirInjected(t *testing.T) {
 	}{
 		{"writable exe dir", func() (string, error) { return writable, nil }, true, writable},
 		{"read-only mode keeps exe dir", func() (string, error) { return missing, nil }, false, missing},
-		{"unwritable falls back", func() (string, error) { return missing, nil }, true, filepath.Join(local, appDirName)},
-		{"exe lookup error falls back", func() (string, error) { return "", errors.New("boom") }, false, filepath.Join(local, appDirName)},
+		{"unwritable falls back", func() (string, error) { return missing, nil }, true, filepath.Join(local, winutil.AppDirName)},
+		{"exe lookup error falls back", func() (string, error) { return "", errors.New("boom") }, false, filepath.Join(local, winutil.AppDirName)},
 	}
 	for _, tt := range tests {
 		if got := resolveDataDir("", tt.allow, tt.exe); got != tt.want {
@@ -196,7 +207,7 @@ func TestFallbackDataDir(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", "")
 	t.Setenv("APPDATA", cfgBase)
 	t.Setenv("XDG_CONFIG_HOME", cfgBase)
-	if got := fallbackDataDir(); got != filepath.Join(cfgBase, appDirName) {
+	if got := fallbackDataDir(); got != filepath.Join(cfgBase, winutil.AppDirName) {
 		t.Errorf("user config fallback = %q; want under %q", got, cfgBase)
 	}
 
@@ -209,8 +220,8 @@ func TestFallbackDataDir(t *testing.T) {
 
 	// Read-only mode prefers existing fallback dir when exe dir has no data files.
 	local := t.TempDir()
-	t.Setenv("LOCALAPPDATA", local)
-	fb := filepath.Join(local, appDirName)
+	setTestFallbackBase(t, local)
+	fb := filepath.Join(local, winutil.AppDirName)
 	if err := os.MkdirAll(fb, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -446,51 +457,22 @@ func TestSaveErrors(t *testing.T) {
 	}
 }
 
-func TestSaveRenameFailureCleansUp(t *testing.T) {
-	orig := renameFile
-	t.Cleanup(func() { renameFile = orig })
-	calls := 0
-	renameFile = func(_, _ string) error {
-		calls++
-		return errors.New("rename denied")
-	}
-
+func TestSaveDirectoryTargetCleansUp(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	err := Save(filepath.Join(dir, "config.json"), Default())
-	if err == nil || !strings.Contains(err.Error(), "rename denied") {
-		t.Fatalf("error = %v; want wrapped rename error", err)
-	}
-	if calls != 4 {
-		t.Errorf("rename attempts = %d; want 4", calls)
-	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
-		t.Errorf("%d files left after failed Save; want none", len(entries))
-	}
-}
-
-func TestRenameWithRetrySucceedsAfterFailure(t *testing.T) {
-	orig := renameFile
-	t.Cleanup(func() { renameFile = orig })
-	calls := 0
-	renameFile = func(src, dst string) error {
-		calls++
-		if calls < 3 {
-			return errors.New("busy")
-		}
-		return orig(src, dst)
-	}
-
-	dir := t.TempDir()
-	src := filepath.Join(dir, "src")
-	dst := filepath.Join(dir, "dst")
-	if err := os.WriteFile(src, []byte("x"), 0o644); err != nil {
+	target := filepath.Join(dir, "config.json")
+	if err := os.Mkdir(target, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := renameWithRetry(src, dst); err != nil {
-		t.Fatalf("renameWithRetry: %v", err)
+	if err := Save(target, Default()); err == nil {
+		t.Fatal("error = nil; want error when target is directory")
 	}
-	if calls != 3 {
-		t.Errorf("calls = %d; want 3", calls)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "config.json" {
+		t.Errorf("unexpected entries after failed Save: %v", entries)
 	}
 }
 

@@ -2,7 +2,7 @@ package watchdog
 
 import (
 	"context"
-	"slices"
+	"sync"
 	"time"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/config"
@@ -13,6 +13,7 @@ import (
 )
 
 type scanProbeOutcome struct {
+	startedAt   time.Time
 	existing    []string
 	candidates  []string
 	localLoadOK bool
@@ -21,31 +22,26 @@ type scanProbeOutcome struct {
 	early       *ScanSummary
 }
 
-func (s *Service) runScanProbes(ctx context.Context, reason string, cfg config.Config, notify bool) scanProbeOutcome {
-	candidates, existingIPs, localLoadOK := s.gatherCandidates(ctx, cfg)
-	if len(candidates) == 0 {
-		sum := s.finishFailedScan(reason, cfg, i18n.T("watchdog.msg_no_candidates"), notify)
-		return scanProbeOutcome{early: &sum}
-	}
-
-	alive, err := s.d.Prober.CheckStage1(ctx, candidates)
-	if err != nil {
-		sum := s.finishCancelledOrErr(ctx, err, len(candidates))
-		return scanProbeOutcome{early: &sum}
-	}
-	if err := ctx.Err(); err != nil {
-		sum := s.finishCancelledOrErr(ctx, err, len(candidates))
-		return scanProbeOutcome{early: &sum}
-	}
-	if len(alive) == 0 {
-		sum := s.finishFailedScan(reason, cfg, i18n.T("watchdog.msg_no_alive"), notify)
-		return scanProbeOutcome{early: &sum}
-	}
-
+func (s *Service) buildScanChecks(ctx context.Context, cfg config.Config) []domains.DomainCheck {
 	checks := domains.DefaultDomains(cfg.ExtraCDN)
 	if s.d.FetchRegionalDomains != nil {
 		checks = domains.MergeRegionalChecks(checks, s.d.FetchRegionalDomains(ctx, nil))
 	}
+	return checks
+}
+
+func (s *Service) runScanProbes(ctx context.Context, reason string, cfg config.Config, notify bool) scanProbeOutcome {
+	startedAt := s.d.Now()
+	candidates, existingIPs, localLoadOK := s.gatherCandidates(ctx, cfg)
+	if len(candidates) == 0 {
+		sum := s.finishFailedScan(reason, cfg, 0, i18n.T("watchdog.msg_no_candidates"), notify)
+		return scanProbeOutcome{early: &sum}
+	}
+	alive, early := s.runStage1Probe(ctx, reason, cfg, candidates, notify)
+	if early != nil {
+		return scanProbeOutcome{early: early}
+	}
+	checks := s.buildScanChecks(ctx, cfg)
 	results, err := s.d.Prober.FullCheck(ctx, alive, checks)
 	if err != nil {
 		sum := s.finishCancelledOrErr(ctx, err, len(candidates))
@@ -56,12 +52,30 @@ func (s *Service) runScanProbes(ctx context.Context, reason string, cfg config.C
 		return scanProbeOutcome{early: &sum}
 	}
 	return scanProbeOutcome{
+		startedAt:   startedAt,
 		existing:    existingIPs,
 		candidates:  candidates,
 		localLoadOK: localLoadOK,
 		checks:      checks,
 		results:     results,
 	}
+}
+
+func (s *Service) runStage1Probe(ctx context.Context, reason string, cfg config.Config, candidates []string, notify bool) ([]string, *ScanSummary) {
+	alive, err := s.d.Prober.CheckStage1(ctx, candidates)
+	if err != nil {
+		sum := s.finishCancelledOrErr(ctx, err, len(candidates))
+		return nil, &sum
+	}
+	if err := ctx.Err(); err != nil {
+		sum := s.finishCancelledOrErr(ctx, err, len(candidates))
+		return nil, &sum
+	}
+	if len(alive) == 0 {
+		sum := s.finishFailedScan(reason, cfg, len(candidates), i18n.T("watchdog.msg_no_alive"), notify)
+		return nil, &sum
+	}
+	return alive, nil
 }
 
 // FullScanAndApply performs a single-flight candidate fetch, Stage 1 filter,
@@ -79,7 +93,7 @@ func (s *Service) FullScanAndApply(ctx context.Context, reason string, allowUAC 
 	if out.early != nil {
 		return *out.early
 	}
-	return s.processScanResults(ctx, reason, cfg, out.existing, out.candidates, out.localLoadOK, out.checks, out.results, allowUAC, notify)
+	return s.processScanResults(ctx, reason, cfg, out, allowUAC, notify)
 }
 
 // FullScanOnly discovers and persists working IPs without modifying hosts,
@@ -115,12 +129,12 @@ func (s *Service) recordScanEntries(now time.Time, entries []storage.ResultEntry
 func (s *Service) finishDiscoverResults(reason string, cfg config.Config, prevState State, prevStatus string, out scanProbeOutcome) ScanSummary {
 	now := s.d.Now()
 	entries, workingIPs, working := toResultEntries(out.results, cfg.MinPassedDomains)
-	s.persistScanOutputs(now, cfg, out.existing, workingIPs, out.localLoadOK, entries, len(out.checks))
+	s.persistScanOutputs(now, now.Sub(out.startedAt), cfg, out.existing, workingIPs, out.localLoadOK, entries, len(out.checks))
 	s.recordScanEntries(now, entries)
 
 	summary := ScanSummary{Scanned: len(out.candidates), Working: len(working), Results: out.results}
 	if len(working) == 0 {
-		summary.Message = s.finishFailedScan(reason, cfg, i18n.T("watchdog.msg_no_working"), false).Message
+		summary.Message = s.finishFailedScan(reason, cfg, len(out.candidates), i18n.T("watchdog.msg_no_working"), false).Message
 		return summary
 	}
 
@@ -197,14 +211,17 @@ func (s *Service) endScan() {
 	s.scanning = false
 	if s.snap.State == StateScanning {
 		s.restoreFromScanningLocked()
-		e := s.appendEventLocked(eventWarn, s.snap.StatusText)
-		ev = &e
+		if s.snap.State != StatePaused {
+			e := s.appendEventLocked(eventWarn, s.snap.StatusText)
+			ev = &e
+		}
 	}
 	s.mu.Unlock()
 	if ev != nil {
 		s.dispatchEvent(*ev)
 	}
 	s.emitUpdate()
+	s.wake()
 }
 
 func (s *Service) restoreFromScanningLocked() {
@@ -238,40 +255,71 @@ func (s *Service) gatherCandidates(ctx context.Context, cfg config.Config) (cand
 		seen[ip] = struct{}{}
 		candidates = append(candidates, ip)
 	}
-
-	if s.d.DataDir != "" {
-		loaded, err := s.d.LoadIPs(s.ipsPath())
-		if err != nil {
-			s.recordEvent(eventWarn, i18n.Tf("watchdog.event_ips_read_err", err.Error()))
-		} else {
-			localLoadOK = true
-			existing = loaded
-			for _, ip := range loaded {
-				add(ip)
-			}
-		}
+	existing, localLoadOK = s.addLocalCandidates(add)
+	s.addHostsCandidates(add)
+	online, onlineWarn, smart, smartWarn := s.fetchRemoteCandidates(ctx, cfg)
+	s.recordCappedWarnings(onlineWarn, 5)
+	for _, ip := range online {
+		add(ip)
 	}
+	s.recordCappedWarnings(smartWarn, 5)
+	for _, ip := range smart {
+		add(ip)
+	}
+	return candidates, existing, localLoadOK
+}
+
+func (s *Service) addLocalCandidates(add func(string)) ([]string, bool) {
+	if s.d.DataDir == "" {
+		return nil, false
+	}
+	loaded, err := s.d.LoadIPs(s.ipsPath())
+	if err != nil {
+		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_ips_read_err", err.Error()))
+		return nil, false
+	}
+	for _, ip := range loaded {
+		add(ip)
+	}
+	return loaded, true
+}
+
+func (s *Service) addHostsCandidates(add func(string)) {
 	st, err := s.d.ReadStatus(s.d.HostsPath, s.backupDir())
 	if err != nil {
 		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_hosts_read_err", err.Error()))
-	} else if st.Active && st.IP != "" {
+		return
+	}
+	if st.Active && st.IP != "" {
 		add(st.IP)
 	}
+}
+
+func (s *Service) fetchRemoteCandidates(ctx context.Context, cfg config.Config) (online, onlineWarn, smart, smartWarn []string) {
+	if s.d.FetchOnlineIPs == nil && s.d.FetchSmartCandidates == nil {
+		return nil, nil, nil, nil
+	}
+	if s.d.FetchOnlineIPs != nil && s.d.FetchSmartCandidates != nil {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			online, onlineWarn = s.d.FetchOnlineIPs(ctx, cfg.ListURLs, nil, 0)
+		}()
+		go func() {
+			defer wg.Done()
+			smart, smartWarn = s.d.FetchSmartCandidates(ctx, nil)
+		}()
+		wg.Wait()
+		return online, onlineWarn, smart, smartWarn
+	}
 	if s.d.FetchOnlineIPs != nil {
-		online, warnings := s.d.FetchOnlineIPs(ctx, cfg.ListURLs, nil, 0)
-		s.recordCappedWarnings(warnings, 0)
-		for _, ip := range online {
-			add(ip)
-		}
+		online, onlineWarn = s.d.FetchOnlineIPs(ctx, cfg.ListURLs, nil, 0)
 	}
 	if s.d.FetchSmartCandidates != nil {
-		smart, warnings := s.d.FetchSmartCandidates(ctx, nil)
-		s.recordCappedWarnings(warnings, 5)
-		for _, ip := range smart {
-			add(ip)
-		}
+		smart, smartWarn = s.d.FetchSmartCandidates(ctx, nil)
 	}
-	return candidates, existing, localLoadOK
+	return online, onlineWarn, smart, smartWarn
 }
 
 func (s *Service) recordCappedWarnings(warnings []string, limit int) {
@@ -305,45 +353,68 @@ func (s *Service) finishCancelledOrErr(ctx context.Context, err error, scanned i
 	return ScanSummary{Scanned: scanned, Message: msg}
 }
 
-func (s *Service) finishFailedScan(reason string, cfg config.Config, msg string, notify bool) ScanSummary {
+func (s *Service) finishFailedScan(reason string, cfg config.Config, scanned int, msg string, notify bool) ScanSummary {
 	now := s.d.Now()
+	var ev Event
+	paused := false
 	s.mu.Lock()
-	if reason == "watchdog" {
-		s.lastFailedScan = now
-		s.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.FailedScanCooldownSec) * time.Second)
+	switch {
+	case !s.cfg.Watchdog.Enabled:
+		paused = true
+		s.snap.State = StatePaused
+		s.snap.StatusText = i18n.T("watchdog.status_disabled")
+		s.snap.NextCheckAt = time.Time{}
+	case s.snap.ManualPaused:
+		paused = true
+		s.snap.State = StatePaused
+		s.snap.StatusText = i18n.T("watchdog.status_paused")
+		s.snap.NextCheckAt = time.Time{}
+	default:
+		if reason == "watchdog" {
+			s.lastFailedScan = now
+			s.snap.NextCheckAt = now.Add(failedScanCooldownDur(cfg))
+		}
+		s.snap.State = StateError
+		s.snap.StatusText = msg
 	}
-	s.snap.State = StateError
-	s.snap.StatusText = msg
-	ev := s.appendEventLocked(eventWarn, msg)
+	ev = s.appendEventLocked(eventWarn, msg)
 	s.mu.Unlock()
 	s.dispatchEvent(ev)
-	if notify {
+	if notify && !paused {
 		s.notify(i18n.T("watchdog.notify_title"), msg)
 	}
-	return ScanSummary{Message: msg}
+	return ScanSummary{Scanned: scanned, Message: msg}
 }
 
 func (s *Service) processScanResults(
 	ctx context.Context,
 	reason string,
 	cfg config.Config,
-	existing, candidates []string,
-	localLoadOK bool,
-	checks []domains.DomainCheck,
-	results []probe.IPResult,
+	out scanProbeOutcome,
 	allowUAC, notify bool,
 ) ScanSummary {
 	now := s.d.Now()
-	entries, workingIPs, working := toResultEntries(results, cfg.MinPassedDomains)
-	s.persistScanOutputs(now, cfg, existing, workingIPs, localLoadOK, entries, len(checks))
+	entries, workingIPs, working := toResultEntries(out.results, cfg.MinPassedDomains)
+	s.persistScanOutputs(now, now.Sub(out.startedAt), cfg, out.existing, workingIPs, out.localLoadOK, entries, len(out.checks))
 	s.recordScanEntries(now, entries)
 
-	summary := ScanSummary{Scanned: len(candidates), Working: len(working), Results: results}
+	summary := ScanSummary{Scanned: len(out.candidates), Working: len(working), Results: out.results}
 	if len(working) == 0 {
-		summary.Message = s.finishFailedScan(reason, cfg, i18n.T("watchdog.msg_no_working"), notify).Message
+		summary.Message = s.finishFailedScan(reason, cfg, len(out.candidates), i18n.T("watchdog.msg_no_working"), notify).Message
 		return summary
 	}
+	return s.applyOrStoreBest(ctx, reason, cfg, now, working, summary, allowUAC, notify)
+}
 
+func (s *Service) applyOrStoreBest(
+	ctx context.Context,
+	reason string,
+	cfg config.Config,
+	now time.Time,
+	working []probe.IPResult,
+	summary ScanSummary,
+	allowUAC, notify bool,
+) ScanSummary {
 	best := working[0]
 	overrides, coverIP := selectCoverOverrides(working)
 	if coverIP != "" {
@@ -368,110 +439,4 @@ func (s *Service) processScanResults(
 	summary.NeedsAdmin = applied.NeedsAdmin
 	summary.Message = applied.Message
 	return summary
-}
-
-var coverFallbackDomains = []string{"misc.scdn.co", "i.scdn.co"}
-
-func selectCoverOverrides(working []probe.IPResult) (map[string]string, string) {
-	if len(working) < 2 {
-		return nil, ""
-	}
-	bestPassed := make(map[string]struct{}, len(working[0].PassedDomains))
-	for _, d := range working[0].PassedDomains {
-		bestPassed[d] = struct{}{}
-	}
-	var overrides map[string]string
-	for _, dom := range coverFallbackDomains {
-		if _, ok := bestPassed[dom]; ok {
-			continue
-		}
-		if ip := findFallbackIPForDomain(working[1:], dom); ip != "" {
-			if overrides == nil {
-				overrides = make(map[string]string)
-			}
-			overrides[dom] = ip
-		}
-	}
-	return overrides, primaryCoverOverrideIP(overrides)
-}
-
-func findFallbackIPForDomain(candidates []probe.IPResult, domain string) string {
-	for _, r := range candidates {
-		if slices.Contains(r.PassedDomains, domain) {
-			return r.IP
-		}
-	}
-	return ""
-}
-
-func primaryCoverOverrideIP(overrides map[string]string) string {
-	for _, dom := range coverFallbackDomains {
-		if ip := overrides[dom]; ip != "" {
-			return ip
-		}
-	}
-	return ""
-}
-
-func coverFallbackFromDomainIPs(primaryIP string, domainIPs map[string]string) string {
-	if primaryIP == "" || len(domainIPs) == 0 {
-		return ""
-	}
-	for _, dom := range coverFallbackDomains {
-		if ip := domainIPs[dom]; ip != "" && ip != primaryIP {
-			return ip
-		}
-	}
-	return ""
-}
-
-func toResultEntries(results []probe.IPResult, minPass int) ([]storage.ResultEntry, []string, []probe.IPResult) {
-	entries := make([]storage.ResultEntry, 0, len(results))
-	var workingIPs []string
-	var working []probe.IPResult
-	for _, r := range results {
-		ok := r.PassedCount >= minPass
-		entries = append(entries, storage.ResultEntry{
-			IP:            r.IP,
-			PassedCount:   r.PassedCount,
-			TotalDomains:  r.TotalDomains,
-			Latency:       r.Latency,
-			LatencyFailed: r.LatencyFailed,
-			Working:       ok,
-			PassedDomains: slices.Clone(r.PassedDomains),
-			FailedDomains: slices.Clone(r.FailedDomains),
-		})
-		if ok {
-			workingIPs = append(workingIPs, r.IP)
-			working = append(working, r)
-		}
-	}
-	return entries, workingIPs, working
-}
-
-func (s *Service) persistScanOutputs(now time.Time, cfg config.Config, existing, workingIPs []string, localLoadOK bool, entries []storage.ResultEntry, totalDomains int) {
-	if s.d.DataDir == "" {
-		return
-	}
-	if err := s.d.WriteResults(s.resultsPath(), now, entries, totalDomains, cfg.MinPassedDomains); err != nil {
-		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_results_txt_err", err.Error()))
-	}
-	if err := s.d.SaveResultsJSON(s.resultsJSONPath(), storage.ResultsSnapshot{
-		Timestamp:    now,
-		TotalDomains: totalDomains,
-		MinPass:      cfg.MinPassedDomains,
-		Results:      entries,
-	}); err != nil {
-		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_results_json_err", err.Error()))
-	}
-	if len(workingIPs) == 0 {
-		return
-	}
-	if !localLoadOK {
-		s.recordEvent(eventWarn, i18n.T("watchdog.event_ips_skip"))
-		return
-	}
-	if err := s.d.SaveIPs(s.ipsPath(), existing, workingIPs, cfg.PruneDead); err != nil {
-		s.recordEvent(eventWarn, i18n.Tf("watchdog.event_ips_save_err", err.Error()))
-	}
 }

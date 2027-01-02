@@ -129,6 +129,58 @@ func TestParseIPv4(t *testing.T) {
 	}
 }
 
+func TestIsPublicIPv4MatchesRFC6890Prefixes(t *testing.T) {
+	nonPublic := []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.88.99.0/24"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
+	wantPublic := func(a netip.Addr) bool {
+		for _, p := range nonPublic {
+			if p.Contains(a) {
+				return false
+			}
+		}
+		return true
+	}
+	check := func(a netip.Addr) {
+		if got, want := IsPublicIPv4(a), wantPublic(a); got != want {
+			t.Errorf("IsPublicIPv4(%s) = %v; want %v", a, got, want)
+		}
+	}
+	// Check every prefix start/end and +/- 1 neighbor, plus every first octet.
+	for _, p := range nonPublic {
+		start := p.Addr()
+		check(start)
+		if prev := start.Prev(); prev.Is4() {
+			check(prev)
+		}
+		b := start.As4()
+		bits := 32 - p.Bits()
+		endVal := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]) | ((uint32(1) << bits) - 1)
+		end := netip.AddrFrom4([4]byte{byte(endVal >> 24), byte(endVal >> 16), byte(endVal >> 8), byte(endVal)})
+		check(end)
+		if next := end.Next(); next.Is4() {
+			check(next)
+		}
+	}
+	for first := range 256 {
+		check(netip.AddrFrom4([4]byte{byte(first), 1, 2, 3}))
+	}
+}
+
 func TestParseIPv4Candidates(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -185,17 +237,46 @@ not-an-ip open.spotify.com
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ParseIPv4Candidates(strings.NewReader(tt.input))
+			got, err := ParseIPv4CandidatesErr(strings.NewReader(tt.input))
+			if err != nil {
+				t.Fatalf("ParseIPv4CandidatesErr() error = %v", err)
+			}
 			if !slices.Equal(got, tt.want) {
-				t.Errorf("ParseIPv4Candidates() = %v; want %v", got, tt.want)
+				t.Errorf("ParseIPv4CandidatesErr() = %v; want %v", got, tt.want)
 			}
 		})
 	}
 
 	t.Run("nil reader", func(t *testing.T) {
-		got := ParseIPv4Candidates(nil)
+		got, err := ParseIPv4CandidatesErr(nil)
+		if err != nil {
+			t.Fatalf("ParseIPv4CandidatesErr(nil) error = %v", err)
+		}
 		if got != nil {
-			t.Errorf("ParseIPv4Candidates(nil) = %v; want nil", got)
+			t.Errorf("ParseIPv4CandidatesErr(nil) = %v; want nil", got)
+		}
+	})
+
+	t.Run("unicode whitespace and strict ipv4 edge cases", func(t *testing.T) {
+		input := "\u00a08.8.4.4\u2003ok\n01.2.3.4\n1.02.3.4\n256.1.1.1\n1.2.3.4.5\n1.2.3\n1.2.3.a\n0.0.0.0\n1.2.3.4\n"
+		got, err := ParseIPv4CandidatesErr(strings.NewReader(input))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"8.8.4.4", "1.2.3.4"}
+		if !slices.Equal(got, want) {
+			t.Errorf("got = %v; want %v", got, want)
+		}
+	})
+
+	t.Run("single oversized line exceeding 10 MB cap", func(t *testing.T) {
+		r := &repeatReader{
+			chunk:     []byte("a"),
+			remaining: (10 << 20) + 100,
+		}
+		got, err := ParseIPv4CandidatesErr(r)
+		if err == nil || got != nil {
+			t.Fatalf("got=(%v, %v); want (nil, error)", got, err)
 		}
 	})
 }

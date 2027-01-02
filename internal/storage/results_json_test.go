@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Faboris1/Spotify-ipfinder/internal/fsutil"
 )
 
 func sampleSnapshot() ResultsSnapshot {
@@ -181,20 +183,13 @@ func TestSaveResultsJSONEncodeError(t *testing.T) {
 	}
 }
 
-func TestReplaceWithRetryFailures(t *testing.T) {
+func TestWriteStorageFileInvalidTarget(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	src := filepath.Join(dir, "src.tmp")
-	if err := os.WriteFile(src, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := replaceWithRetry(src, dir); err == nil {
+	if err := writeStorageFile(dir, []byte("x")); err == nil {
 		t.Error("replacing a directory: error = nil")
 	}
-	if err := replaceWithRetry(filepath.Join(dir, "missing.tmp"), filepath.Join(dir, "dst")); err == nil {
-		t.Error("missing source: error = nil")
-	}
-	if err := checkReplaceTarget(filepath.Join(dir, "a\x00b")); err == nil {
+	if err := fsutil.CheckReplaceTarget(filepath.Join(dir, "a\x00b")); err == nil {
 		t.Error("invalid target path: error = nil")
 	}
 }

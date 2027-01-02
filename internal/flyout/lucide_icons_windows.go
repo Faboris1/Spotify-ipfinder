@@ -32,6 +32,14 @@ const (
 	lucideIconCount
 )
 
+const (
+	svgPathShieldOutline = "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"
+	svgPathRadioInnerA   = "M16.247 7.761a6 6 0 0 1 0 8.478"
+	svgPathRadioInnerB   = "M7.753 16.239a6 6 0 0 1 0-8.478"
+	svgPathRadioOuterA   = "M19.075 4.933a10 10 0 0 1 0 14.134"
+	svgPathRadioOuterB   = "M4.925 19.067a10 10 0 0 1 0-14.134"
+)
+
 // lucideIconSpecs holds the exact official 0 0 24 24 SVG path and circle
 // definitions from lucide.dev (stroke-width 2, round cap/join, zero fill).
 var lucideIconSpecs = [lucideIconCount]svgIconSpec{
@@ -64,15 +72,13 @@ var lucideIconSpecs = [lucideIconCount]svgIconSpec{
 	lucideShieldCheck: {
 		name: "shield-check",
 		paths: []string{
-			"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
+			svgPathShieldOutline,
 			"m9 12 2 2 4-4",
 		},
 	},
 	lucideShield: {
-		name: "shield",
-		paths: []string{
-			"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
-		},
+		name:  "shield",
+		paths: []string{svgPathShieldOutline},
 	},
 	lucideTrash2: {
 		name: "trash-2",
@@ -149,10 +155,10 @@ var lucideIconSpecs = [lucideIconCount]svgIconSpec{
 	lucideRadio: {
 		name: "radio",
 		paths: []string{
-			"M16.247 7.761a6 6 0 0 1 0 8.478",
-			"M19.075 4.933a10 10 0 0 1 0 14.134",
-			"M4.925 19.067a10 10 0 0 1 0-14.134",
-			"M7.753 16.239a6 6 0 0 1 0-8.478",
+			svgPathRadioInnerA,
+			svgPathRadioOuterA,
+			svgPathRadioOuterB,
+			svgPathRadioInnerB,
 		},
 		circles: []svgCircle{{12, 12, 2}},
 	},
@@ -199,18 +205,12 @@ func lucideRadioLayerCommands() [3][]svgCmd {
 				circles: []svgCircle{{12, 12, 2}},
 			},
 			{
-				name: "radio-inner",
-				paths: []string{
-					"M16.247 7.761a6 6 0 0 1 0 8.478",
-					"M7.753 16.239a6 6 0 0 1 0-8.478",
-				},
+				name:  "radio-inner",
+				paths: []string{svgPathRadioInnerA, svgPathRadioInnerB},
 			},
 			{
-				name: "radio-outer",
-				paths: []string{
-					"M19.075 4.933a10 10 0 0 1 0 14.134",
-					"M4.925 19.067a10 10 0 0 1 0-14.134",
-				},
+				name:  "radio-outer",
+				paths: []string{svgPathRadioOuterA, svgPathRadioOuterB},
 			},
 		}
 		for i := range specs {
@@ -223,5 +223,5 @@ func lucideRadioLayerCommands() [3][]svgCmd {
 }
 
 func drawLucideIcon(gp *gpGraphics, id lucideIconID, cx, cy, size float32, argb uint32) {
-	drawSVGCommands(gp, lucideIconCommands(id), cx, cy, size, argb)
+	drawCachedSVG(gp, int(id), lucideIconCommands(id), cx, cy, size, argb)
 }

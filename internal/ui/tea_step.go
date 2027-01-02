@@ -15,6 +15,8 @@ import (
 const (
 	spinnerInterval = 80 * time.Millisecond
 	defaultBarWidth = 20
+	fullBarConst    = "████████████████████" // 20 x U+2588 (3 UTF-8 bytes each)
+	emptyBarConst   = "░░░░░░░░░░░░░░░░░░░░" // 20 x U+2591 (3 UTF-8 bytes each)
 )
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -29,10 +31,20 @@ func RenderProgressBar(t Theme, done, total, width int) string {
 		if done >= total {
 			filled = width
 		} else {
-			filled = done * width / total
+			filled = int(int64(done) * int64(width) / int64(total))
 		}
 	}
-	return t.Green(strings.Repeat("█", filled)) + t.Muted(strings.Repeat("░", width-filled))
+	return t.Green(barSlice(fullBarConst, "█", filled)) + t.Muted(barSlice(emptyBarConst, "░", width-filled))
+}
+
+func barSlice(precomputed, glyph string, count int) string {
+	if count <= 0 {
+		return ""
+	}
+	if count <= defaultBarWidth {
+		return precomputed[:count*3]
+	}
+	return strings.Repeat(glyph, count)
 }
 
 // StepReporter receives live progress updates from a RunStep worker.
@@ -51,37 +63,46 @@ type noopStepReporter struct{}
 
 func (noopStepReporter) Update(int, int, string) {}
 
+type stepSnapshot struct {
+	done   int
+	total  int
+	detail string
+}
+
 type stepProgressState struct {
-	done   atomic.Int64
-	total  atomic.Int64
-	detail atomic.Value // string
+	snap atomic.Pointer[stepSnapshot]
 }
 
 func (s *stepProgressState) update(done, total int, detail string) {
 	for {
-		cur := s.done.Load()
-		if int64(done) <= cur || s.done.CompareAndSwap(cur, int64(done)) {
-			break
+		cur := s.snap.Load()
+		next := stepSnapshot{done: done, total: total, detail: detail}
+		if cur != nil {
+			if next.done < cur.done {
+				next.done = cur.done
+				next.detail = cur.detail
+			} else if next.detail == "" {
+				next.detail = cur.detail
+			}
+			if next.total < cur.total {
+				next.total = cur.total
+			}
+			if next == *cur {
+				return
+			}
 		}
-	}
-	for {
-		cur := s.total.Load()
-		if int64(total) <= cur || s.total.CompareAndSwap(cur, int64(total)) {
-			break
+		if s.snap.CompareAndSwap(cur, &next) {
+			return
 		}
-	}
-	if detail != "" {
-		s.detail.Store(detail)
 	}
 }
 
 func (s *stepProgressState) load() (done, total int, detail string) {
-	done = int(s.done.Load())
-	total = int(s.total.Load())
-	if v, ok := s.detail.Load().(string); ok {
-		detail = v
+	cur := s.snap.Load()
+	if cur == nil {
+		return 0, 0, ""
 	}
-	return done, total, detail
+	return cur.done, cur.total, cur.detail
 }
 
 type teaStepReporter struct {
@@ -97,12 +118,6 @@ func (r teaStepReporter) Update(done, total int, detail string) {
 }
 
 type stepTickMsg time.Time
-
-type stepProgressMsg struct {
-	done   int
-	total  int
-	detail string
-}
 
 type stepDoneMsg struct {
 	outcome StepOutcome
@@ -156,11 +171,6 @@ func (m stepModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.frame = (m.frame + 1) % len(spinnerFrames)
 		return m, stepTickCmd()
-	case stepProgressMsg:
-		m.done = msg.done
-		m.total = msg.total
-		m.detail = msg.detail
-		return m, nil
 	case stepDoneMsg:
 		m.finished = true
 		m.outcome = msg.outcome
@@ -185,7 +195,7 @@ func (m stepModel) View() string {
 	b.WriteString(textIndent)
 	b.WriteString(m.theme.Green(spinnerFrames[m.frame]))
 	b.WriteByte(' ')
-	b.WriteString(m.theme.BoldWhite(m.label))
+	b.WriteString(m.theme.BoldWhite(SanitizeText(m.label)))
 	if m.total > 0 {
 		b.WriteString("  ")
 		b.WriteString(RenderProgressBar(m.theme, m.done, m.total, defaultBarWidth))
@@ -193,7 +203,7 @@ func (m stepModel) View() string {
 	}
 	if m.detail != "" {
 		b.WriteString("  ")
-		b.WriteString(m.theme.Muted(m.detail))
+		b.WriteString(m.theme.Muted(SanitizeText(m.detail)))
 	}
 	b.WriteByte('\n')
 	return b.String()
@@ -211,15 +221,7 @@ func RunStep(ctx context.Context, out io.Writer, t Theme, label string, work fun
 	var progress stepProgressState
 	model := newStepModel(t, label)
 	model.progress = &progress
-	opts := []tea.ProgramOption{
-		tea.WithOutput(out),
-		tea.WithInput(nil),
-		tea.WithContext(ctx),
-	}
-	if ctx != nil {
-		opts = append(opts, tea.WithoutSignalHandler())
-	}
-	prog := tea.NewProgram(model, opts...)
+	prog := newInlineProgram(ctx, nil, out, model)
 	var (
 		wg      sync.WaitGroup
 		workErr error

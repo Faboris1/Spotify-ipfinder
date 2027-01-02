@@ -62,10 +62,13 @@ var (
 	flyoutClassOnce sync.Once
 	flyoutClassErr  error
 	dpiAwareOnce    sync.Once
-	flyoutWndProc   = syscall.NewCallback(wndProc)
+	flyoutWndProc   uintptr
+	cursorHand      uintptr
 	activeFlyouts   sync.Map // map[uintptr]*Window
 	flyoutClassName = "SpotifyIPFinderFlyoutWindow"
 )
+
+const errClassAlreadyExists = syscall.Errno(1410)
 
 const (
 	wsPopup        = 0x80000000
@@ -171,6 +174,8 @@ type trackMouseEventData struct {
 
 func registerFlyoutClass() error {
 	flyoutClassOnce.Do(func() {
+		flyoutWndProc = syscall.NewCallback(wndProc)
+		cursorHand, _, _ = procLoadCursorW.Call(0, idcHand)
 		hInst, _, _ := procGetModuleHandleW.Call(0)
 		cls, err := syscall.UTF16PtrFromString(flyoutClassName)
 		if err != nil {
@@ -189,7 +194,7 @@ func registerFlyoutClass() error {
 		atom, _, callErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 		runtime.KeepAlive(cls)
 		runtime.KeepAlive(&wc)
-		if atom == 0 && callErr != syscall.Errno(1410) {
+		if atom == 0 && callErr != errClassAlreadyExists {
 			flyoutClassErr = fmt.Errorf("RegisterClassExW failed: %v", callErr)
 		}
 	})
@@ -271,6 +276,8 @@ func queryMonitorDPI(x, y int32, hwnd uintptr) int {
 	if mon != 0 && procGetDpiForMonitor.Find() == nil {
 		var dpiX, dpiY uint32
 		r, _, _ := procGetDpiForMonitor.Call(mon, mdtEffectiveDPI, uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY)))
+		runtime.KeepAlive(&dpiX)
+		runtime.KeepAlive(&dpiY)
 		if r == 0 && dpiX > 0 {
 			return int(dpiX)
 		}
@@ -292,7 +299,9 @@ func queryWorkArea(x, y int32) Rect {
 	if mon != 0 {
 		var mi monitorInfo
 		mi.cbSize = uint32(unsafe.Sizeof(mi))
-		if ok, _, _ := procGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi))); ok != 0 {
+		ok, _, _ := procGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi)))
+		runtime.KeepAlive(&mi)
+		if ok != 0 {
 			return Rect{
 				X: float32(mi.rcWork.left),
 				Y: float32(mi.rcWork.top),
@@ -304,10 +313,19 @@ func queryWorkArea(x, y int32) Rect {
 	return Rect{0, 0, 1920, 1040}
 }
 
-func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
-	if v, ok := activeFlyouts.Load(hwnd); ok {
-		return v.(*Window).handleMessage(msg, wParam, lParam)
-	}
+func defWindowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
 	return r
+}
+
+func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr) {
+	defer func() {
+		if recover() != nil {
+			ret = defWindowProc(hwnd, msg, wParam, lParam)
+		}
+	}()
+	if v, ok := activeFlyouts.Load(hwnd); ok {
+		return v.(*Window).handleMessage(hwnd, msg, wParam, lParam)
+	}
+	return defWindowProc(hwnd, msg, wParam, lParam)
 }

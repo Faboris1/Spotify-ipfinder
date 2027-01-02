@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
@@ -32,10 +33,21 @@ var nonPublicIPv6Prefixes = []netip.Prefix{
 	netip.MustParsePrefix("2001:2::/48"),   // Benchmarking (RFC 5180)
 	netip.MustParsePrefix("2001:10::/28"),  // ORCHIDv1 (RFC 4843)
 	netip.MustParsePrefix("2001:20::/28"),  // ORCHIDv2 (RFC 7343)
+	netip.MustParsePrefix("2001:30::/28"),  // Drone Remote ID (RFC 9374)
 	netip.MustParsePrefix("2001:db8::/32"), // Documentation (RFC 3849)
 	netip.MustParsePrefix("2002::/16"),     // 6to4 (RFC 3056)
 	netip.MustParsePrefix("3fff::/20"),     // Documentation (RFC 9637)
 }
+
+type envProxyCacheEntry struct {
+	upper string
+	lower string
+	host  string
+	port  string
+	ok    bool
+}
+
+var envProxyCache atomic.Pointer[envProxyCacheEntry]
 
 // LookupNetIPFunc resolves a hostname to IP addresses.
 type LookupNetIPFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
@@ -45,8 +57,8 @@ type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, 
 
 // IsPublicAddr reports whether addr is a globally routable public IP address.
 // IPv4 addresses are validated via iputil.IsPublicIPv4. IPv6 addresses must be
-// unzoned addresses within 2000::/3 outside Teredo, benchmarking, ORCHID, 6to4,
-// and documentation prefixes.
+// unzoned addresses within 2000::/3 outside Teredo, benchmarking, ORCHID,
+// Drone Remote ID, 6to4, and documentation prefixes.
 func IsPublicAddr(addr netip.Addr) bool {
 	if !addr.IsValid() || addr.Zone() != "" || addr.Is4In6() {
 		return false
@@ -74,7 +86,19 @@ func IsPublicAddr(addr netip.Addr) bool {
 // dialing that exact proxy host:port is permitted even if it resolves to a
 // loopback or private address so HTTPS proxies continue to work.
 // All direct (non-proxy) targets must resolve exclusively to public addresses.
+// For transports with Proxy: nil, prefer NewStrictDirectDialContext.
 func NewSafeDialContext(lookup LookupNetIPFunc, dial DialContextFunc, perAttempt time.Duration) DialContextFunc {
+	return newDialContext(lookup, dial, perAttempt, true)
+}
+
+// NewStrictDirectDialContext returns a DialContext function for transports with
+// Proxy: nil (direct connections). Unlike NewSafeDialContext, it NEVER exempts
+// HTTPS_PROXY/https_proxy host:port from public-IP validation.
+func NewStrictDirectDialContext(lookup LookupNetIPFunc, dial DialContextFunc, perAttempt time.Duration) DialContextFunc {
+	return newDialContext(lookup, dial, perAttempt, false)
+}
+
+func newDialContext(lookup LookupNetIPFunc, dial DialContextFunc, perAttempt time.Duration, allowEnvProxy bool) DialContextFunc {
 	if lookup == nil {
 		lookup = net.DefaultResolver.LookupNetIP
 	}
@@ -91,8 +115,8 @@ func NewSafeDialContext(lookup LookupNetIPFunc, dial DialContextFunc, perAttempt
 		if err != nil {
 			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
 		}
-		allowPrivate := isConfiguredEnvProxy(host, port)
-		targets, err := resolveTargets(ctx, lookup, host, allowPrivate, perAttempt)
+		allowPrivate := allowEnvProxy && isConfiguredEnvProxy(host, port)
+		targets, err := resolveTargets(ctx, lookup, network, host, allowPrivate, perAttempt)
 		if err != nil {
 			return nil, err
 		}
@@ -100,7 +124,24 @@ func NewSafeDialContext(lookup LookupNetIPFunc, dial DialContextFunc, perAttempt
 	}
 }
 
-func resolveTargets(ctx context.Context, lookup LookupNetIPFunc, host string, allowPrivate bool, perAttempt time.Duration) ([]netip.Addr, error) {
+func lookupNetwork(network string) string {
+	switch network {
+	case "tcp4", "udp4", "ip4":
+		return "ip4"
+	case "tcp6", "udp6", "ip6":
+		return "ip6"
+	default:
+		return "ip"
+	}
+}
+
+func resolveTargets(
+	ctx context.Context,
+	lookup LookupNetIPFunc,
+	network, host string,
+	allowPrivate bool,
+	perAttempt time.Duration,
+) ([]netip.Addr, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		if !allowPrivate && !IsPublicAddr(ip) {
 			return nil, fmt.Errorf("refusing connection to non-public IP %s", ip)
@@ -113,7 +154,7 @@ func resolveTargets(ctx context.Context, lookup LookupNetIPFunc, host string, al
 		lookupCtx, cancel = context.WithTimeout(ctx, perAttempt)
 	}
 	defer cancel()
-	addrs, err := lookup(lookupCtx, "ip", host)
+	addrs, err := lookup(lookupCtx, lookupNetwork(network), host)
 	if err != nil {
 		return nil, err
 	}
@@ -131,6 +172,24 @@ func resolveTargets(ctx context.Context, lookup LookupNetIPFunc, host string, al
 }
 
 func orderIPv4First(addrs []netip.Addr) []netip.Addr {
+	if len(addrs) <= 1 {
+		return addrs
+	}
+	sawV6 := false
+	needsReorder := false
+	for _, ip := range addrs {
+		if ip.Is4() {
+			if sawV6 {
+				needsReorder = true
+				break
+			}
+		} else {
+			sawV6 = true
+		}
+	}
+	if !needsReorder {
+		return addrs
+	}
 	ordered := make([]netip.Addr, 0, len(addrs))
 	for _, ip := range addrs {
 		if ip.Is4() {
@@ -158,9 +217,6 @@ func dialTargets(
 	var lastErr error
 	for _, ip := range targets {
 		if err := ctx.Err(); err != nil {
-			if lastErr != nil {
-				return nil, lastErr
-			}
 			return nil, err
 		}
 		conn, dialErr := dialOne(ctx, dial, network, net.JoinHostPort(ip.String(), port), perAttempt)
@@ -168,6 +224,9 @@ func dialTargets(
 			return conn, nil
 		}
 		lastErr = dialErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return nil, lastErr
 }
@@ -183,16 +242,47 @@ func dialOne(ctx context.Context, dial DialContextFunc, network, addr string, pe
 }
 
 func isConfiguredEnvProxy(host, port string) bool {
-	raw := strings.TrimSpace(os.Getenv("HTTPS_PROXY"))
-	if raw == "" {
-		raw = strings.TrimSpace(os.Getenv("https_proxy"))
-	}
-	if raw == "" {
+	upper := os.Getenv("HTTPS_PROXY")
+	lower := os.Getenv("https_proxy")
+	if upper == "" && lower == "" {
 		return false
 	}
-	targetHost := strings.ToLower(strings.Trim(host, "[]"))
-	pHost, pPort, ok := parseProxyHostPort(raw)
-	return ok && pHost == targetHost && pPort == port
+	entry := envProxyCache.Load()
+	if entry == nil || entry.upper != upper || entry.lower != lower {
+		raw := strings.TrimSpace(upper)
+		if raw == "" {
+			raw = strings.TrimSpace(lower)
+		}
+		pHost, pPort, ok := parseProxyHostPort(raw)
+		entry = &envProxyCacheEntry{
+			upper: upper,
+			lower: lower,
+			host:  pHost,
+			port:  pPort,
+			ok:    ok,
+		}
+		envProxyCache.Store(entry)
+	}
+	if !entry.ok || entry.port != port {
+		return false
+	}
+	return asciiEqualLower(strings.Trim(host, "[]"), entry.host)
+}
+
+func asciiEqualLower(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func parseProxyHostPort(raw string) (string, string, bool) {
@@ -220,9 +310,9 @@ func parseProxyHostPort(raw string) (string, string, bool) {
 
 // CheckRedirect returns an http.Client CheckRedirect callback that requires
 // HTTPS, rejects userinfo and opaque URLs, blocks literal non-public IPs,
-// enforces allowedHosts when non-nil (nil allows any HTTPS host), caps
-// redirect hops at maxRedirects, and strips Authorization, Proxy-Authorization,
-// and Cookie headers.
+// blocks localhost / *.localhost and enforces allowedHosts (nil allows any
+// public non-local HTTPS host), caps redirect hops at maxRedirects, and strips
+// Authorization, Proxy-Authorization, and Cookie headers.
 func CheckRedirect(allowedHosts map[string]struct{}, maxRedirects int) func(*http.Request, []*http.Request) error {
 	if maxRedirects <= 0 {
 		maxRedirects = defaultMaxRedirects
@@ -261,15 +351,24 @@ func validateRedirectURL(u *url.URL, allowedHosts map[string]struct{}) error {
 	if addr, err := netip.ParseAddr(host); err == nil && !IsPublicAddr(addr) {
 		return fmt.Errorf("refusing redirect to non-public IP %s", addr)
 	}
-	if allowedHosts != nil {
-		if port := u.Port(); port != "" && port != "443" {
-			return fmt.Errorf("refusing redirect to disallowed port %s", port)
+	if allowedHosts == nil {
+		if isLocalhostName(host) {
+			return fmt.Errorf("refusing redirect to local host %s", host)
 		}
-		if !hostAllowed(host, allowedHosts) {
-			return fmt.Errorf("refusing redirect to disallowed host %s", host)
-		}
+		return nil
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return fmt.Errorf("refusing redirect to disallowed port %s", port)
+	}
+	if !hostAllowed(host, allowedHosts) {
+		return fmt.Errorf("refusing redirect to disallowed host %s", host)
 	}
 	return nil
+}
+
+func isLocalhostName(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	return h == "localhost" || strings.HasSuffix(h, ".localhost")
 }
 
 func hostAllowed(host string, allowed map[string]struct{}) bool {

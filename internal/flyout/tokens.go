@@ -5,17 +5,20 @@ package flyout
 
 // Spotify Encore Dark palette in GDI+ ARGB (0xAARRGGBB) format.
 const (
-	ColorBgCanvas        uint32 = 0xFF121212
-	ColorBgCard          uint32 = 0xFF181818
-	ColorBgElevated      uint32 = 0xFF282828
-	ColorBgElevatedHover uint32 = 0xFF333333
-	ColorBgRowHover      uint32 = 0xFF222222
-	ColorBgActiveTint    uint32 = 0xFF1A2E22
-	ColorBgPendingTint   uint32 = 0xFF261E11
-	ColorBgErrorTint     uint32 = 0xFF2A1719
-	ColorBgUpdateTint    uint32 = 0xFF14261B
-	ColorQuickOKTint     uint32 = 0xFF162D1F
-	ColorQuickFailTint   uint32 = 0xFF2D1619
+	ColorBgCanvas            uint32 = 0xFF121212
+	ColorBgCard              uint32 = 0xFF181818
+	ColorBgElevated          uint32 = 0xFF282828
+	ColorBgElevatedHover     uint32 = 0xFF333333
+	ColorBgRowHover          uint32 = 0xFF222222
+	ColorBgActiveTint        uint32 = 0xFF1A2E22
+	ColorBgActiveRowHover    uint32 = 0xFF213A2B
+	ColorBgCanvasTransparent uint32 = 0x00121212
+	ColorVersionHoverUpd     uint32 = 0xFF332816
+	ColorBgPendingTint       uint32 = 0xFF261E11
+	ColorBgErrorTint         uint32 = 0xFF2A1719
+	ColorBgUpdateTint        uint32 = 0xFF14261B
+	ColorQuickOKTint         uint32 = 0xFF162D1F
+	ColorQuickFailTint       uint32 = 0xFF2D1619
 
 	ColorSystemChipBg             uint32 = 0xFF222222
 	ColorSystemChipHoverBg        uint32 = 0xFF2C2C2C

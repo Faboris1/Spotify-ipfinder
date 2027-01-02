@@ -381,8 +381,14 @@ func TestAttachElevatedHelpersDomainIPs(t *testing.T) {
 		t.Fatalf("expected warning surfaced, got %q", warned)
 	}
 	disableWatchdogWrites(&wd)
-	if wd.ElevatedApplyDomainIPs != nil {
-		t.Fatal("expected disableWatchdogWrites to clear ElevatedApplyDomainIPs")
+	if wd.ProtectedBackupDir != "" || wd.RequireProtectedBackupDir {
+		t.Fatalf("expected disableWatchdogWrites to clear protected backup dir, got %q/%v", wd.ProtectedBackupDir, wd.RequireProtectedBackupDir)
+	}
+	if wd.ElevatedApplyDomainIPs == nil {
+		t.Fatal("expected disableWatchdogWrites to install no-op ElevatedApplyDomainIPs")
+	}
+	if ch, e := wd.ElevatedApplyDomainIPs(context.Background(), "1.1.1.1", nil, nil, nil); ch || e != nil {
+		t.Fatalf("no-op ElevatedApplyDomainIPs returned (%v, %v)", ch, e)
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -12,18 +11,6 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/domains"
 	"github.com/Faboris1/Spotify-ipfinder/internal/iputil"
 )
-
-var coreSpotifyDomains = map[string]struct{}{
-	"open.spotify.com":     {},
-	"api.spotify.com":      {},
-	"accounts.spotify.com": {},
-	"misc.scdn.co":         {},
-}
-
-var coverFallbackHosts = map[string]struct{}{
-	"misc.scdn.co": {},
-	"i.scdn.co":    {},
-}
 
 // AlreadyMatchesManaged reports whether hostsPath exists, is readable, and
 // matches ip for passedDomains with the same read-only conflict semantics as
@@ -38,11 +25,11 @@ func AlreadyMatchesManaged(hostsPath, ip string, passedDomains, managedHosts []s
 // domainOverrides) to its override IP or defaultIP with the same conflict
 // semantics as UpdateWithDomainIPs(..., force=false).
 func AlreadyMatchesDomainIPs(hostsPath, defaultIP string, passedDomains []string, domainOverrides map[string]string, managedHosts []string) bool {
-	defaultAddr, err := netip.ParseAddr(strings.TrimSpace(defaultIP))
-	if err != nil || len(passedDomains) == 0 {
+	cleanIP := strings.TrimSpace(defaultIP)
+	defaultAddr, err := netip.ParseAddr(cleanIP)
+	if err != nil || !defaultAddr.Is4() || !iputil.IsPublicIPv4(defaultAddr) || len(passedDomains) == 0 {
 		return false
 	}
-	defaultAddr = defaultAddr.Unmap()
 	expected, order, err := buildExpectedAddrMap(defaultAddr, passedDomains, domainOverrides)
 	if err != nil {
 		return false
@@ -56,8 +43,8 @@ func AlreadyMatchesDomainIPs(hostsPath, defaultIP string, passedDomains []string
 }
 
 func linesMatchDomainMap(lines []string, defaultAddr netip.Addr, expected map[string]netip.Addr, order, managedHosts []string) bool {
-	blockMap, mixed := managedBlockEffectiveMap(lines)
-	if len(blockMap) == 0 || len(blockMap) != len(expected) {
+	blockMap, mixed, coexistingLegacy, conflictingDup := managedBlockEffectiveMap(lines)
+	if coexistingLegacy || conflictingDup || len(blockMap) == 0 || len(blockMap) != len(expected) {
 		return false
 	}
 	if mixed && !hasDistinctExpectedIPs(expected) {
@@ -73,7 +60,11 @@ func linesMatchDomainMap(lines []string, defaultAddr netip.Addr, expected map[st
 	if hasNonSinkholeConflictOutsideMap(lines, drop, checkSet, expected, defaultAddr) {
 		return false
 	}
-	first := firstOccurrenceMap(lines)
+	first := firstOccurrenceMapFiltered(lines, makeDomainSet(order))
+	return allExpectedMatch(order, expected, blockMap, first)
+}
+
+func allExpectedMatch(order []string, expected, blockMap, first map[string]netip.Addr) bool {
 	for _, key := range order {
 		want := expected[key]
 		bIP, inBlock := blockMap[key]
@@ -96,10 +87,10 @@ func buildExpectedAddrMap(defaultAddr netip.Addr, passedDomains []string, domain
 	expected := make(map[string]netip.Addr, len(passedDomains)+len(domainOverrides))
 	order := make([]string, 0, len(passedDomains)+len(domainOverrides))
 	for _, d := range passedDomains {
-		key := strings.ToLower(strings.TrimSpace(d))
-		if key == "" {
-			continue
+		if err := validateHostname(d); err != nil {
+			return nil, nil, err
 		}
+		key := strings.ToLower(d)
 		if _, seen := expected[key]; !seen {
 			expected[key] = defaultAddr
 			order = append(order, key)
@@ -108,19 +99,24 @@ func buildExpectedAddrMap(defaultAddr netip.Addr, passedDomains []string, domain
 	if len(domainOverrides) == 0 {
 		return expected, order, nil
 	}
-	keys := make([]string, 0, len(domainOverrides))
-	for k := range domainOverrides {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
+	return mergeExpectedOverrides(expected, order, domainOverrides)
+}
+
+func mergeExpectedOverrides(expected map[string]netip.Addr, order []string, domainOverrides map[string]string) (map[string]netip.Addr, []string, error) {
+	keys := sortedKeys(domainOverrides)
+	seenOverride := make(map[string]string, len(keys))
 	for _, rawKey := range keys {
 		key := strings.ToLower(strings.TrimSpace(rawKey))
 		if err := validateHostname(key); err != nil {
 			return nil, nil, err
 		}
+		if prev, dup := seenOverride[key]; dup {
+			return nil, nil, fmt.Errorf("duplicate override domain %q (conflicts with %q)", rawKey, prev)
+		}
+		seenOverride[key] = rawKey
 		addr, err := netip.ParseAddr(strings.TrimSpace(domainOverrides[rawKey]))
-		if err != nil {
-			return nil, nil, err
+		if err != nil || !addr.Is4() || !iputil.IsPublicIPv4(addr) {
+			return nil, nil, fmt.Errorf("invalid override ip for %q", rawKey)
 		}
 		if _, inPassed := expected[key]; !inPassed {
 			if !domains.IsSpotifyHostname(key) {
@@ -128,7 +124,7 @@ func buildExpectedAddrMap(defaultAddr netip.Addr, passedDomains []string, domain
 			}
 			order = append(order, key)
 		}
-		expected[key] = addr.Unmap()
+		expected[key] = addr
 	}
 	return expected, order, nil
 }
@@ -149,51 +145,34 @@ func hasDistinctExpectedIPs(expected map[string]netip.Addr) bool {
 	return false
 }
 
-func hasNonSinkholeConflictOutsideMap(lines []string, drop []bool, checkSet map[string]struct{}, expected map[string]netip.Addr, defaultAddr netip.Addr) bool {
-	for i, line := range lines {
-		if drop[i] {
-			continue
-		}
-		for _, c := range lineNonSinkholeConflicts(i+1, line, checkSet) {
-			want := defaultAddr
-			if override, ok := expected[c.Host]; ok {
-				want = override
-			}
-			if addr, err := netip.ParseAddr(c.IP); err != nil || addr.Unmap() != want {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func managedBlockEffectiveMap(lines []string) (map[string]netip.Addr, bool) {
-	entries, found := extractBlockEntries(lines, BeginMarker, EndMarker)
-	if !found {
-		entries, _ = extractBlockEntries(lines, legacyBeginMarker, legacyEndMarker)
-	}
+func managedBlockEffectiveMap(lines []string) (out map[string]netip.Addr, mixed, coexistingLegacy, conflictingDup bool) {
+	entries, hasModern, hasLegacy := extractAllManagedBlockEntries(lines)
 	if len(entries) == 0 {
-		return nil, false
+		return nil, false, hasModern && hasLegacy, false
 	}
-	out := make(map[string]netip.Addr, len(entries))
+	coexistingLegacy = hasModern && hasLegacy
+	out = make(map[string]netip.Addr, len(entries))
 	firstIP := entries[0].addr
-	mixed := false
 	for _, e := range entries {
 		if e.addr != firstIP {
 			mixed = true
 		}
 		for _, d := range e.domains {
-			if _, seen := out[d]; !seen {
-				out[d] = e.addr
+			if prev, seen := out[d]; seen {
+				if prev != e.addr {
+					conflictingDup = true
+				}
+				continue
 			}
+			out[d] = e.addr
 		}
 	}
-	return out, mixed
+	return out, mixed, coexistingLegacy, conflictingDup
 }
 
-func makeDomainSet(domains []string) map[string]struct{} {
-	set := make(map[string]struct{}, len(domains))
-	for _, d := range domains {
+func makeDomainSet(hosts []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(hosts))
+	for _, d := range hosts {
 		if key := strings.ToLower(strings.TrimSpace(d)); key != "" {
 			set[key] = struct{}{}
 		}
@@ -201,22 +180,46 @@ func makeDomainSet(domains []string) map[string]struct{} {
 	return set
 }
 
-func firstOccurrenceMap(lines []string) map[string]netip.Addr {
-	first := make(map[string]netip.Addr)
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func firstOccurrenceMapFiltered(lines []string, wanted map[string]struct{}) map[string]netip.Addr {
+	if len(wanted) == 0 {
+		return nil
+	}
+	first := make(map[string]netip.Addr, len(wanted))
 	for _, line := range lines {
 		active, _, _ := strings.Cut(line, "#")
 		fields := strings.Fields(active)
 		if len(fields) < 2 {
 			continue
 		}
+		matched := false
+		for _, host := range fields[1:] {
+			if _, ok := lookupWantedHost(host, wanted); ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
 		addr, err := netip.ParseAddr(fields[0])
 		if err != nil {
 			continue
 		}
+		unmapped := addr.Unmap()
 		for _, host := range fields[1:] {
-			key := strings.ToLower(host)
-			if _, seen := first[key]; !seen {
-				first[key] = addr.Unmap()
+			if key, ok := lookupWantedHost(host, wanted); ok {
+				if _, seen := first[key]; !seen {
+					first[key] = unmapped
+				}
 			}
 		}
 	}
@@ -237,6 +240,9 @@ func UpdateWithOptions(hostsPath, backupDir, ip string, passedDomains, managedHo
 // applying per-domain overrides from domainOverrides (also merging valid
 // Spotify cover override hostnames not already present in passedDomains).
 func UpdateWithDomainIPs(hostsPath, backupDir, defaultIP string, passedDomains []string, domainOverrides map[string]string, managedHosts []string, keepBackups int, force bool) (bool, error) {
+	if backupDir == "" {
+		return false, errors.New("backupDir must not be empty")
+	}
 	cleanIP, err := validateIPv4(defaultIP)
 	if err != nil {
 		return false, err
@@ -249,26 +255,38 @@ func UpdateWithDomainIPs(hostsPath, backupDir, defaultIP string, passedDomains [
 	if err != nil {
 		return false, err
 	}
+	var changed bool
+	err = withHostsLock(hostsPath, func() error {
+		var opErr error
+		changed, opErr = updateDomainIPsLocked(hostsPath, backupDir, cleanIP, mergedDomains, cleanOverrides, managedHosts, keepBackups, force)
+		return opErr
+	})
+	return changed, err
+}
+
+func updateDomainIPsLocked(hostsPath, backupDir, cleanIP string, mergedDomains []string, cleanOverrides map[string]string, managedHosts []string, keepBackups int, force bool) (bool, error) {
 	raw, perm, err := readHostsFile(hostsPath)
 	if err != nil {
 		return false, err
 	}
+	body, hasBOM := stripBOM(string(raw))
+	eol := detectEOL(body)
+	lines := splitLines(body)
 	if !force {
 		defaultAddr, _ := netip.ParseAddr(cleanIP)
 		expected, order, _ := buildExpectedAddrMap(defaultAddr, mergedDomains, cleanOverrides)
-		body, _ := stripBOM(string(raw))
-		if linesMatchDomainMap(splitLines(body), defaultAddr.Unmap(), expected, order, managedHosts) {
+		if linesMatchDomainMap(lines, defaultAddr, expected, order, managedHosts) {
 			return false, nil
 		}
+	}
+	out, err := buildUpdatedHostsFromLines(lines, eol, hasBOM, cleanIP, mergedDomains, cleanOverrides, managedHosts)
+	if err != nil {
+		return false, err
 	}
 	if err := ensureBackups(backupDir, raw); err != nil {
 		return false, err
 	}
-	if err := writeRotatingBackup(backupDir, raw, time.Now(), keepBackups); err != nil {
-		return false, err
-	}
-	out, err := buildUpdatedHostsMap(raw, cleanIP, mergedDomains, cleanOverrides, managedHosts)
-	if err != nil {
+	if err := writeRotatingBackup(backupDir, raw, time.Now().UTC(), keepBackups); err != nil {
 		return false, err
 	}
 	if err := atomicWriteFile(hostsPath, out, perm); err != nil {
@@ -282,19 +300,19 @@ func validateAndMergeOverrides(cleanDomains []string, overrides map[string]strin
 		return nil, cleanDomains, nil
 	}
 	inPassed := makeDomainSet(cleanDomains)
-	keys := make([]string, 0, len(overrides))
-	for k := range overrides {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-
+	keys := sortedKeys(overrides)
 	cleanOverrides := make(map[string]string, len(overrides))
+	seenOverride := make(map[string]string, len(overrides))
 	merged := slices.Clone(cleanDomains)
 	for _, rawKey := range keys {
 		key := strings.ToLower(strings.TrimSpace(rawKey))
 		if err := validateHostname(key); err != nil {
 			return nil, nil, fmt.Errorf("invalid override domain %q: %w", rawKey, err)
 		}
+		if prev, dup := seenOverride[key]; dup {
+			return nil, nil, fmt.Errorf("duplicate override domain %q (conflicts with %q)", rawKey, prev)
+		}
+		seenOverride[key] = rawKey
 		cleanIP, err := validateIPv4(overrides[rawKey])
 		if err != nil {
 			return nil, nil, fmt.Errorf("invalid override ip for %q: %w", rawKey, err)
@@ -314,7 +332,11 @@ func validateAndMergeOverrides(cleanDomains []string, overrides map[string]strin
 func buildUpdatedHostsMap(raw []byte, cleanIP string, cleanDomains []string, overrides map[string]string, managedHosts []string) ([]byte, error) {
 	body, hasBOM := stripBOM(string(raw))
 	eol := detectEOL(body)
-	kept, expected, _ := stripManagedContent(body, managedHosts)
+	return buildUpdatedHostsFromLines(splitLines(body), eol, hasBOM, cleanIP, cleanDomains, overrides, managedHosts)
+}
+
+func buildUpdatedHostsFromLines(lines []string, eol string, hasBOM bool, cleanIP string, cleanDomains []string, overrides map[string]string, managedHosts []string) ([]byte, error) {
+	kept, expected, _ := stripManagedLines(lines, managedHosts)
 	kept = trimTrailingBlankLines(kept)
 
 	outLines := make([]string, 0, len(kept)+len(cleanDomains)+4)
@@ -335,133 +357,5 @@ func buildUpdatedHostsMap(raw []byte, cleanIP string, cleanDomains []string, ove
 	if err := verifyPreserved(expected, outLines); err != nil {
 		return nil, err
 	}
-	out := strings.Join(outLines, eol) + eol
-	if hasBOM {
-		out = utf8BOM + out
-	}
-	return []byte(out), nil
-}
-
-// Conflict describes a conflicting hosts line: a non-sinkhole entry for a
-// managed hostname outside the block, a sinkholed core Spotify domain outside
-// the block, or mixed IPs inside a managed block.
-type Conflict struct {
-	Line int
-	IP   string
-	Host string
-}
-
-// FindConflicts returns non-sinkhole entries for managedHosts outside the
-// Spotify-ipfinder (and legacy) marker blocks, sinkholed core Spotify domains
-// outside managed blocks, and mixed-IP entries inside managed blocks.
-// A missing hosts file yields no conflicts.
-func FindConflicts(hostsPath string, managedHosts []string) ([]Conflict, error) {
-	raw, _, err := readRegularFileLimited(hostsPath, maxHostsBytes)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("read hosts %s: %w", hostsPath, err)
-	}
-	managed := makeDomainSet(managedHosts)
-	body, _ := stripBOM(string(raw))
-	lines := splitLines(body)
-	drop := markManagedBlocks(lines)
-
-	var out []Conflict
-	for i, line := range lines {
-		if drop[i] {
-			continue
-		}
-		out = append(out, lineConflicts(i+1, line, managed)...)
-	}
-	out = append(out, findMixedBlockConflicts(lines)...)
-	return out, nil
-}
-
-func lineConflicts(lineNo int, line string, managed map[string]struct{}) []Conflict {
-	active, _, _ := strings.Cut(line, "#")
-	fields := strings.Fields(active)
-	if len(fields) < 2 {
-		return nil
-	}
-	if isSinkholeIP(fields[0]) {
-		return coreSinkholeConflicts(lineNo, fields)
-	}
-	return nonSinkholeFieldsConflicts(lineNo, fields, managed)
-}
-
-func lineNonSinkholeConflicts(lineNo int, line string, managed map[string]struct{}) []Conflict {
-	active, _, _ := strings.Cut(line, "#")
-	fields := strings.Fields(active)
-	if len(fields) < 2 || isSinkholeIP(fields[0]) {
-		return nil
-	}
-	return nonSinkholeFieldsConflicts(lineNo, fields, managed)
-}
-
-func nonSinkholeFieldsConflicts(lineNo int, fields []string, managed map[string]struct{}) []Conflict {
-	var out []Conflict
-	for _, host := range fields[1:] {
-		lower := strings.ToLower(host)
-		if _, ok := managed[lower]; ok {
-			out = append(out, Conflict{Line: lineNo, IP: fields[0], Host: lower})
-		}
-	}
-	return out
-}
-
-func coreSinkholeConflicts(lineNo int, fields []string) []Conflict {
-	var out []Conflict
-	for _, host := range fields[1:] {
-		lower := strings.ToLower(host)
-		if _, ok := coreSpotifyDomains[lower]; ok {
-			out = append(out, Conflict{Line: lineNo, IP: fields[0], Host: lower})
-		}
-	}
-	return out
-}
-
-func findMixedBlockConflicts(lines []string) []Conflict {
-	entries, found := extractBlockEntries(lines, BeginMarker, EndMarker)
-	if !found {
-		entries, _ = extractBlockEntries(lines, legacyBeginMarker, legacyEndMarker)
-	}
-	if len(entries) < 2 {
-		return nil
-	}
-	baseAddr, ok := parseBlockBaseAddr(entries)
-	if !ok {
-		return nil
-	}
-	var out []Conflict
-	for _, e := range entries {
-		if e.addr == baseAddr {
-			continue
-		}
-		out = append(out, mixedEntryConflicts(e)...)
-	}
-	return out
-}
-
-func parseBlockBaseAddr(entries []blockEntry) (netip.Addr, bool) {
-	addr, err := netip.ParseAddr(primaryBlockIP(entries))
-	if err != nil {
-		return netip.Addr{}, false
-	}
-	return addr.Unmap(), true
-}
-
-func mixedEntryConflicts(e blockEntry) []Conflict {
-	validPublic := e.addr.Is4() && iputil.IsPublicIPv4(e.addr)
-	var out []Conflict
-	for _, host := range e.domains {
-		if validPublic {
-			if _, exempt := coverFallbackHosts[host]; exempt {
-				continue
-			}
-		}
-		out = append(out, Conflict{Line: e.line, IP: e.ip, Host: host})
-	}
-	return out
+	return joinHostsOutput(outLines, eol, hasBOM), nil
 }

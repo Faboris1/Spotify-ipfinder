@@ -5,54 +5,57 @@ package winutil
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 var (
-	kernel32                      = windows.NewLazySystemDLL("kernel32.dll")
-	procGetOEMCP                  = kernel32.NewProc("GetOEMCP")
-	procMultiByteToWideChar       = kernel32.NewProc("MultiByteToWideChar")
-	advapi32                      = windows.NewLazySystemDLL("advapi32.dll")
-	procLsaOpenPolicy             = advapi32.NewProc("LsaOpenPolicy")
-	procLsaQueryInformationPolicy = advapi32.NewProc("LsaQueryInformationPolicy")
-	procLsaFreeMemory             = advapi32.NewProc("LsaFreeMemory")
-	procLsaClose                  = advapi32.NewProc("LsaClose")
+	kernel32                = windows.NewLazySystemDLL("kernel32.dll")
+	procGetOEMCP            = kernel32.NewProc("GetOEMCP")
+	procMultiByteToWideChar = kernel32.NewProc("MultiByteToWideChar")
+	advapi32                = windows.NewLazySystemDLL("advapi32.dll")
 )
 
-const (
-	adminOnlyDirSDDL               = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-	adminUserROSDDL                = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)"
-	shareAll                       = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
-	policyViewLocalInfo            = 0x00000001
-	policyAccountDomainInformation = 5
+type cachedString struct {
+	mu   sync.Mutex
+	done atomic.Bool
+	val  string
+}
+
+func (c *cachedString) get(fn func() (string, error)) (string, error) {
+	if c.done.Load() {
+		return c.val, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done.Load() {
+		return c.val, nil
+	}
+	val, err := fn()
+	if err != nil {
+		return "", err
+	}
+	c.val = val
+	c.done.Store(true)
+	return val, nil
+}
+
+var (
+	cachedSysDir       cachedString
+	cachedProgramFiles cachedString
+	cachedProgramData  cachedString
+	cachedOEMCP        atomic.Uint32
 )
-
-type lsaObjectAttributes struct {
-	length                   uint32
-	rootDirectory            uintptr
-	objectName               uintptr
-	attributes               uint32
-	securityDescriptor       uintptr
-	securityQualityOfService uintptr
-}
-
-type lsaUnicodeString struct {
-	length        uint16
-	maximumLength uint16
-	buffer        uintptr
-}
-
-type policyAccountDomainInfo struct {
-	domainName lsaUnicodeString
-	domainSID  *windows.SID
-}
 
 // EnableSafeDLLSearch restricts default DLL loading to System32.
 func EnableSafeDLLSearch() error {
@@ -62,8 +65,13 @@ func EnableSafeDLLSearch() error {
 	return nil
 }
 
-// SystemDirectory returns the Windows System32 directory via GetSystemDirectoryW.
+// SystemDirectory returns the Windows System32 directory via GetSystemDirectoryW,
+// caching successful resolutions while retrying transient failures.
 func SystemDirectory() (string, error) {
+	return cachedSysDir.get(fetchSystemDirectory)
+}
+
+func fetchSystemDirectory() (string, error) {
 	dir, err := windows.GetSystemDirectory()
 	if err != nil {
 		return "", fmt.Errorf("GetSystemDirectory: %w", err)
@@ -75,18 +83,30 @@ func SystemDirectory() (string, error) {
 	return filepath.Clean(dir), nil
 }
 
-// KnownFolderProgramFiles resolves FOLDERID_ProgramFiles via SHGetKnownFolderPath.
-func KnownFolderProgramFiles() (string, error) {
-	return resolveKnownFolder(func() (string, error) {
-		return windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, windows.KF_FLAG_DEFAULT)
-	}, "ProgramFiles")
+// EffectiveSystemDir returns the resolved Windows System32 directory, falling
+// back to SystemRoot or C:\Windows\System32 when needed.
+func EffectiveSystemDir() string {
+	return ResolveSystemDir(SystemDirectory, os.Getenv("SystemRoot"))
 }
 
-// KnownFolderProgramData resolves FOLDERID_ProgramData via SHGetKnownFolderPath.
+// KnownFolderProgramFiles resolves FOLDERID_ProgramFiles via SHGetKnownFolderPath,
+// caching successful resolutions while retrying transient failures.
+func KnownFolderProgramFiles() (string, error) {
+	return cachedProgramFiles.get(func() (string, error) {
+		return resolveKnownFolder(func() (string, error) {
+			return windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, windows.KF_FLAG_DEFAULT)
+		}, "ProgramFiles")
+	})
+}
+
+// KnownFolderProgramData resolves FOLDERID_ProgramData via SHGetKnownFolderPath,
+// caching successful resolutions while retrying transient failures.
 func KnownFolderProgramData() (string, error) {
-	return resolveKnownFolder(func() (string, error) {
-		return windows.KnownFolderPath(windows.FOLDERID_ProgramData, windows.KF_FLAG_DEFAULT)
-	}, "ProgramData")
+	return cachedProgramData.get(func() (string, error) {
+		return resolveKnownFolder(func() (string, error) {
+			return windows.KnownFolderPath(windows.FOLDERID_ProgramData, windows.KF_FLAG_DEFAULT)
+		}, "ProgramData")
+	})
 }
 
 func resolveKnownFolder(fn func() (string, error), name string) (string, error) {
@@ -113,28 +133,43 @@ func CurrentUserSID() (string, error) {
 	return tu.User.Sid.String(), nil
 }
 
+func getOEMCP() uint32 {
+	if cp := cachedOEMCP.Load(); cp != 0 {
+		return cp
+	}
+	cp, _, _ := procGetOEMCP.Call()
+	if cp != 0 {
+		cachedOEMCP.Store(uint32(cp))
+	}
+	return uint32(cp)
+}
+
 // DecodeOEM converts bytes in the active Windows OEM code page to UTF-8.
 func DecodeOEM(raw []byte) string {
 	if len(raw) == 0 {
 		return ""
 	}
-	cp, _, _ := procGetOEMCP.Call()
+	cp := getOEMCP()
 	if cp == 0 {
 		return string(raw)
 	}
-	return decodeWithCodePage(uint32(cp), raw)
+	return decodeWithCodePage(cp, raw)
 }
 
 func decodeWithCodePage(cp uint32, raw []byte) string {
 	if len(raw) == 0 {
 		return ""
 	}
+	if len(raw) > math.MaxInt32 {
+		return string(raw)
+	}
 	n, _, _ := procMultiByteToWideChar.Call(
 		uintptr(cp), 0,
 		uintptr(unsafe.Pointer(&raw[0])), uintptr(len(raw)),
 		0, 0,
 	)
-	if n == 0 {
+	runtime.KeepAlive(raw)
+	if n == 0 || n > math.MaxInt32 {
 		return string(raw)
 	}
 	buf := make([]uint16, n)
@@ -143,34 +178,12 @@ func decodeWithCodePage(cp uint32, raw []byte) string {
 		uintptr(unsafe.Pointer(&raw[0])), uintptr(len(raw)),
 		uintptr(unsafe.Pointer(&buf[0])), n,
 	)
+	runtime.KeepAlive(raw)
+	runtime.KeepAlive(buf)
 	if written == 0 {
 		return string(raw)
 	}
 	return windows.UTF16ToString(buf[:written])
-}
-
-// IsReparsePoint checks FILE_ATTRIBUTE_REPARSE_POINT via GetFileAttributesW.
-func IsReparsePoint(path string) (bool, error) {
-	clean, err := cleanNonEmptyPath(path)
-	if err != nil {
-		return false, err
-	}
-	ptr, err := windows.UTF16PtrFromString(clean)
-	if err != nil {
-		return false, fmt.Errorf("encode path %q: %w", clean, err)
-	}
-	attrs, err := windows.GetFileAttributes(ptr)
-	if err != nil {
-		return false, wrapWinPathErr("GetFileAttributes", clean, err)
-	}
-	return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
-}
-
-func wrapWinPathErr(op, path string, err error) error {
-	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-		return &os.PathError{Op: op, Path: path, Err: os.ErrNotExist}
-	}
-	return &os.PathError{Op: op, Path: path, Err: err}
 }
 
 // IsElevated reports whether the current process token is UAC-elevated.
@@ -178,427 +191,55 @@ func IsElevated() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
 }
 
-type adminDirOps struct {
-	checkAncestors func(string) error
-	isElevated     func() bool
-	mkdir          func(dir string, userReadOnly bool) error
-	secureDir      func(dir string, userReadOnly bool) error
+// HideConsoleCmd configures cmd so it runs without flashing a console window.
+func HideConsoleCmd(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.HideWindow = true
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
 }
 
-// EnsureAdminOwnedDir creates dir if needed with a creation-time protected SD
-// (securing any newly created intermediate ancestors), rejects reparse points
-// on dir and ancestors, verifies the opened handle is owned by SYSTEM or
-// Administrators, and enforces OWNER=BUILTIN\Administrators plus a protected
-// DACL via handle.
-func EnsureAdminOwnedDir(dir string, userReadOnly bool) error {
-	return ensureAdminOwnedDirWith(dir, userReadOnly, adminDirOps{
-		checkAncestors: CheckNoSymlinkAncestors,
-		isElevated:     IsElevated,
-		mkdir:          createAdminDirTree,
-		secureDir:      secureAdminDirHandle,
-	})
-}
-
-func ensureAdminOwnedDirWith(dir string, userReadOnly bool, ops adminDirOps) error {
-	clean, err := cleanNonEmptyPath(dir)
-	if err != nil {
-		return err
+func validateDetachedExe(exePath string, args []string) (string, error) {
+	trimmed := strings.TrimSpace(exePath)
+	if trimmed == "" {
+		return "", errors.New("launch detached: executable path must not be empty")
 	}
-	if err := ops.checkAncestors(clean); err != nil {
-		return err
+	if HasControlChars(trimmed) {
+		return "", errors.New("launch detached: executable path contains control characters")
 	}
-	if !ops.isElevated() {
-		return fmt.Errorf("ensure admin dir %q: %w", clean, ErrNotElevated)
+	if IsUNCPath(trimmed) || !filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("launch detached: executable path %q must be absolute and non-UNC", trimmed)
 	}
-	if err := ops.mkdir(clean, userReadOnly); err != nil {
-		return fmt.Errorf("create dir %q: %w", clean, err)
-	}
-	return ops.secureDir(clean, userReadOnly)
-}
-
-func createAdminDirTree(clean string, userReadOnly bool) error {
-	sd, err := windows.SecurityDescriptorFromString(adminDirSDDL(userReadOnly))
-	if err != nil {
-		return fmt.Errorf("parse SDDL for %q: %w", clean, err)
-	}
-	sa := &windows.SecurityAttributes{
-		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: sd,
-	}
-	err = createDirRecursiveWith(clean, func(p string) error {
-		return createDirectoryWithSA(p, sa)
-	}, func(p string) error {
-		return secureAdminDirHandle(p, userReadOnly)
-	})
-	runtime.KeepAlive(sd)
-	return err
-}
-
-func createDirectoryWithSA(path string, sa *windows.SecurityAttributes) error {
-	ptr, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return fmt.Errorf("encode path %q: %w", path, err)
-	}
-	if err := windows.CreateDirectory(ptr, sa); err != nil {
-		if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
-			return os.ErrExist
+	for i, arg := range args {
+		if strings.IndexByte(arg, 0) >= 0 {
+			return "", fmt.Errorf("launch detached: argument %d contains NUL byte", i)
 		}
-		if errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-			return os.ErrNotExist
-		}
+	}
+	return filepath.Clean(trimmed), nil
+}
+
+// LaunchDetached starts exePath with args in a detached hidden process group
+// and releases its process handle immediately.
+func LaunchDetached(exePath string, args []string) error {
+	clean, err := validateDetachedExe(exePath, args)
+	if err != nil {
 		return err
+	}
+	cmd := exec.Command(clean, args...)
+	cmd.Dir = filepath.Dir(clean)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("launch detached %q: %w", clean, err)
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
 	}
 	return nil
-}
-
-func createDirRecursiveWith(clean string, mkdir func(string) error, secureCreated func(string) error) error {
-	_, err := createDirTrackCreated(clean, mkdir, secureCreated)
-	return err
-}
-
-func createDirTrackCreated(clean string, mkdir func(string) error, secureCreated func(string) error) (bool, error) {
-	err := mkdir(clean)
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, os.ErrExist) {
-		return false, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return false, err
-	}
-	parent := filepath.Dir(clean)
-	if parent == clean {
-		return false, err
-	}
-	parentCreated, pErr := createDirTrackCreated(parent, mkdir, secureCreated)
-	if pErr != nil {
-		return false, pErr
-	}
-	if parentCreated && secureCreated != nil {
-		if sErr := secureCreated(parent); sErr != nil {
-			return false, sErr
-		}
-	}
-	if mkErr := mkdir(clean); mkErr != nil {
-		if errors.Is(mkErr, os.ErrExist) {
-			return false, nil
-		}
-		return false, mkErr
-	}
-	return true, nil
-}
-
-func adminDirSDDL(userReadOnly bool) string {
-	if userReadOnly {
-		return adminUserROSDDL
-	}
-	return adminOnlyDirSDDL
-}
-
-type setSecInfoFunc func(windows.Handle, windows.SE_OBJECT_TYPE, windows.SECURITY_INFORMATION, *windows.SID, *windows.SID, *windows.ACL, *windows.ACL) error
-
-func secureAdminDirHandle(clean string, userReadOnly bool) error {
-	return secureAdminDirHandleWith(clean, userReadOnly, verifyHandleOwner, windows.SetSecurityInfo)
-}
-
-func secureAdminDirHandleWith(
-	clean string,
-	userReadOnly bool,
-	verifyOwner func(windows.Handle, string) error,
-	setSecInfo setSecInfoFunc,
-) error {
-	const access = windows.READ_CONTROL | windows.WRITE_DAC | windows.WRITE_OWNER | windows.FILE_READ_ATTRIBUTES
-	h, err := openDirHandleNoReparse(clean, access)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = windows.CloseHandle(h) }()
-
-	if verifyOwner == nil {
-		return errors.New("owner verifier not configured")
-	}
-	if err := verifyOwner(h, clean); err != nil {
-		return err
-	}
-	return setAdminOwnerAndProtectedDACL(h, clean, adminDirSDDL(userReadOnly), setSecInfo)
-}
-
-func setAdminOwnerAndProtectedDACL(h windows.Handle, path, sddl string, setSecInfo setSecInfoFunc) error {
-	sids, err := getTrustedOwnerSIDs()
-	if err != nil {
-		return err
-	}
-	sd, err := windows.SecurityDescriptorFromString(sddl)
-	if err != nil {
-		return fmt.Errorf("parse SDDL for %q: %w", path, err)
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return fmt.Errorf("extract DACL for %q: %w", path, err)
-	}
-	const secInfo = windows.OWNER_SECURITY_INFORMATION |
-		windows.DACL_SECURITY_INFORMATION |
-		windows.PROTECTED_DACL_SECURITY_INFORMATION
-	if err := setSecInfo(h, windows.SE_FILE_OBJECT, secInfo, sids.adminSID, nil, dacl, nil); err != nil {
-		return fmt.Errorf("SetSecurityInfo(%q): %w", path, err)
-	}
-	return nil
-}
-
-type trustedOwnerSIDs struct {
-	adminSID        *windows.SID
-	systemSID       *windows.SID
-	builtinAdminSID *windows.SID
-}
-
-var (
-	ownerSIDsOnce sync.Once
-	ownerSIDsVal  trustedOwnerSIDs
-	ownerSIDsErr  error
-)
-
-func getTrustedOwnerSIDs() (trustedOwnerSIDs, error) {
-	ownerSIDsOnce.Do(func() {
-		adminSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
-		if err != nil {
-			ownerSIDsErr = fmt.Errorf("create administrators SID: %w", err)
-			return
-		}
-		systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
-		if err != nil {
-			ownerSIDsErr = fmt.Errorf("create SYSTEM SID: %w", err)
-			return
-		}
-		ownerSIDsVal = trustedOwnerSIDs{
-			adminSID:        adminSID,
-			systemSID:       systemSID,
-			builtinAdminSID: localBuiltinAdminSID(),
-		}
-	})
-	return ownerSIDsVal, ownerSIDsErr
-}
-
-func localAccountDomainSID() (*windows.SID, error) {
-	var policy uintptr
-	oa := lsaObjectAttributes{length: uint32(unsafe.Sizeof(lsaObjectAttributes{}))}
-	status, _, _ := procLsaOpenPolicy.Call(0, uintptr(unsafe.Pointer(&oa)), policyViewLocalInfo, uintptr(unsafe.Pointer(&policy)))
-	runtime.KeepAlive(&oa)
-	if uint32(status) != 0 || policy == 0 {
-		return nil, fmt.Errorf("LsaOpenPolicy: status %#x", uint32(status))
-	}
-	defer func() { _, _, _ = procLsaClose.Call(policy) }()
-
-	var info *policyAccountDomainInfo
-	status, _, _ = procLsaQueryInformationPolicy.Call(policy, policyAccountDomainInformation, uintptr(unsafe.Pointer(&info)))
-	if uint32(status) != 0 || info == nil {
-		return nil, fmt.Errorf("LsaQueryInformationPolicy: status %#x", uint32(status))
-	}
-	defer func() { _, _, _ = procLsaFreeMemory.Call(uintptr(unsafe.Pointer(info))) }()
-	if info.domainSID == nil {
-		return nil, errors.New("local account domain SID is nil")
-	}
-	return info.domainSID.Copy()
-}
-
-func localBuiltinAdminSID() *windows.SID {
-	sid, err := localBuiltinAdminSIDWith(localAccountDomainSID, windows.CreateWellKnownDomainSid)
-	if err != nil {
-		return nil
-	}
-	return sid
-}
-
-func localBuiltinAdminSIDWith(
-	getDomainSID func() (*windows.SID, error),
-	createDomainSID func(windows.WELL_KNOWN_SID_TYPE, *windows.SID) (*windows.SID, error),
-) (*windows.SID, error) {
-	domainSID, err := getDomainSID()
-	if err != nil || domainSID == nil {
-		return nil, fmt.Errorf("resolve local account domain SID: %w", err)
-	}
-	return createDomainSID(windows.WinAccountAdministratorSid, domainSID)
-}
-
-func verifyHandleOwner(h windows.Handle, path string) error {
-	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
-	if err != nil {
-		return fmt.Errorf("GetSecurityInfo(%q): %w", path, err)
-	}
-	owner, _, err := sd.Owner()
-	if err != nil {
-		return fmt.Errorf("read owner(%q): %w", path, err)
-	}
-	sids, err := getTrustedOwnerSIDs()
-	if err != nil {
-		return err
-	}
-	if !isTrustedOwnerSID(owner, sids.adminSID, sids.systemSID, sids.builtinAdminSID) {
-		return fmt.Errorf("%q owner %v: %w", path, owner, ErrUntrustedOwner)
-	}
-	return nil
-}
-
-func isTrustedOwnerSID(owner, adminSID, systemSID, builtinAdminSID *windows.SID) bool {
-	if owner == nil {
-		return false
-	}
-	if owner.Equals(adminSID) || owner.Equals(systemSID) {
-		return true
-	}
-	return builtinAdminSID != nil && owner.Equals(builtinAdminSID)
-}
-
-// VerifyAdminOwnedFile verifies path is a regular non-reparse file with clean
-// ancestors and an owner SID of BUILTIN\Administrators, NT AUTHORITY\SYSTEM, or
-// the local machine's built-in Administrator account (RID -500).
-func VerifyAdminOwnedFile(path string) error {
-	clean, err := cleanNonEmptyPath(path)
-	if err != nil {
-		return err
-	}
-	if err := CheckNoSymlinkAncestors(clean); err != nil {
-		return err
-	}
-	h, err := openFileHandleNoReparse(clean, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = windows.CloseHandle(h) }()
-	return verifyHandleOwner(h, clean)
-}
-
-// ApplyProtectedSDDL applies a protected DACL from an SDDL string to path via
-// handle, rejecting reparse points and symlink ancestors.
-func ApplyProtectedSDDL(path, sddl string) error {
-	clean, err := cleanNonEmptyPath(path)
-	if err != nil {
-		return err
-	}
-	if err := CheckNoSymlinkAncestors(clean); err != nil {
-		return err
-	}
-	sd, err := windows.SecurityDescriptorFromString(sddl)
-	if err != nil {
-		return fmt.Errorf("parse SDDL for %q: %w", clean, err)
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return fmt.Errorf("extract DACL for %q: %w", clean, err)
-	}
-	h, _, err := openPathHandleNoReparse(clean, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = windows.CloseHandle(h) }()
-	const secInfo = windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION
-	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, secInfo, nil, nil, dacl, nil); err != nil {
-		return fmt.Errorf("SetSecurityInfo(%q): %w", clean, err)
-	}
-	return nil
-}
-
-// CopyFileDACL copies the DACL (including protected flag) from src to dst via
-// handles opened with FILE_FLAG_OPEN_REPARSE_POINT, verifying no symlink
-// ancestors on either path.
-func CopyFileDACL(src, dst string) error {
-	srcClean, err := cleanNonEmptyPath(src)
-	if err != nil {
-		return err
-	}
-	dstClean, err := cleanNonEmptyPath(dst)
-	if err != nil {
-		return err
-	}
-	if err := CheckNoSymlinkAncestors(srcClean); err != nil {
-		return err
-	}
-	if err := CheckNoSymlinkAncestors(dstClean); err != nil {
-		return err
-	}
-	dacl, secInfo, err := readFileDACL(srcClean)
-	if err != nil {
-		return err
-	}
-	dstH, err := openFileHandleNoReparse(dstClean, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = windows.CloseHandle(dstH) }()
-	if err := windows.SetSecurityInfo(dstH, windows.SE_FILE_OBJECT, secInfo, nil, nil, dacl, nil); err != nil {
-		return fmt.Errorf("write DACL(%q): %w", dstClean, err)
-	}
-	return nil
-}
-
-func readFileDACL(srcClean string) (*windows.ACL, windows.SECURITY_INFORMATION, error) {
-	srcH, err := openFileHandleNoReparse(srcClean, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = windows.CloseHandle(srcH) }()
-
-	sd, err := windows.GetSecurityInfo(srcH, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
-		return nil, 0, fmt.Errorf("read DACL(%q): %w", srcClean, err)
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return nil, 0, fmt.Errorf("extract DACL(%q): %w", srcClean, err)
-	}
-	ctrl, _, err := sd.Control()
-	if err != nil {
-		return nil, 0, fmt.Errorf("read SD control(%q): %w", srcClean, err)
-	}
-	secInfo := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION)
-	if ctrl&windows.SE_DACL_PROTECTED != 0 {
-		secInfo |= windows.PROTECTED_DACL_SECURITY_INFORMATION
-	}
-	return dacl, secInfo, nil
-}
-
-func openPathHandleNoReparse(path string, access uint32) (windows.Handle, uint32, error) {
-	ptr, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return 0, 0, fmt.Errorf("encode path %q: %w", path, err)
-	}
-	const flags = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT
-	h, err := windows.CreateFile(ptr, access, shareAll, nil, windows.OPEN_EXISTING, flags, 0)
-	if err != nil {
-		return 0, 0, wrapWinPathErr("CreateFile", path, err)
-	}
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-		_ = windows.CloseHandle(h)
-		return 0, 0, fmt.Errorf("GetFileInformationByHandle(%q): %w", path, err)
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		_ = windows.CloseHandle(h)
-		return 0, 0, fmt.Errorf("%q: %w", path, ErrReparsePoint)
-	}
-	return h, info.FileAttributes, nil
-}
-
-func openDirHandleNoReparse(path string, access uint32) (windows.Handle, error) {
-	h, attrs, err := openPathHandleNoReparse(path, access)
-	if err != nil {
-		return 0, err
-	}
-	if attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-		_ = windows.CloseHandle(h)
-		return 0, fmt.Errorf("%q is not a directory", path)
-	}
-	return h, nil
-}
-
-func openFileHandleNoReparse(path string, access uint32) (windows.Handle, error) {
-	h, attrs, err := openPathHandleNoReparse(path, access)
-	if err != nil {
-		return 0, err
-	}
-	if attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
-		_ = windows.CloseHandle(h)
-		return 0, fmt.Errorf("%q is a directory, expected regular file", path)
-	}
-	return h, nil
 }

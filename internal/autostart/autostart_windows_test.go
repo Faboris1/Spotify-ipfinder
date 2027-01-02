@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestWindowsPlatformAndKnownFolderProgramFiles(t *testing.T) {
@@ -85,4 +87,8 @@ func TestWindowsManager_Entrypoints(t *testing.T) {
 	}
 	_, _ = QueryInstalled(context.Background())
 	_ = IsInstalled(context.Background())
+}
+
+func lockedTestErr() error {
+	return windows.ERROR_SHARING_VIOLATION
 }

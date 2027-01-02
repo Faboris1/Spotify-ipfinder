@@ -28,7 +28,6 @@ const (
 	QuickShakeAmp       = 5.0
 	UpdateProgressDur   = 0.160
 	PendingShowDur      = 0.200
-	PendingHideDur      = 0.140
 	ScrollDur           = 0.120
 	RowStaggerStep      = 0.025
 	RowStaggerDur       = 0.160
@@ -71,9 +70,9 @@ const (
 	QuickFail
 )
 
-// Clamp01 clamps t to [0, 1].
+// Clamp01 clamps t to [0, 1], mapping NaN to 0.
 func Clamp01(t float64) float64 {
-	if t <= 0 {
+	if !(t > 0) {
 		return 0
 	}
 	if t >= 1 {
@@ -130,7 +129,7 @@ func EaseOutBack(t float64) float64 {
 
 // DampedShakeAmp returns a 2.5-cycle damped horizontal offset (±amp -> 0px).
 func DampedShakeAmp(t, amp float64) float64 {
-	if t <= 0 || t >= 1 {
+	if !(t > 0 && t < 1) {
 		return 0
 	}
 	return math.Sin(5*math.Pi*t) * (1 - t) * amp
@@ -185,7 +184,7 @@ func (tw *Tween) Snap(val float64) {
 
 // Retarget smoothly redirects the tween from its current value to target.
 func (tw *Tween) Retarget(target, durSec float64, ease EaseKind) {
-	if durSec <= 0 {
+	if !(durSec > 0) {
 		tw.Snap(target)
 		return
 	}

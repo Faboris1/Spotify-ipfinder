@@ -25,11 +25,93 @@ const (
 	maxBackupSeq         = math.MaxInt - 1
 )
 
-var rotatingBackupRe = regexp.MustCompile(`^hosts_(\d{4}-\d{2}-\d{2}_\d{6})(?:_(\d+))?\.bak$`)
+var (
+	rotatingBackupRe = regexp.MustCompile(`^hosts_(\d{4}-\d{2}-\d{2}_\d{6})(?:_(\d+))?\.bak$`)
+	warnPruneBackup  = func(dir string, err error) {
+		fmt.Fprintf(os.Stderr, "warning: prune rotating backups in %s: %v\n", dir, err)
+	}
+)
+
+func ensureBackups(backupDir string, raw []byte) error {
+	return ensureBackupsWith(backupDir, raw, winutil.IsElevated, isProtectedBackupSubpath, EnsureProtectedDir)
+}
+
+func ensureBackupsWith(
+	backupDir string,
+	raw []byte,
+	isElevated func() bool,
+	isProtected func(string) bool,
+	ensureDir func(string) error,
+) error {
+	if backupDir == "" {
+		return errors.New("backupDir must not be empty")
+	}
+	if err := winutil.CheckNoSymlinkAncestors(backupDir); err != nil {
+		return fmt.Errorf("validate backup directory %s: %w", backupDir, err)
+	}
+	if isElevated != nil && isElevated() && isProtected != nil && isProtected(backupDir) {
+		if err := ensureDir(backupDir); err != nil {
+			return fmt.Errorf("secure backup directory %s: %w", backupDir, err)
+		}
+	} else if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		return fmt.Errorf("create backup directory %s: %w", backupDir, err)
+	}
+
+	origPath := filepath.Join(backupDir, OrigBackupName)
+	if err := createOnceFile(origPath, raw, 0o600); err != nil {
+		return fmt.Errorf("create original backup %s: %w", origPath, err)
+	}
+
+	latestPath := filepath.Join(backupDir, latestBackupName)
+	if err := atomicWriteFile(latestPath, raw, 0o600); err != nil {
+		return fmt.Errorf("write backup %s: %w", latestPath, err)
+	}
+	return nil
+}
+
+// createOnceFile atomically creates path with data only if it does not already exist.
+func createOnceFile(path string, data []byte, perm os.FileMode) error {
+	if err := winutil.CheckNoSymlinkAncestors(path); err != nil {
+		return err
+	}
+	err := createExclusiveFile(path, data, perm)
+	if errors.Is(err, os.ErrExist) {
+		return verifyExistingOrigBackup(path)
+	}
+	return err
+}
+
+func createExclusiveFile(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	if err := writeSyncClose(f, data, path); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+// verifyExistingOrigBackup assumes CheckNoSymlinkAncestors(path) already ran.
+func verifyExistingOrigBackup(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("existing backup %s is not a regular file", path)
+	}
+	if winutil.IsElevated() && isProtectedBackupSubpath(path) {
+		return winutil.VerifyAdminOwnedFile(path)
+	}
+	return nil
+}
 
 // writeRotatingBackup stores raw as backups/hosts_YYYY-MM-DD_HHMMSS.bak inside
-// backupDir (adding a _N suffix on same-second collisions) and prunes only
-// matching rotating backups beyond the newest keep files (keep < 1 means 20).
+// backupDir (UTC timestamp, adding a _N suffix on same-second collisions) and
+// prunes only matching rotating backups beyond the newest keep files.
+// Pruning errors are non-fatal once the new backup has been written.
 func writeRotatingBackup(backupDir string, raw []byte, now time.Time, keep int) error {
 	if keep < 1 {
 		keep = defaultKeepBackups
@@ -38,11 +120,21 @@ func writeRotatingBackup(backupDir string, raw []byte, now time.Time, keep int) 
 	if err := prepareRotatingBackupDir(backupDir, dir); err != nil {
 		return err
 	}
-	stamp := now.Format(rotatingTimeLayout)
-	if err := createUniqueBackup(dir, stamp, raw); err != nil {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("scan rotating backups in %s: %w", dir, err)
+	}
+	stamp := now.UTC().Format(rotatingTimeLayout)
+	createdName, createdSeq, err := createUniqueBackupFromEntries(dir, stamp, raw, entries)
+	if err != nil {
 		return err
 	}
-	return pruneRotatingBackups(dir, keep)
+	found := collectRotatingBackups(entries)
+	found = append(found, rotatingBackup{name: createdName, stamp: stamp, seq: createdSeq})
+	if err := pruneCollectedBackups(dir, found, keep); err != nil && warnPruneBackup != nil {
+		warnPruneBackup(dir, err)
+	}
+	return nil
 }
 
 func prepareRotatingBackupDir(backupDir, dir string) error {
@@ -55,40 +147,46 @@ func prepareRotatingBackupDir(backupDir, dir string) error {
 		}
 		return nil
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create rotating backup directory %s: %w", dir, err)
-	}
-	if rp, err := winutil.IsReparsePoint(dir); err != nil {
-		return fmt.Errorf("inspect rotating backup directory %s: %w", dir, err)
-	} else if rp {
-		return fmt.Errorf("rotating backup directory %s: %w", dir, winutil.ErrReparsePoint)
 	}
 	return nil
 }
 
 func createUniqueBackup(dir, stamp string, raw []byte) error {
-	start, err := nextBackupSeq(dir, stamp)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("scan rotating backups in %s: %w", dir, err)
 	}
-	for n := start; n < maxRotatingCollision; n++ {
-		name := "hosts_" + stamp + ".bak"
-		if n > 0 {
-			name = "hosts_" + stamp + "_" + strconv.Itoa(n) + ".bak"
-		}
+	_, _, err = createUniqueBackupFromEntries(dir, stamp, raw, entries)
+	return err
+}
+
+func createUniqueBackupFromEntries(dir, stamp string, raw []byte, entries []os.DirEntry) (string, int, error) {
+	start := nextBackupSeqFromEntries(entries, stamp)
+	limit := start + maxRotatingCollision
+	if limit > maxBackupSeq || limit < start {
+		limit = maxBackupSeq
+	}
+	for n := start; n < limit; n++ {
+		name := rotatingBackupName(stamp, n)
 		path := filepath.Join(dir, name)
-		if _, err := os.Lstat(path); err == nil {
-			continue
-		}
 		err := createOnceFileStrict(path, raw)
 		if err == nil {
-			return nil
+			return name, n, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("write rotating backup %s: %w", path, err)
+			return "", 0, fmt.Errorf("write rotating backup %s: %w", path, err)
 		}
 	}
-	return fmt.Errorf("write rotating backup in %s: too many collisions", dir)
+	return "", 0, fmt.Errorf("write rotating backup in %s: too many collisions", dir)
+}
+
+func rotatingBackupName(stamp string, seq int) string {
+	if seq == 0 {
+		return "hosts_" + stamp + ".bak"
+	}
+	return "hosts_" + stamp + "_" + strconv.Itoa(seq) + ".bak"
 }
 
 func parseBackupSeq(raw string) (int, bool) {
@@ -102,13 +200,11 @@ func parseBackupSeq(raw string) (int, bool) {
 	return n, true
 }
 
-// nextBackupSeq returns the first unused sequence for stamp, always greater than
-// any existing one so a pruned base name never makes a newer backup look older.
-func nextBackupSeq(dir, stamp string) (int, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0, err
-	}
+// nextBackupSeqFromEntries returns the first unused sequence for stamp, always
+// greater than any existing one (including non-regular entries) so a pruned
+// base name never makes a newer backup look older and O_EXCL never collides
+// with an existing directory.
+func nextBackupSeqFromEntries(entries []os.DirEntry, stamp string) int {
 	next := 0
 	for _, entry := range entries {
 		m := rotatingBackupRe.FindStringSubmatch(entry.Name())
@@ -123,13 +219,13 @@ func nextBackupSeq(dir, stamp string) (int, error) {
 			next = seq + 1
 		}
 	}
-	return next, nil
+	return next
 }
 
 // createOnceFileStrict creates path exclusively and reports os.ErrExist when
 // the file is already present.
 func createOnceFileStrict(path string, data []byte) error {
-	return createExclusiveFile(path, data, 0600)
+	return createExclusiveFile(path, data, 0o600)
 }
 
 type rotatingBackup struct {
@@ -149,7 +245,10 @@ func pruneRotatingBackups(dir string, keep int) error {
 		}
 		return fmt.Errorf("read rotating backup directory %s: %w", dir, err)
 	}
-	found := collectRotatingBackups(entries)
+	return pruneCollectedBackups(dir, collectRotatingBackups(entries), keep)
+}
+
+func pruneCollectedBackups(dir string, found []rotatingBackup, keep int) error {
 	if len(found) <= keep {
 		return nil
 	}

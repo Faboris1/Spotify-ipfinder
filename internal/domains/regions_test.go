@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -250,6 +252,82 @@ func TestMergeRegionalChecks(t *testing.T) {
 	merged[2].ExpectedCodes[0] = 999
 	if regional[2].ExpectedCodes[0] != 401 {
 		t.Error("mutating merged result mutated regional input")
+	}
+
+	// Empty regional returns a cloned copy of base.
+	emptyMerged := MergeRegionalChecks(base, nil)
+	if len(emptyMerged) != len(base) {
+		t.Fatalf("empty merge len = %d; want %d", len(emptyMerged), len(base))
+	}
+	emptyMerged[0].ExpectedCodes[0] = 555
+	if base[0].ExpectedCodes[0] != 401 {
+		t.Error("mutating empty-merge result mutated base input")
+	}
+
+	// Surrounding whitespace in r.Host is trimmed before deduplication and output.
+	trimmed := MergeRegionalChecks(base, []DomainCheck{
+		{Host: "  api.spotify.com  ", Path: "/v1/me", Method: http.MethodGet, ExpectedCodes: []int{401}},
+		{Host: "  gae2-spclient.spotify.com  ", Path: spclientProbePath, Method: http.MethodGet, ExpectedCodes: []int{401}},
+	})
+	if len(trimmed) != 3 || trimmed[2].Host != "gae2-spclient.spotify.com" {
+		t.Fatalf("unexpected trimmed merge: %+v", trimmed)
+	}
+}
+
+func TestFetchRegionalDomainsSingleflight(t *testing.T) {
+	origURL := apResolveURL
+	t.Cleanup(func() {
+		apResolveURL = origURL
+		resetRegionalCache()
+	})
+	resetRegionalCache()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		_, _ = w.Write([]byte(`{"spclient":["gew1-spclient.spotify.com:443"]}`))
+	}))
+	defer srv.Close()
+	apResolveURL = srv.URL
+
+	var wg sync.WaitGroup
+	results := make([][]DomainCheck, 3)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		results[0] = FetchRegionalDomains(context.Background(), srv.Client())
+	}()
+	<-started
+
+	// Follower with canceled ctx returns nil without aborting owner.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cancel()
+		results[1] = FetchRegionalDomains(canceledCtx, srv.Client())
+	}()
+
+	// Follower waiting for owner gets the same singleflight result.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		results[2] = FetchRegionalDomains(context.Background(), srv.Client())
+	}()
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 1 singleflight HTTP call, got %d", got)
+	}
+	if len(results[0]) != 1 || len(results[2]) != 1 || results[0][0].Host != "gew1-spclient.spotify.com" {
+		t.Fatalf("unexpected singleflight results: %+v", results)
 	}
 }
 

@@ -185,7 +185,18 @@ type State struct {
 	synced           bool
 	prevState        string
 	prevWorkingCount int
+	workingCount     int
 	prevQuickSeq     uint64
+
+	cachedLayout  Layout
+	layoutValid   bool
+	layoutTab     Tab
+	layoutScrollY float32
+}
+
+// isUpdateBusy reports whether an update lifecycle state is actively running.
+func isUpdateBusy(state string) bool {
+	return state == "checking" || state == "downloading" || state == "verifying" || state == "installing" || state == "restarting"
 }
 
 // HasUpdateBanner reports whether Overview should show the update card.
@@ -205,9 +216,21 @@ func NewState(cb Callbacks) *State {
 	return s
 }
 
-// Layout computes the current frame's logical geometry for the active state.
+// Layout returns the cached logical geometry for the active state, recomputing
+// into the internal buffer only when snapshot, tab, or scroll position changed.
 func (s *State) Layout() Layout {
-	return ComputeLayout(s.Snap, s.ActiveTab, float32(s.Anim.ScrollY.Current))
+	scrollY := float32(s.Anim.ScrollY.Current)
+	if !s.layoutValid || s.layoutTab != s.ActiveTab || s.layoutScrollY != scrollY {
+		computeLayoutInto(&s.cachedLayout, s.Snap, s.ActiveTab, scrollY)
+		s.layoutValid = true
+		s.layoutTab = s.ActiveTab
+		s.layoutScrollY = scrollY
+	}
+	return s.cachedLayout
+}
+
+func (s *State) invalidateLayout() {
+	s.layoutValid = false
 }
 
 // SetReducedMotion updates live reduced-motion preference.
@@ -221,8 +244,7 @@ func (s *State) ResetInteraction() {
 	s.Pressed = ControlNone
 	s.Focused = ControlNone
 	s.FocusVisible = false
-	clear(s.Anim.HoverTweens)
-	clear(s.Anim.PressTweens)
+	s.Anim.clearControlTweens()
 	s.Anim.SetFocusVisible(false, true)
 }
 
@@ -234,6 +256,34 @@ func countWorkingServers(snap Snapshot) int {
 		}
 	}
 	return n
+}
+
+func workingServerAt(snap Snapshot, idx int) (ServerItem, bool) {
+	if idx < 0 {
+		return ServerItem{}, false
+	}
+	n := 0
+	for _, srv := range snap.Servers {
+		if !srv.Working {
+			continue
+		}
+		if n == idx {
+			return srv, true
+		}
+		n++
+	}
+	return ServerItem{}, false
+}
+
+func maxScrollY(snap Snapshot, tab Tab) float32 {
+	if tab != TabServers {
+		return 0
+	}
+	totalH := float32(countWorkingServers(snap)) * ServerRowHeight
+	if totalH > ServerListHeight {
+		return totalH - ServerListHeight
+	}
+	return 0
 }
 
 // WorkingServers returns only servers marked Working in snap.
@@ -257,15 +307,17 @@ func (s *State) SyncSnapshot(snap Snapshot) {
 	s.Anim.SetPending(snap.HasPending, immediate)
 	s.Anim.SetUpdateProgress(snap.UpdateProgress, immediate)
 
-	working := WorkingServers(snap)
-	if !immediate && s.prevWorkingCount == 0 && len(working) > 0 {
-		s.Anim.TriggerRowStagger(len(working))
+	wc := countWorkingServers(snap)
+	if !immediate && s.prevWorkingCount == 0 && wc > 0 {
+		s.Anim.TriggerRowStagger(wc)
 	}
-	s.prevWorkingCount = len(working)
+	s.prevWorkingCount = wc
+	s.workingCount = wc
 	s.prevState = snap.State
 	s.synced = true
+	s.invalidateLayout()
 
-	maxScroll := ComputeLayout(snap, s.ActiveTab, s.TargetScrollY).MaxScrollY
+	maxScroll := maxScrollY(snap, s.ActiveTab)
 	if s.TargetScrollY > maxScroll {
 		s.TargetScrollY = maxScroll
 		s.Anim.SetScrollTarget(s.TargetScrollY, immediate)
@@ -283,7 +335,7 @@ func (s *State) clampFocusedControl() {
 		return
 	}
 	if s.ActiveTab == TabServers && s.Focused >= ControlServerRowBase {
-		n := len(WorkingServers(s.Snap))
+		n := s.workingCount
 		if n > 0 {
 			s.Focused = ControlServerRowBase + ControlID(n-1)
 			return
@@ -366,7 +418,8 @@ func (s *State) SetTab(tab Tab) {
 		s.Pressed = ControlNone
 	}
 	s.ActiveTab = tab
-	lay := ComputeLayout(s.Snap, s.ActiveTab, s.TargetScrollY)
+	s.invalidateLayout()
+	lay := s.Layout()
 	s.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, dir, false)
 	if s.FocusVisible {
 		s.Focused = tabControlID(tab)
@@ -376,6 +429,7 @@ func (s *State) SetTab(tab Tab) {
 	if s.TargetScrollY > lay.MaxScrollY {
 		s.TargetScrollY = lay.MaxScrollY
 		s.Anim.SetScrollTarget(s.TargetScrollY, true)
+		s.invalidateLayout()
 	}
 	s.ScrollY = float32(s.Anim.ScrollY.Current)
 }

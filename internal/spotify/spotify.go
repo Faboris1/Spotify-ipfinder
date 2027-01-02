@@ -126,7 +126,10 @@ func splitUTF16ZStrings(raw []byte, limit int) []string {
 }
 
 func isSafeAUMID(aumid string) bool {
-	if len(aumid) == 0 || len(aumid) > 256 || !strings.ContainsRune(aumid, '!') || strings.Contains(aumid, "..") {
+	if len(aumid) == 0 || len(aumid) > 256 || strings.Contains(aumid, "..") {
+		return false
+	}
+	if strings.Count(aumid, "!") != 1 || aumid[0] == '!' || aumid[len(aumid)-1] == '!' {
 		return false
 	}
 	for i := 0; i < len(aumid); i++ {
@@ -183,17 +186,29 @@ func stopWith(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if !isRunning() {
+		return nil
+	}
 	_ = run(ctx, tkPath, taskkillArgs(false, sessionID)...)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	exited, err := waitForExit(ctx, isRunning, graceTimeout, pollInterval)
-	if err != nil {
+	if err != nil || exited {
 		return err
 	}
-	if exited {
-		return nil
-	}
+	return forceStopAndWait(ctx, tkPath, sessionID, run, isRunning, graceTimeout, pollInterval)
+}
+
+func forceStopAndWait(
+	ctx context.Context,
+	tkPath string,
+	sessionID int,
+	run cmdRunner,
+	isRunning func() bool,
+	graceTimeout time.Duration,
+	pollInterval time.Duration,
+) error {
 	if err := run(ctx, tkPath, taskkillArgs(true, sessionID)...); err != nil && isRunning() {
 		return fmt.Errorf("force stop Spotify: %w", err)
 	}
@@ -201,8 +216,14 @@ func stopWith(
 	if forceWait <= 0 {
 		forceWait = defaultForceExitTimeout
 	}
-	_, err = waitForExit(ctx, isRunning, forceWait, pollInterval)
-	return err
+	exited, err := waitForExit(ctx, isRunning, forceWait, pollInterval)
+	if err != nil {
+		return err
+	}
+	if !exited {
+		return errors.New("Spotify is still running after force stop")
+	}
+	return nil
 }
 
 func waitForExit(
@@ -213,6 +234,9 @@ func waitForExit(
 ) (bool, error) {
 	if !isRunning() {
 		return true, nil
+	}
+	if pollInterval <= 0 {
+		pollInterval = defaultPollInterval
 	}
 	timer := time.NewTimer(graceTimeout)
 	defer timer.Stop()

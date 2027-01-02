@@ -41,7 +41,13 @@ var (
 	regionalCache     []DomainCheck
 	regionalExpiry    time.Time
 	regionalFailUntil time.Time
+	regionalFlight    *regionalCall
 )
+
+type regionalCall struct {
+	done   chan struct{}
+	checks []DomainCheck
+}
 
 type apResolveResponse struct {
 	Dealer   []string `json:"dealer"`
@@ -60,6 +66,21 @@ func FetchRegionalDomains(ctx context.Context, client *http.Client) []DomainChec
 	if ctx.Err() != nil {
 		return nil
 	}
+	call, owner := acquireRegionalCall()
+	if !owner {
+		select {
+		case <-call.done:
+			return cloneChecksOrNil(call.checks)
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	checks := fetchRegionalUncached(ctx, client)
+	finishRegionalCall(call, checks)
+	return cloneChecksOrNil(checks)
+}
+
+func fetchRegionalUncached(ctx context.Context, client *http.Client) []DomainCheck {
 	if client == nil {
 		client = newSafeAPResolveClient()
 	}
@@ -76,19 +97,51 @@ func FetchRegionalDomains(ctx context.Context, client *http.Client) []DomainChec
 		return nil
 	}
 	storeRegionalCache(checks)
-	return cloneChecks(checks)
+	return checks
+}
+
+func acquireRegionalCall() (*regionalCall, bool) {
+	regionalMu.Lock()
+	defer regionalMu.Unlock()
+	if regionalFlight != nil {
+		return regionalFlight, false
+	}
+	call := &regionalCall{done: make(chan struct{})}
+	regionalFlight = call
+	return call, true
+}
+
+func finishRegionalCall(call *regionalCall, checks []DomainCheck) {
+	regionalMu.Lock()
+	call.checks = checks
+	if regionalFlight == call {
+		regionalFlight = nil
+	}
+	close(call.done)
+	regionalMu.Unlock()
+}
+
+func cloneChecksOrNil(src []DomainCheck) []DomainCheck {
+	if len(src) == 0 {
+		return nil
+	}
+	return cloneChecks(src)
 }
 
 // MergeRegionalChecks appends regional checks whose lowercase Host is not
 // already present in base, preserving base order and cloning slices.
 func MergeRegionalChecks(base, regional []DomainCheck) []DomainCheck {
+	if len(regional) == 0 {
+		return cloneChecks(base)
+	}
 	out := cloneChecks(base)
 	seen := make(map[string]struct{}, len(out)+len(regional))
 	for _, c := range out {
 		seen[strings.ToLower(c.Host)] = struct{}{}
 	}
 	for _, r := range regional {
-		key := strings.ToLower(r.Host)
+		host := strings.TrimSpace(r.Host)
+		key := strings.ToLower(host)
 		if key == "" {
 			continue
 		}
@@ -96,6 +149,7 @@ func MergeRegionalChecks(base, regional []DomainCheck) []DomainCheck {
 			continue
 		}
 		seen[key] = struct{}{}
+		r.Host = host
 		r.ExpectedCodes = slices.Clone(r.ExpectedCodes)
 		out = append(out, r)
 	}
@@ -212,7 +266,7 @@ func regionalDomainCheck(host string) DomainCheck {
 }
 
 func newSafeAPResolveClient() *http.Client {
-	dialer := &net.Dialer{Timeout: apResolveDialBudget, KeepAlive: 30 * time.Second}
+	dialer := &net.Dialer{Timeout: apResolveDialBudget}
 	return &http.Client{
 		Timeout: apResolveTimeout,
 		Transport: &http.Transport{

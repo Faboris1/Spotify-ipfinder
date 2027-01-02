@@ -77,6 +77,11 @@ type Deps struct {
 }
 
 func withDefaults(d Deps) Deps {
+	d = withLocalDefaults(d)
+	return withNetworkDefaults(d)
+}
+
+func withLocalDefaults(d Deps) Deps {
 	if d.HostsPath == "" {
 		d.HostsPath = hosts.DefaultHostsPath
 	}
@@ -92,19 +97,13 @@ func withDefaults(d Deps) Deps {
 	if d.FindConflicts == nil {
 		d.FindConflicts = hosts.FindConflicts
 	}
-	if d.LightCheck == nil && d.LightCheckWithOverrides == nil {
-		d.LightCheckWithOverrides = defaultLightCheckWithOverrides
-		d.LightCheck = defaultLightCheck
-	} else if d.LightCheck == nil {
-		d.LightCheck = defaultLightCheck
-	}
-	if d.CheckIPv6 == nil {
-		d.CheckIPv6 = defaultCheckIPv6
-	}
 	if d.IsAdmin == nil {
 		d.IsAdmin = elevate.IsAdmin
 	}
-	if d.AutostartInstalled == nil {
+	if d.AutostartQuery == nil && d.AutostartInstalled == nil {
+		d.AutostartQuery = autostart.QueryInstalled
+		d.AutostartInstalled = autostart.IsInstalled
+	} else if d.AutostartInstalled == nil {
 		d.AutostartInstalled = autostart.IsInstalled
 	}
 	if d.SpotifyRunning == nil {
@@ -118,6 +117,17 @@ func withDefaults(d Deps) Deps {
 	}
 	if d.LoadIPs == nil {
 		d.LoadIPs = storage.LoadIPs
+	}
+	return d
+}
+
+func withNetworkDefaults(d Deps) Deps {
+	if d.LightCheck == nil && d.LightCheckWithOverrides == nil {
+		d.LightCheckWithOverrides = defaultLightCheckWithOverrides
+		d.LightCheck = defaultLightCheck
+	}
+	if d.CheckIPv6 == nil {
+		d.CheckIPv6 = defaultCheckIPv6
 	}
 	if d.CheckUpdate == nil {
 		d.CheckUpdate = defaultCheckUpdate
@@ -138,6 +148,9 @@ func defaultCheckIPv6(ctx context.Context, hostsActive bool) IPv6Status {
 }
 
 func defaultCheckUpdate(ctx context.Context, currentVersion string) (ReleaseInfo, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return ReleaseInfo{}, false, err
+	}
 	checker := updater.NewReleaseChecker()
 	defer checker.Close()
 	asset, avail, err := checker.CheckLatest(ctx, currentVersion)
@@ -164,8 +177,22 @@ func checkDirWritable(dir string) bool {
 	}
 	name := f.Name()
 	closeErr := f.Close()
-	removeErr := os.Remove(name)
+	removeErr := removeWithRetry(name)
 	return closeErr == nil && removeErr == nil
+}
+
+func removeWithRetry(path string) error {
+	var err error
+	for i := range 5 {
+		err = os.Remove(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if i < 4 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return err
 }
 
 func resolveWritableProbeDir(dir string) (string, bool) {
@@ -200,35 +227,29 @@ func Run(ctx context.Context, d Deps) Report {
 		DataDir:        d.DataDir,
 		CurrentVersion: d.CurrentVersion,
 	}
-
 	collectLocalChecks(ctx, d, &rep)
+	runAsyncChecks(ctx, d, &rep)
+	return rep
+}
 
+func runAsyncChecks(ctx context.Context, d Deps, rep *Report) {
 	liveIP := ""
 	var overrides map[string]string
 	if rep.HostsStatus.Active {
 		liveIP = rep.HostsStatus.IP
 		overrides = rep.HostsStatus.DomainIPs
 	}
+	hostsActive := rep.HostsStatus.Active
 
 	var wg sync.WaitGroup
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		var ok bool
-		var ping time.Duration
-		if d.LightCheckWithOverrides != nil {
-			ok, ping = d.LightCheckWithOverrides(ctx, liveIP, domains.LightCheckDomains(), overrides)
-		} else {
-			ok, ping = d.LightCheck(ctx, liveIP, domains.LightCheckDomains())
-		}
-		rep.LiveChecked = true
-		rep.LiveCheckedIP = liveIP
-		rep.LiveOK = ok
-		rep.LivePing = ping
+		runLiveCheck(ctx, d, liveIP, overrides, rep)
 	}()
 	go func() {
 		defer wg.Done()
-		rep.IPv6 = d.CheckIPv6(ctx, rep.HostsStatus.Active)
+		rep.IPv6 = d.CheckIPv6(ctx, hostsActive)
 	}()
 	go func() {
 		defer wg.Done()
@@ -242,12 +263,45 @@ func Run(ctx context.Context, d Deps) Report {
 		rep.UpdateAvailable = avail
 	}()
 	wg.Wait()
-	return rep
+}
+
+func runLiveCheck(ctx context.Context, d Deps, liveIP string, overrides map[string]string, rep *Report) {
+	if ctx.Err() != nil {
+		return
+	}
+	var (
+		ok   bool
+		ping time.Duration
+	)
+	if d.LightCheckWithOverrides != nil {
+		ok, ping = d.LightCheckWithOverrides(ctx, liveIP, domains.LightCheckDomains(), overrides)
+	} else {
+		ok, ping = d.LightCheck(ctx, liveIP, domains.LightCheckDomains())
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	rep.LiveChecked = true
+	rep.LiveCheckedIP = liveIP
+	rep.LiveOK = ok
+	rep.LivePing = ping
+}
+
+var isProcessElevated = winutil.IsElevated
+
+func statusBackupDir(dataDir string, isAdmin bool) string {
+	if isAdmin && isProcessElevated() {
+		if prot := hosts.ProtectedBackupDir(); prot != "" {
+			return prot
+		}
+	}
+	return dataDir
 }
 
 func collectLocalChecks(ctx context.Context, d Deps, rep *Report) {
 	managed := d.ManagedHosts()
-	if st, err := d.ReadStatus(d.HostsPath, d.DataDir); err == nil {
+	rep.IsAdmin = d.IsAdmin()
+	if st, err := d.ReadStatus(d.HostsPath, statusBackupDir(d.DataDir, rep.IsAdmin)); err == nil {
 		rep.HostsStatus = st
 	} else {
 		rep.HostsStatus.HostsPath = d.HostsPath
@@ -258,7 +312,6 @@ func collectLocalChecks(ctx context.Context, d Deps, rep *Report) {
 	} else {
 		rep.ConflictsErr = err.Error()
 	}
-	rep.IsAdmin = d.IsAdmin()
 	if d.AutostartQuery != nil {
 		installed, err := d.AutostartQuery(ctx)
 		rep.AutostartInstalled = installed

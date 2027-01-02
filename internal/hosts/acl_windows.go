@@ -24,5 +24,5 @@ func protectedBackupDirFrom(resolve func() (string, error)) string {
 	if pd == "" {
 		return ""
 	}
-	return filepath.Join(pd, "Spotify-ipfinder")
+	return filepath.Join(pd, winutil.AppDirName)
 }

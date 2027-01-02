@@ -48,14 +48,7 @@ type dibBuffer struct {
 	height int
 }
 
-func newDIBBuffer(w, h int) (*dibBuffer, error) {
-	if w <= 0 || h <= 0 {
-		return nil, fmt.Errorf("invalid DIB size %dx%d", w, h)
-	}
-	hdc, _, _ := procCreateCompatibleDC.Call(0)
-	if hdc == 0 {
-		return nil, fmt.Errorf("CreateCompatibleDC failed")
-	}
+func newTopDownBitmapInfo(w, h int) bitmapInfo {
 	var bmi bitmapInfo
 	bmi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bmi.BmiHeader))
 	bmi.BmiHeader.BiWidth = int32(w)
@@ -63,17 +56,22 @@ func newDIBBuffer(w, h int) (*dibBuffer, error) {
 	bmi.BmiHeader.BiPlanes = 1
 	bmi.BmiHeader.BiBitCount = 32
 	bmi.BmiHeader.BiCompression = biRGB
+	return bmi
+}
 
+func newDIBBuffer(w, h int) (*dibBuffer, error) {
+	if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+		return nil, fmt.Errorf("invalid DIB size %dx%d", w, h)
+	}
+	hdc, _, _ := procCreateCompatibleDC.Call(0)
+	if hdc == 0 {
+		return nil, fmt.Errorf("CreateCompatibleDC failed")
+	}
+	bmi := newTopDownBitmapInfo(w, h)
 	var bits unsafe.Pointer
-	hbmp, _, _ := procCreateDIBSection.Call(
-		hdc,
-		uintptr(unsafe.Pointer(&bmi)),
-		0,
-		uintptr(unsafe.Pointer(&bits)),
-		0,
-		0,
-	)
+	hbmp, _, _ := procCreateDIBSection.Call(hdc, uintptr(unsafe.Pointer(&bmi)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
 	runtime.KeepAlive(&bmi)
+	runtime.KeepAlive(&bits)
 	if hbmp == 0 || bits == nil {
 		if hbmp != 0 {
 			procDeleteObject.Call(hbmp)
@@ -87,14 +85,7 @@ func newDIBBuffer(w, h int) (*dibBuffer, error) {
 		procDeleteDC.Call(hdc)
 		return nil, fmt.Errorf("SelectObject failed")
 	}
-	return &dibBuffer{
-		hdcMem: hdc,
-		hbmp:   hbmp,
-		oldBmp: oldBmp,
-		bits:   bits,
-		width:  w,
-		height: h,
-	}, nil
+	return &dibBuffer{hdcMem: hdc, hbmp: hbmp, oldBmp: oldBmp, bits: bits, width: w, height: h}, nil
 }
 
 func (d *dibBuffer) close() {
@@ -117,9 +108,15 @@ func (d *dibBuffer) close() {
 		procDeleteDC.Call(d.hdcMem)
 		d.hdcMem = 0
 	}
+	d.bits = nil
+	d.width = 0
+	d.height = 0
 }
 
 func (d *dibBuffer) paint(scale float64, s *State, now time.Time) error {
+	if d == nil || s == nil {
+		return nil
+	}
 	if d.gp == nil || math.Abs(d.gp.scale-scale) > 0.001 {
 		if d.gp != nil {
 			d.gp.close()
@@ -133,16 +130,6 @@ func (d *dibBuffer) paint(scale float64, s *State, now time.Time) error {
 	}
 	d.gp.alphaMul = 1
 	paintWithGraphics(d.gp, s, now)
-	return nil
-}
-
-func paintStateToDC(hdc uintptr, scale float64, s *State, now time.Time) error {
-	gp, err := newGPGraphics(hdc, scale)
-	if err != nil {
-		return err
-	}
-	defer gp.close()
-	paintWithGraphics(gp, s, now)
 	return nil
 }
 
@@ -199,15 +186,16 @@ func paintVersionPill(gp *gpGraphics, s *State, lay Layout) {
 	}
 	if hover > 0.01 {
 		if hasUpd {
-			bg = LerpARGB(bg, 0xFF332816, hover)
+			bg = LerpARGB(bg, ColorVersionHoverUpd, hover)
 		} else {
 			bg = LerpARGB(bg, ColorBgElevatedHover, hover)
 		}
 	}
 	r := scaleRectCenter(lay.VersionPill, s.Anim.PressScale(ControlVersionPill))
-	gp.fillRoundRect(r, RadiusHeaderPill, bg)
 	if border != 0 {
-		gp.strokeRoundRect(r, RadiusHeaderPill, border, 1.0)
+		gp.fillAndStrokeRoundRect(r, RadiusHeaderPill, bg, border, 1.0)
+	} else {
+		gp.fillRoundRect(r, RadiusHeaderPill, bg)
 	}
 	ver := s.Snap.Version
 	if ver == "" {
@@ -251,7 +239,7 @@ func paintTabBar(gp *gpGraphics, s *State, lay Layout) {
 		i18n.T("flyout.tab.settings"),
 	}
 	ids := [3]ControlID{ControlTabOverview, ControlTabServers, ControlTabSettings}
-	workingCount := countWorkingServers(s.Snap)
+	workingCount := s.workingCount
 
 	for i := 0; i < 3; i++ {
 		tr := lay.TabRects[i]
@@ -321,13 +309,49 @@ func statusColor(state string) uint32 {
 
 func statusLabel(state string) string {
 	switch state {
-	case "needs_apply":
+	case "ok":
+		return i18n.T("flyout.status.ok")
+	case "scanning":
+		return i18n.T("flyout.status.scanning")
+	case "suspect":
+		return i18n.T("flyout.status.suspect")
+	case "pending", "needs_apply":
 		return i18n.T("flyout.status.pending")
-	case "ok", "scanning", "suspect", "pending", "offline", "paused", "cooldown", "error", "starting":
-		return i18n.T("flyout.status." + state)
+	case "offline":
+		return i18n.T("flyout.status.offline")
+	case "paused":
+		return i18n.T("flyout.status.paused")
+	case "cooldown":
+		return i18n.T("flyout.status.cooldown")
+	case "error":
+		return i18n.T("flyout.status.error")
 	default:
 		return i18n.T("flyout.status.starting")
 	}
+}
+
+func centeredIconLabelX(gp *gpGraphics, r Rect, label string, weight int) (float32, float32) {
+	tw := gp.measureTextWidth(label, FontSizeBody, weight)
+	startX := r.X + (r.W-(14+6+tw))/2
+	if minX := r.X + 10; startX < minX {
+		startX = minX
+	}
+	return startX, tw
+}
+
+func drawCenteredIconLabel(gp *gpGraphics, r Rect, label string, size float32, weight int, fg uint32, iconSize, iconGap, minPadX float32, drawIcon func(cx, cy float32)) {
+	tw := gp.measureTextWidth(label, size, weight)
+	startX := r.X + (r.W-(iconSize+iconGap+tw))/2
+	if minX := r.X + minPadX; startX < minX {
+		startX = minX
+	}
+	drawIcon(startX+iconSize/2, r.Y+r.H/2)
+	tx := startX + iconSize + iconGap
+	maxW := min32(tw+4, r.X+r.W-tx-4)
+	if maxW < 0 {
+		maxW = 0
+	}
+	gp.drawText(label, Rect{tx, r.Y, maxW, r.H}, size, weight, fg, gpStringAlignNear)
 }
 
 func drawFocusIfFocused(gp *gpGraphics, s *State, id ControlID, r Rect, radius float32, onGreen bool) {
@@ -363,10 +387,5 @@ func scaleRectCenter(r Rect, scale float64) Rect {
 	sf := float32(scale)
 	nw := r.W * sf
 	nh := r.H * sf
-	return Rect{
-		X: r.X + (r.W-nw)/2,
-		Y: r.Y + (r.H-nh)/2,
-		W: nw,
-		H: nh,
-	}
+	return Rect{X: r.X + (r.W-nw)/2, Y: r.Y + (r.H-nh)/2, W: nw, H: nh}
 }

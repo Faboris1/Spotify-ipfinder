@@ -35,13 +35,25 @@ func TestDryRunBlocksAutostartMenuAndElevatedHelpers(t *testing.T) {
 		}
 	})
 
-	t.Run("disableWatchdogWrites clears elevated helpers and restart", func(t *testing.T) {
+	t.Run("disableWatchdogWrites installs no-op elevated helpers and clears protected dir", func(t *testing.T) {
 		d, _, _ := newTestDeps(t)
-		var wd watchdog.Deps
+		wd := watchdog.Deps{ProtectedBackupDir: `C:\ProgramData\Spotify-ipfinder`, RequireProtectedBackupDir: true}
 		attachElevatedHelpers(&wd, d, appcfg.Default().Normalize(), nil)
 		disableWatchdogWrites(&wd)
-		if wd.ElevatedApply != nil || wd.ElevatedRemove != nil || wd.ElevatedRestore != nil {
-			t.Fatalf("expected elevated helpers nil after disableWatchdogWrites")
+		if wd.ProtectedBackupDir != "" || wd.RequireProtectedBackupDir {
+			t.Fatalf("expected protected backup dir cleared after disableWatchdogWrites")
+		}
+		if wd.ElevatedApply == nil || wd.ElevatedApplyDomainIPs == nil || wd.ElevatedRemove == nil || wd.ElevatedRestore == nil {
+			t.Fatalf("expected non-nil no-op elevated helpers after disableWatchdogWrites")
+		}
+		if changed, err := wd.ElevatedApply(context.Background(), "1.1.1.1", nil, nil); changed || err != nil {
+			t.Fatalf("no-op ElevatedApply returned (%v, %v)", changed, err)
+		}
+		if err := wd.ElevatedRemove(context.Background(), nil); err != nil {
+			t.Fatalf("no-op ElevatedRemove returned %v", err)
+		}
+		if err := wd.ElevatedRestore(context.Background()); err != nil {
+			t.Fatalf("no-op ElevatedRestore returned %v", err)
 		}
 		if wd.RestartSpotify == nil {
 			t.Fatal("expected non-nil no-op RestartSpotify so watchdog won't fall back to real spotify.Restart")
@@ -75,13 +87,14 @@ func TestDryRunBlocksAutostartMenuAndElevatedHelpers(t *testing.T) {
 		d.launchTrayDetached = func(string, []string) error { t.Fatal("must not launch tray in dry-run"); return nil }
 		cfg := config{DryRun: true, Concurrency: 32, Timeout: defaultTimeout, MinPass: defaultMinPass, NoColor: true}
 		br := bufio.NewReader(strings.NewReader(""))
-		if handled, code, _ := dispatchMenuChoice(context.Background(), cfg, map[string]bool{"dry-run": true}, "1", br, d); !handled || code != 0 {
+		defAppCfg := appcfg.Default().Normalize()
+		if handled, code, _ := dispatchMenuChoice(context.Background(), cfg, map[string]bool{"dry-run": true}, defAppCfg, "1", br, d); !handled || code != 0 {
 			t.Fatalf("choice 1 dry-run: handled=%v code=%d", handled, code)
 		}
-		if handled, code, _ := dispatchMenuChoice(context.Background(), cfg, map[string]bool{"dry-run": true}, "5", br, d); !handled || code != 0 {
+		if handled, code, _ := dispatchMenuChoice(context.Background(), cfg, map[string]bool{"dry-run": true}, defAppCfg, "5", br, d); !handled || code != 0 {
 			t.Fatalf("choice 5 dry-run: handled=%v code=%d", handled, code)
 		}
-		if handled, code, skip := dispatchMenuChoice(context.Background(), cfg, map[string]bool{"dry-run": true}, "3", br, d); !handled || code != 0 || !skip {
+		if handled, code, skip := dispatchMenuChoice(context.Background(), cfg, map[string]bool{"dry-run": true}, defAppCfg, "3", br, d); !handled || code != 0 || !skip {
 			t.Fatalf("choice 3 dry-run: handled=%v code=%d skip=%v", handled, code, skip)
 		}
 		if strings.Contains(stdout.String(), "Трей запущен") {

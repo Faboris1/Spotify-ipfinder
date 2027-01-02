@@ -9,10 +9,20 @@ import (
 	"strings"
 )
 
+const (
+	// AppDirName is the canonical application directory name under Program Files,
+	// ProgramData, and LocalAppData.
+	AppDirName = "Spotify-ipfinder"
+	// UTF8BOM is the three-byte UTF-8 byte order mark.
+	UTF8BOM = "\xef\xbb\xbf"
+
+	maxWindowsSIDLen = 184
+)
+
 var (
 	// ErrNotElevated indicates an operation requires Windows Administrator privileges.
 	ErrNotElevated = errors.New("administrator privileges required")
-	// ErrReparsePoint indicates a path or ancestor is a symlink or NTFS reparse point.
+	// ErrReparsePoint indicates a path or ancestor is a symlink or redirecting NTFS reparse point.
 	ErrReparsePoint = errors.New("path is a symlink or reparse point")
 	// ErrUntrustedOwner indicates an existing protected path is not owned by SYSTEM or Administrators.
 	ErrUntrustedOwner = errors.New("path is owned by an untrusted security principal")
@@ -29,9 +39,32 @@ func cleanNonEmptyPath(path string) (string, error) {
 	return filepath.Clean(trimmed), nil
 }
 
-// IsUNCPath reports whether p uses a UNC/device prefix (`\\` or `//`).
+// IsUNCPath reports whether p uses any UNC/device prefix (`\\`, `//`, `\/`, or `/\`).
 func IsUNCPath(p string) bool {
-	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`)
+	return len(p) >= 2 && (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')
+}
+
+// IsValidSID reports whether sid is a syntactically valid Windows SID string
+// matching S-1-<digits>-<digits>... up to 184 bytes.
+func IsValidSID(sid string) bool {
+	if len(sid) == 0 || len(sid) > maxWindowsSIDLen || !strings.HasPrefix(sid, "S-1-") {
+		return false
+	}
+	parts := strings.Split(sid[len("S-1-"):], "-")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) == 0 {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // HasControlChars reports whether s contains ASCII C0 (<=0x1f), DEL (0x7f),
@@ -62,17 +95,47 @@ func JoinWindowsPath(base string, elems ...string) string {
 }
 
 // ResolveSystemDir returns the System32 directory from getSysDir, falling back
-// to <systemRoot>\System32 (or C:\Windows\System32 when systemRoot is empty).
+// to <systemRoot>\System32 when systemRoot is a clean, non-empty, absolute,
+// non-UNC path (or C:\Windows\System32 otherwise).
 func ResolveSystemDir(getSysDir func() (string, error), systemRoot string) string {
 	if getSysDir != nil {
-		if dir, err := getSysDir(); err == nil && strings.TrimSpace(dir) != "" {
+		if dir, err := getSysDir(); err == nil && isValidSystemRoot(dir) {
 			return strings.TrimRight(strings.TrimSpace(dir), `\/`)
 		}
 	}
-	if strings.TrimSpace(systemRoot) == "" {
-		systemRoot = `C:\Windows`
+	trimmed := strings.TrimSpace(systemRoot)
+	if !isValidSystemRoot(trimmed) {
+		trimmed = `C:\Windows`
 	}
-	return JoinWindowsPath(systemRoot, "System32")
+	return JoinWindowsPath(trimmed, "System32")
+}
+
+func isValidSystemRoot(root string) bool {
+	trimmed := strings.TrimSpace(root)
+	if trimmed == "" || IsUNCPath(trimmed) || HasControlChars(trimmed) {
+		return false
+	}
+	if !isAbsWindowsOrNative(trimmed) {
+		return false
+	}
+	norm := strings.ReplaceAll(trimmed, "/", `\`)
+	for _, seg := range strings.Split(norm, `\`) {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func isAbsWindowsOrNative(p string) bool {
+	if filepath.IsAbs(p) {
+		return true
+	}
+	if len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+		c := p[0]
+		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+	}
+	return false
 }
 
 // PathsEqual compares two cleaned filesystem paths (case-insensitively on Windows).
@@ -85,8 +148,10 @@ func PathsEqual(a, b string) bool {
 	return ca == cb
 }
 
-// CheckNoSymlinkAncestors walks path and all existing ancestor directories up
-// to the filesystem root, rejecting symlinks and Windows reparse points.
+// CheckNoSymlinkAncestors walks path itself (on iteration 0) and all existing
+// ancestor directories up to the filesystem root, rejecting symlinks and
+// redirecting Windows reparse points. Callers do not need a redundant leaf
+// IsReparsePoint(path) check immediately after this returns nil.
 func CheckNoSymlinkAncestors(path string) error {
 	return checkNoSymlinkAncestorsWith(path, IsReparsePoint)
 }

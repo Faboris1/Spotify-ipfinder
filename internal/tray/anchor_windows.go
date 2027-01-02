@@ -2,7 +2,10 @@
 
 package tray
 
-import "unsafe"
+import (
+	"runtime"
+	"unsafe"
+)
 
 // notifyIconIdentifier matches Windows amd64 NOTIFYICONIDENTIFIER (40 bytes).
 type notifyIconIdentifier struct {
@@ -17,7 +20,7 @@ func (c *Controller) trayAnchorOrCursor() (int32, int32) {
 		return x, y
 	}
 	var pt winPoint
-	if ret, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ret != 0 {
+	if getCursorPosFn(&pt) {
 		return pt.x, pt.y
 	}
 	return workAreaBottomRight()
@@ -42,6 +45,8 @@ func (c *Controller) trayRectAnchor() (int32, int32, bool) {
 	}
 	var rc winRect
 	hr, _, _ := procShellNotifyIconGetRct.Call(uintptr(unsafe.Pointer(&id)), uintptr(unsafe.Pointer(&rc)))
+	runtime.KeepAlive(&id)
+	runtime.KeepAlive(&rc)
 	if hr != 0 || rc.right <= rc.left || rc.bottom <= rc.top {
 		return 0, 0, false
 	}
@@ -51,6 +56,7 @@ func (c *Controller) trayRectAnchor() (int32, int32, bool) {
 func workAreaBottomRight() (int32, int32) {
 	var rc winRect
 	ret, _, _ := procSystemParametersInf.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&rc)), 0)
+	runtime.KeepAlive(&rc)
 	if ret == 0 {
 		return 0, 0
 	}

@@ -16,15 +16,14 @@ import (
 )
 
 func renderNRGBA(size int, status Status, scanPhase float64) *image.NRGBA {
-	if size <= 0 {
+	if size <= 0 || size > maxRenderSize {
 		return nil
 	}
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	pal := paletteForStatus(status)
-	aa := 0.28 / float64(size)
+	rc := newRenderConfig(size, status, scanPhase)
 	for py := 0; py < size; py++ {
 		for px := 0; px < size; px++ {
-			img.SetNRGBA(px, py, toNRGBA(samplePixel4x4(px, py, size, aa, pal, scanPhase)))
+			img.SetNRGBA(px, py, toNRGBA(rc.samplePixel(px, py)))
 		}
 	}
 	return img
@@ -50,9 +49,10 @@ func TestSafetyBounds(t *testing.T) {
 	for i := range dst {
 		dst[i] = 0xDEADBEEF
 	}
-	renderPremulBGRA(dst, 0, StatusOK, -1)
-	renderPremulBGRA(dst, -8, StatusOK, -1)
-	renderPremulBGRA(dst[:10], 16, StatusOK, -1)
+	RenderStraightBGRA(dst, 0, StatusOK, -1)
+	RenderStraightBGRA(dst, -8, StatusOK, -1)
+	RenderStraightBGRA(dst, maxRenderSize+1, StatusOK, -1)
+	RenderStraightBGRA(dst[:10], 16, StatusOK, -1)
 	for i, v := range dst {
 		if v != 0xDEADBEEF {
 			t.Fatalf("dst[%d] mutated on invalid input: got %#x", i, v)
@@ -64,6 +64,9 @@ func TestSafetyBounds(t *testing.T) {
 	if b := RenderPremulBGRABytes(-4, StatusOK, -1); b != nil {
 		t.Fatalf("expected nil bytes for negative size, got len %d", len(b))
 	}
+	if b := RenderPremulBGRABytes(maxRenderSize+1, StatusOK, -1); b != nil {
+		t.Fatalf("expected nil bytes for oversized input, got len %d", len(b))
+	}
 	if img := renderNRGBA(0, StatusOK, -1); img != nil {
 		t.Fatalf("expected nil image for size 0")
 	}
@@ -74,29 +77,17 @@ func TestSafetyBounds(t *testing.T) {
 
 func TestCornersPremulAndBytesMatch(t *testing.T) {
 	for _, size := range testSizes {
-		px := make([]uint32, size*size)
-		renderPremulBGRA(px, size, StatusOK, -1)
-		if px[0] != 0 {
-			t.Fatalf("size %d: corner (0,0) expected 0, got %#08x", size, px[0])
-		}
-		for i, v := range px {
-			a := (v >> 24) & 0xFF
-			r := (v >> 16) & 0xFF
-			g := (v >> 8) & 0xFF
-			b := v & 0xFF
-			if r > a || g > a || b > a {
-				t.Fatalf("size %d idx %d: premul violated A=%d R=%d G=%d B=%d", size, i, a, r, g, b)
-			}
-		}
-
 		raw := RenderPremulBGRABytes(size, StatusOK, -1)
 		if len(raw) != size*size*4 {
 			t.Fatalf("size %d: expected %d bytes, got %d", size, size*size*4, len(raw))
 		}
-		for i, v := range px {
-			j := i * 4
-			if raw[j] != byte(v) || raw[j+1] != byte(v>>8) || raw[j+2] != byte(v>>16) || raw[j+3] != byte(v>>24) {
-				t.Fatalf("size %d idx %d: bytes mismatch packed %#08x", size, i, v)
+		if raw[0] != 0 || raw[1] != 0 || raw[2] != 0 || raw[3] != 0 {
+			t.Fatalf("size %d: corner (0,0) expected 0, got %v", size, raw[:4])
+		}
+		for i := 0; i < len(raw); i += 4 {
+			b, g, r, a := raw[i], raw[i+1], raw[i+2], raw[i+3]
+			if r > a || g > a || b > a {
+				t.Fatalf("size %d idx %d: premul violated A=%d R=%d G=%d B=%d", size, i/4, a, r, g, b)
 			}
 		}
 	}
@@ -193,11 +184,17 @@ func TestScanFramesDistinctAndStaticPhase(t *testing.T) {
 	if !bytes.Equal(frames[0], wrapped) {
 		t.Fatal("expected phase 1.0 to wrap to phase 0.0")
 	}
-	// Any negative phase renders identical static output.
+	// Any negative or non-finite phase renders identical static output.
 	staticA := RenderPremulBGRABytes(32, StatusScan, -1)
 	staticB := RenderPremulBGRABytes(32, StatusScan, -0.25)
+	staticNaN := RenderPremulBGRABytes(32, StatusScan, math.NaN())
+	staticPInf := RenderPremulBGRABytes(32, StatusScan, math.Inf(1))
+	staticNInf := RenderPremulBGRABytes(32, StatusScan, math.Inf(-1))
 	if !bytes.Equal(staticA, staticB) {
 		t.Fatal("expected all negative scanPhase values to produce identical static output")
+	}
+	if !bytes.Equal(staticA, staticNaN) || !bytes.Equal(staticA, staticPInf) || !bytes.Equal(staticA, staticNInf) {
+		t.Fatal("expected NaN/Inf scanPhase values to produce static output")
 	}
 	if slices.Equal(staticA, frames[0]) {
 		t.Fatal("expected animated scan frame 0 to differ from static StatusScan")
@@ -222,6 +219,13 @@ func TestSDFHelpersEdgeCases(t *testing.T) {
 	}
 	if got := clamp01(2); got != 1 {
 		t.Fatalf("expected clamp01(2)=1, got %v", got)
+	}
+	if got := clamp01(math.NaN()); got != 0 {
+		t.Fatalf("expected clamp01(NaN)=0, got %v", got)
+	}
+	ep := vec2{1, 0}
+	if got := sdTaperedArc(vec2{1.2, 0}, 1.2, 0, 1, 0, 0.1, 0.05, ep, ep); math.Abs(got-0.15) > 1e-12 {
+		t.Fatalf("expected sdTaperedArc with halfSpan=0 to use endpoint distance 0.15, got %v", got)
 	}
 	if got := smoothstep(0.5, 0.5, 0.2); got != 0 {
 		t.Fatalf("expected smoothstep(0.5,0.5,0.2)=0, got %v", got)

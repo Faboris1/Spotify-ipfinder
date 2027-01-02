@@ -45,6 +45,21 @@ var (
 	}
 )
 
+type guardedBackend struct {
+	Backend
+	closed *atomic.Bool
+}
+
+func (g guardedBackend) Confirm(title, message string) bool {
+	if g.closed.Load() {
+		return false
+	}
+	if !g.Backend.Confirm(title, message) {
+		return false
+	}
+	return !g.closed.Load()
+}
+
 // MessageBoxConfirm shows a topmost Yes/No Windows confirmation dialog.
 // If another confirmation dialog is already open, it returns false immediately.
 func MessageBoxConfirm(title, message string) bool {
@@ -81,7 +96,7 @@ func (c *Controller) popupMenuAnchor() winPoint {
 }
 
 func (c *Controller) showPopupMenu() {
-	if c.menuOpen || c.closed.Load() {
+	if c.menuOpen || c.closed.Load() || c.backend == nil {
 		return
 	}
 	hwnd := c.hwnd.Load()
@@ -89,38 +104,69 @@ func (c *Controller) showPopupMenu() {
 		return
 	}
 	c.menuOpen = true
-
 	snap := c.backend.Snapshot()
 	menu, err := buildWin32Menu(BuildMenuSpec(snap))
 	if err != nil {
 		c.menuOpen = false
 		return
 	}
-
 	pt := c.popupMenuAnchor()
 	procSetForegroundWindow.Call(hwnd)
-
+	if c.closed.Load() || c.pendingStop {
+		procDestroyMenu.Call(menu)
+		c.menuOpen = false
+		c.finishPendingStop()
+		return
+	}
 	flags := uintptr(tpmLeftAlign | tpmBottomAlign | tpmRightButton | tpmReturnCmd)
 	cmdID, _, _ := procTrackPopupMenuEx.Call(menu, flags, uintptr(pt.x), uintptr(pt.y), hwnd, 0)
 	procPostMessageW.Call(hwnd, wmNull, 0, 0)
 	procDestroyMenu.Call(menu)
 	c.menuOpen = false
-
 	if c.pendingStop {
-		c.pendingStop = false
-		c.deleteIcon()
-		if cur := c.hwnd.Load(); cur != 0 {
-			procDestroyWindow.Call(cur)
-		}
+		c.finishPendingStop()
 		return
 	}
 	if cmdID != 0 && !c.closed.Load() {
-		c.wg.Add(1)
-		go func() {
-			defer c.wg.Done()
-			DispatchCommand(uint32(cmdID), snap, c.backend)
-		}()
+		c.dispatchMenuCommand(uint32(cmdID), snap)
 	}
+}
+
+func (c *Controller) finishPendingStop() {
+	if !c.pendingStop {
+		return
+	}
+	c.pendingStop = false
+	c.deleteIcon()
+	if cur := c.hwnd.Load(); cur != 0 {
+		procDestroyWindow.Call(cur)
+	}
+}
+
+func (c *Controller) dispatchMenuCommand(cmdID uint32, snap StateSnapshot) {
+	b := c.backend
+	if b == nil {
+		return
+	}
+	if isConfirmCommand(cmdID) {
+		// Detach modal MessageBoxConfirm waits from c.wg so Stop() never deadlocks;
+		// guardedBackend re-checks closed after Confirm returns before mutating hosts.
+		go func() {
+			defer func() { _ = recover() }()
+			DispatchCommand(cmdID, snap, guardedBackend{Backend: b, closed: &c.closed})
+		}()
+		return
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer func() { _ = recover() }()
+		DispatchCommand(cmdID, snap, b)
+	}()
+}
+
+func isConfirmCommand(cmdID uint32) bool {
+	return cmdID == CmdRemoveHosts || cmdID == CmdRestoreHosts
 }
 
 func buildWin32Menu(specs []MenuItemSpec) (uintptr, error) {
@@ -148,27 +194,18 @@ func populateWin32Menu(menu uintptr, specs []MenuItemSpec) error {
 	return nil
 }
 
+func escapeMenuMnemonic(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	return strings.ReplaceAll(s, "&", "&&")
+}
+
 func appendMenuEntry(menu uintptr, spec MenuItemSpec) error {
-	labelPtr, err := syscall.UTF16PtrFromString(strings.ReplaceAll(spec.Label, "\x00", ""))
+	labelPtr, err := syscall.UTF16PtrFromString(escapeMenuMnemonic(spec.Label))
 	if err != nil {
 		return err
 	}
 	if len(spec.Submenu) > 0 {
-		sub, err := buildWin32Menu(spec.Submenu)
-		if err != nil {
-			return err
-		}
-		flags := uintptr(mfPopup | mfString)
-		if !spec.Enabled {
-			flags |= mfGrayed
-		}
-		ret, _, callErr := procAppendMenuW.Call(menu, flags, sub, uintptr(unsafe.Pointer(labelPtr)))
-		runtime.KeepAlive(labelPtr)
-		if ret == 0 {
-			procDestroyMenu.Call(sub)
-			return fmt.Errorf("tray: AppendMenuW submenu failed: %w", callErr)
-		}
-		return nil
+		return appendSubmenuEntry(menu, spec, labelPtr)
 	}
 	flags := uintptr(mfString)
 	if !spec.Enabled {
@@ -191,28 +228,20 @@ func appendMenuEntry(menu uintptr, spec MenuItemSpec) error {
 	return nil
 }
 
-func copyUTF16(dst []uint16, s string) {
-	if len(dst) == 0 {
-		return
+func appendSubmenuEntry(menu uintptr, spec MenuItemSpec, labelPtr *uint16) error {
+	sub, err := buildWin32Menu(spec.Submenu)
+	if err != nil {
+		return err
 	}
-	clean := strings.ReplaceAll(s, "\x00", "")
-	u16, err := syscall.UTF16FromString(clean)
-	if err != nil || len(u16) == 0 {
-		dst[0] = 0
-		return
+	flags := uintptr(mfPopup | mfString)
+	if !spec.Enabled {
+		flags |= mfGrayed
 	}
-	// Strip trailing NUL before bounding to dst.
-	u16 = u16[:len(u16)-1]
-	limit := len(dst) - 1
-	if len(u16) > limit {
-		u16 = u16[:limit]
-		// Avoid splitting a UTF-16 surrogate pair.
-		if len(u16) > 0 {
-			if last := u16[len(u16)-1]; last >= 0xD800 && last <= 0xDBFF {
-				u16 = u16[:len(u16)-1]
-			}
-		}
+	ret, _, callErr := procAppendMenuW.Call(menu, flags, sub, uintptr(unsafe.Pointer(labelPtr)))
+	runtime.KeepAlive(labelPtr)
+	if ret == 0 {
+		procDestroyMenu.Call(sub)
+		return fmt.Errorf("tray: AppendMenuW submenu failed: %w", callErr)
 	}
-	copy(dst, u16)
-	dst[len(u16)] = 0
+	return nil
 }

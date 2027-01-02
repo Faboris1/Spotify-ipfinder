@@ -18,6 +18,23 @@ import (
 	"github.com/Faboris1/Spotify-ipfinder/internal/i18n"
 )
 
+func setTestLang(t *testing.T, lang i18n.Lang) {
+	t.Helper()
+	prev := i18n.Current()
+	i18n.Set(lang)
+	t.Cleanup(func() { i18n.Set(prev) })
+}
+
+func paintStateToDC(hdc uintptr, scale float64, s *State, now time.Time) error {
+	gp, err := newGPGraphics(hdc, scale)
+	if err != nil {
+		return err
+	}
+	defer gp.close()
+	paintWithGraphics(gp, s, now)
+	return nil
+}
+
 func (d *dibBuffer) toRGBA() *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, d.width, d.height))
 	total := d.width * d.height * 4
@@ -142,7 +159,7 @@ func TestGDIPlusFloatABI(t *testing.T) {
 }
 
 func TestRenderSnapshotImageEncoreDarkPixels(t *testing.T) {
-	i18n.Set(i18n.LangEN)
+	setTestLang(t, i18n.LangEN)
 	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
 
 	snap := sampleRichSnapshot()
@@ -222,7 +239,7 @@ func TestRenderAllStatesTabsLanguagesDPI(t *testing.T) {
 	outDir := t.TempDir()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			i18n.Set(tc.lang)
+			setTestLang(t, tc.lang)
 			img, err := RenderSnapshotImage(tc.snap, tc.tab, tc.dpi, now)
 			if err != nil {
 				t.Fatalf("render failed: %v", err)
@@ -239,11 +256,11 @@ func TestRenderAllStatesTabsLanguagesDPI(t *testing.T) {
 			}
 		})
 	}
-	i18n.Set(i18n.LangEN)
+	setTestLang(t, i18n.LangEN)
 }
 
 func TestPaintCTAStatesAndFocusRing(t *testing.T) {
-	i18n.Set(i18n.LangEN)
+	setTestLang(t, i18n.LangEN)
 	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
 	buf, err := newDIBBuffer(int(LogicalWidth), int(LogicalHeight))
 	if err != nil {
@@ -276,14 +293,14 @@ func TestPaintCTAStatesAndFocusRing(t *testing.T) {
 	// Hover states across Settings & Servers.
 	s.SetTab(TabSettings)
 	s.Hovered = ControlRestoreHosts
-	s.Anim.HoverTweens[ControlRestoreHosts] = &Tween{Current: 1, Target: 1}
+	s.Anim.snapHover(ControlRestoreHosts, 1)
 	s.Focused = ControlUtilQuit
 	if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
 		t.Fatalf("paint settings hover: %v", err)
 	}
 	s.SetTab(TabServers)
 	s.Hovered = ControlServerRowBase + 1
-	s.Anim.HoverTweens[ControlServerRowBase+1] = &Tween{Current: 1, Target: 1}
+	s.Anim.snapHover(ControlServerRowBase+1, 1)
 	s.Snap.State = "scanning"
 	if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
 		t.Fatalf("paint servers hover+scan: %v", err)
@@ -309,18 +326,18 @@ func TestWindowLifecycleAndMessages(t *testing.T) {
 		t.Fatal("expected window state visible after Show")
 	}
 	w.Refresh()
-	w.handleMessage(wmFlyoutRefresh, 0, 0)
-	w.handleMessage(wmKeyDown, '2', 0)
+	w.handleMessage(w.hwnd.Load(), wmFlyoutRefresh, 0, 0)
+	w.handleMessage(w.hwnd.Load(), wmKeyDown, '2', 0)
 	if w.state.ActiveTab != TabServers {
 		t.Fatalf("expected TabServers after key '2', got %v", w.state.ActiveTab)
 	}
-	w.handleMessage(wmMouseMove, 0, uintptr(180)<<16|uintptr(160))
-	w.handleMessage(wmLButtonDown, 0, uintptr(180)<<16|uintptr(160))
-	w.handleMessage(wmLButtonUp, 0, uintptr(180)<<16|uintptr(160))
-	w.handleMessage(wmMouseWheel, uintptr((-120&0xFFFF)<<16), 0)
-	w.handleMessage(wmTimer, flyoutAnimTimerID, 0)
-	w.handleMessage(wmSettingChange, 0, 0)
-	w.handleMessage(wmDpiChanged, 144, 0)
+	w.handleMessage(w.hwnd.Load(), wmMouseMove, 0, uintptr(180)<<16|uintptr(160))
+	w.handleMessage(w.hwnd.Load(), wmLButtonDown, 0, uintptr(180)<<16|uintptr(160))
+	w.handleMessage(w.hwnd.Load(), wmLButtonUp, 0, uintptr(180)<<16|uintptr(160))
+	w.handleMessage(w.hwnd.Load(), wmMouseWheel, uintptr((-120&0xFFFF)<<16), 0)
+	w.handleMessage(w.hwnd.Load(), wmTimer, flyoutAnimTimerID, 0)
+	w.handleMessage(w.hwnd.Load(), wmSettingChange, 0, 0)
+	w.handleMessage(w.hwnd.Load(), wmDpiChanged, 144, 0)
 	w.Toggle(1600, 1000)
 	w.Hide()
 	w.Close()
@@ -333,7 +350,7 @@ func TestWindowLifecycleAndMessages(t *testing.T) {
 }
 
 func TestAuditFixesH1ToH5M1M3M4(t *testing.T) {
-	i18n.Set(i18n.LangEN)
+	setTestLang(t, i18n.LangEN)
 	// [H4] needs_apply maps to amber WarnAmber & Pending apply label.
 	if got := statusColor("needs_apply"); got != ColorWarnAmber {
 		t.Fatalf("statusColor(needs_apply) = %#x, want %#x", got, ColorWarnAmber)
@@ -384,7 +401,7 @@ func TestAuditFixesH1ToH5M1M3M4(t *testing.T) {
 
 	w.Show(1600, 1000)
 	w.prevFg = 0x1234
-	w.handleMessage(wmActivate, waInactive, 0)
+	w.handleMessage(w.hwnd.Load(), wmActivate, waInactive, 0)
 	if w.prevFg != 0 {
 		t.Fatalf("[H2] expected prevFg cleared on WA_INACTIVE, got %#x", w.prevFg)
 	}
@@ -400,7 +417,7 @@ func TestAuditFixesH1ToH5M1M3M4(t *testing.T) {
 	}
 	// Capture changed clears Pressed.
 	w.state.Pressed = ControlPrimaryCTA
-	w.handleMessage(wmCaptureChanged, 0, 0)
+	w.handleMessage(w.hwnd.Load(), wmCaptureChanged, 0, 0)
 	if w.state.Pressed != ControlNone {
 		t.Fatal("[H3] expected Pressed cleared on WM_CAPTURECHANGED")
 	}
@@ -411,7 +428,7 @@ func TestAuditFixesH1ToH5M1M3M4(t *testing.T) {
 
 func assertDPIReanchor(t *testing.T, w *Window, dpi uintptr, anchorX, anchorY int32) {
 	t.Helper()
-	w.handleMessage(wmDpiChanged, dpi, 0)
+	w.handleMessage(w.hwnd.Load(), wmDpiChanged, dpi, 0)
 	work := queryWorkArea(anchorX, anchorY)
 	wx, wy := float32(w.baseX), float32(w.baseY)
 	ww, wh := float32(w.winW), float32(w.winH)
@@ -432,7 +449,7 @@ func assertDPIReanchor(t *testing.T, w *Window, dpi uintptr, anchorX, anchorY in
 }
 
 func TestEmptySparklineGapAndScrollScrims(t *testing.T) {
-	i18n.Set(i18n.LangRU)
+	setTestLang(t, i18n.LangRU)
 	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
 	snap := sampleRichSnapshot()
 	snap.PingHistory = nil
@@ -455,17 +472,17 @@ func TestEmptySparklineGapAndScrollScrims(t *testing.T) {
 	s.ScrollY = 12
 	s.Anim.ScrollY.Snap(12)
 	s.Hovered = ControlServerRowBase
-	s.Anim.HoverTweens[ControlServerRowBase] = &Tween{Current: 1, Target: 1}
+	s.Anim.snapHover(ControlServerRowBase, 1)
 	s.Focused = ControlServerRowBase
 	s.FocusVisible = true
 	if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
 		t.Fatalf("paint servers scrolled: %v", err)
 	}
 	// Confirm WCAG contrast on active row hovered text color.
-	if cr := ContrastRatio(ColorTextSecondary, 0xFF213A2B); cr < 4.5 {
+	if cr := ContrastRatio(ColorTextSecondary, ColorBgActiveRowHover); cr < 4.5 {
 		t.Fatalf("[H5] active row hover contrast %.2f < 4.5", cr)
 	}
-	i18n.Set(i18n.LangEN)
+	setTestLang(t, i18n.LangEN)
 }
 
 func rectCenterLParam(r Rect, scale float64) uintptr {
@@ -495,18 +512,18 @@ func TestClickCaptureDoesNotSwallowLButtonUp(t *testing.T) {
 	clickWithCaptureRelease := func(r Rect, label string) {
 		t.Helper()
 		lp := rectCenterLParam(r, w.scale)
-		w.handleMessage(wmLButtonDown, 0, lp)
+		w.handleMessage(w.hwnd.Load(), wmLButtonDown, 0, lp)
 		if w.state.Pressed == ControlNone {
 			t.Fatalf("%s: expected Pressed != ControlNone after wmLButtonDown", label)
 		}
 		// Simulate Win32 synchronous WM_CAPTURECHANGED fired inside ReleaseCapture().
 		w.inReleaseCapture = true
-		w.handleMessage(wmCaptureChanged, 0, 0)
+		w.handleMessage(w.hwnd.Load(), wmCaptureChanged, 0, 0)
 		w.inReleaseCapture = false
 		if w.state.Pressed == ControlNone {
 			t.Fatalf("%s: internal ReleaseCapture WM_CAPTURECHANGED swallowed Pressed", label)
 		}
-		w.handleMessage(wmLButtonUp, 0, lp)
+		w.handleMessage(w.hwnd.Load(), wmLButtonUp, 0, lp)
 	}
 
 	lay := w.state.Layout()
@@ -535,15 +552,15 @@ func TestClickCaptureDoesNotSwallowLButtonUp(t *testing.T) {
 
 	// External WM_CAPTURECHANGED (inReleaseCapture=false) MUST still clear Pressed.
 	lp := rectCenterLParam(lay.ToggleSwitches[0], w.scale)
-	w.handleMessage(wmLButtonDown, 0, lp)
+	w.handleMessage(w.hwnd.Load(), wmLButtonDown, 0, lp)
 	if w.state.Pressed != ControlToggleWatchdog {
 		t.Fatalf("expected ControlToggleWatchdog pressed, got %v", w.state.Pressed)
 	}
-	w.handleMessage(wmCaptureChanged, 0, 0)
+	w.handleMessage(w.hwnd.Load(), wmCaptureChanged, 0, 0)
 	if w.state.Pressed != ControlNone {
 		t.Fatalf("external WM_CAPTURECHANGED must clear Pressed, got %v", w.state.Pressed)
 	}
-	w.handleMessage(wmLButtonUp, 0, lp)
+	w.handleMessage(w.hwnd.Load(), wmLButtonUp, 0, lp)
 	if watchdogToggled != 1 {
 		t.Fatalf("external capture loss must prevent ToggleWatchdog firing, got %d", watchdogToggled)
 	}
@@ -587,7 +604,7 @@ func TestDPIAwarenessAndBackbufLifecycle(t *testing.T) {
 		t.Fatalf("expected cached backbuf reuse: got %p want %p (err=%v)", reusedBuf, firstBuf, err)
 	}
 	prevW := w.winW
-	w.handleMessage(wmDpiChanged, 144, 0)
+	w.handleMessage(w.hwnd.Load(), wmDpiChanged, 144, 0)
 	if w.winW != prevW {
 		resizedBuf, err := w.ensureBackbuf()
 		if err != nil || resizedBuf == firstBuf {
@@ -647,7 +664,7 @@ func countRectPixelDiffs(a, b *image.RGBA, r Rect) int {
 }
 
 func TestSignalWaveEmblemAndScan(t *testing.T) {
-	i18n.Set(i18n.LangEN)
+	setTestLang(t, i18n.LangEN)
 	emRect := Rect{16, 14, 28, 28}
 	okImg := renderEmblemFrame(t, "ok", 0, false)
 	okDisc := okImg.RGBAAt(21, 20)
@@ -679,6 +696,7 @@ func TestSignalWaveEmblemAndScan(t *testing.T) {
 }
 
 func TestQuickCheckFeedbackStates(t *testing.T) {
+	setTestLang(t, i18n.Current())
 	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
 	if cr := ContrastRatio(ColorBrandGreenHover, ColorQuickOKTint); cr < 4.5 {
 		t.Fatalf("QuickOK contrast %.2f < 4.5", cr)
@@ -737,6 +755,7 @@ func TestQuickCheckFeedbackStates(t *testing.T) {
 }
 
 func TestUpdateBannerAndCoverFallback(t *testing.T) {
+	setTestLang(t, i18n.Current())
 	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
 	states := []struct {
 		name     string
@@ -779,6 +798,7 @@ func TestUpdateBannerAndCoverFallback(t *testing.T) {
 }
 
 func TestSettingsSixTogglesAndCenteredSystemButtons(t *testing.T) {
+	setTestLang(t, i18n.Current())
 	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
 	if SettingsToggleCount != 6 {
 		t.Fatalf("expected SettingsToggleCount=6, got %d", SettingsToggleCount)
@@ -828,7 +848,7 @@ func TestInstantLangSwitchSameFrame(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	i18n.Set(i18n.LangEN)
+	setTestLang(t, i18n.LangEN)
 	makeSnap := func() Snapshot {
 		s := sampleRichSnapshot()
 		s.StatusText = "STALE_CACHED_STATUS"
@@ -863,8 +883,8 @@ func TestInstantLangSwitchSameFrame(t *testing.T) {
 
 	// Click LangPill -> synchronous ToggleLanguage + SyncSnapshot + repaintNow.
 	lp := rectCenterLParam(w.state.Layout().LangPill, w.scale)
-	w.handleMessage(wmLButtonDown, 0, lp)
-	w.handleMessage(wmLButtonUp, 0, lp)
+	w.handleMessage(w.hwnd.Load(), wmLButtonDown, 0, lp)
+	w.handleMessage(w.hwnd.Load(), wmLButtonUp, 0, lp)
 	if i18n.Current() != i18n.LangRU || w.state.Snap.Lang != "RU" {
 		t.Fatalf("expected immediate RU switch, got i18n=%v snap.Lang=%q", i18n.Current(), w.state.Snap.Lang)
 	}
@@ -952,7 +972,7 @@ func countEmeraldAndObsidian(img *image.RGBA, r Rect, scale float64) (emerald, o
 }
 
 func TestBrandEmblemRenderedAt144DPI(t *testing.T) {
-	i18n.Set(i18n.LangEN)
+	setTestLang(t, i18n.LangEN)
 	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
 	const dpi = 144
 	const scale = 1.5
@@ -1130,7 +1150,7 @@ func TestWindowOnShownPrevFgConfirmDepthAndUpdateStates(t *testing.T) {
 	defer w.Close()
 
 	// Hidden wmSettingChange must not allocate backbuf.
-	w.handleMessage(wmSettingChange, 0, 0)
+	w.handleMessage(w.hwnd.Load(), wmSettingChange, 0, 0)
 	if w.backbuf != nil {
 		t.Fatal("hidden wmSettingChange must not allocate backbuf")
 	}
@@ -1166,18 +1186,18 @@ func TestWindowOnShownPrevFgConfirmDepthAndUpdateStates(t *testing.T) {
 
 	// confirmDepth ignores mouse/keyboard clicks and WA_INACTIVE hide.
 	w.confirmDepth = 1
-	w.handleMessage(wmKeyDown, '2', 0)
+	w.handleMessage(w.hwnd.Load(), wmKeyDown, '2', 0)
 	if w.state.ActiveTab != TabOverview {
 		t.Fatal("expected keyboard ignored while confirmDepth > 0")
 	}
-	w.handleMessage(wmActivate, waInactive, 0)
+	w.handleMessage(w.hwnd.Load(), wmActivate, waInactive, 0)
 	if !w.state.Anim.Visible || w.state.Anim.Hiding {
 		t.Fatal("expected WA_INACTIVE ignored while confirmDepth > 0")
 	}
 	w.confirmDepth = 0
 
 	// updateSubtitle covers checking + error text + fallback.
-	i18n.Set(i18n.LangEN)
+	setTestLang(t, i18n.LangEN)
 	if sub, _ := updateSubtitle(Snapshot{UpdateState: "checking"}); sub != i18n.T("flyout.update.checking") {
 		t.Fatalf("checking subtitle = %q", sub)
 	}
@@ -1189,7 +1209,7 @@ func TestWindowOnShownPrevFgConfirmDepthAndUpdateStates(t *testing.T) {
 	}
 
 	// wmDestroy clears closed and hwnd atomically.
-	w.handleMessage(wmDestroy, 0, 0)
+	w.handleMessage(w.hwnd.Load(), wmDestroy, 0, 0)
 	if !w.closed.Load() || w.hwnd.Load() != 0 {
 		t.Fatalf("wmDestroy did not clear closed/hwnd: closed=%v hwnd=%#x", w.closed.Load(), w.hwnd.Load())
 	}
@@ -1213,7 +1233,7 @@ func TestBrandWordmarkFredokaTwoTone(t *testing.T) {
 		t.Fatalf("unexpected embedded brand font family name %q (silent fallback?)", famName)
 	}
 
-	i18n.Set(i18n.LangEN)
+	setTestLang(t, i18n.LangEN)
 	now := time.Date(2026, 12, 30, 19, 10, 0, 0, time.UTC)
 	const dpi = 144
 	const scale = 1.5
@@ -1339,7 +1359,7 @@ func TestSettingsUtilityBarRedesignStates(t *testing.T) {
 			s.SetTab(TabSettings)
 			s.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, 0, true)
 			s.Hovered = ControlUtilFolder
-			s.Anim.HoverTweens[ControlUtilFolder] = &Tween{Current: 1, Target: 1}
+			s.Anim.snapHover(ControlUtilFolder, 1)
 			if err := paintStateToDC(buf.hdcMem, scale, s, now); err != nil {
 				buf.close()
 				t.Fatalf("paint folder hover: %v", err)
@@ -1354,8 +1374,8 @@ func TestSettingsUtilityBarRedesignStates(t *testing.T) {
 
 			// Hover on Quit pill.
 			s.Hovered = ControlUtilQuit
-			s.Anim.HoverTweens[ControlUtilFolder] = &Tween{Current: 0, Target: 0}
-			s.Anim.HoverTweens[ControlUtilQuit] = &Tween{Current: 1, Target: 1}
+			s.Anim.snapHover(ControlUtilFolder, 0)
+			s.Anim.snapHover(ControlUtilQuit, 1)
 			if err := paintStateToDC(buf.hdcMem, scale, s, now); err != nil {
 				buf.close()
 				t.Fatalf("paint quit hover: %v", err)
@@ -1376,7 +1396,7 @@ func TestSettingsUtilityBarRedesignStates(t *testing.T) {
 			sUpd.SetTab(TabSettings)
 			sUpd.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, 0, true)
 			sUpd.Hovered = ControlUtilUpdate
-			sUpd.Anim.HoverTweens[ControlUtilUpdate] = &Tween{Current: 1, Target: 1}
+			sUpd.Anim.snapHover(ControlUtilUpdate, 1)
 			if err := paintStateToDC(buf.hdcMem, scale, sUpd, now); err != nil {
 				buf.close()
 				t.Fatalf("paint update hover: %v", err)
@@ -1384,7 +1404,7 @@ func TestSettingsUtilityBarRedesignStates(t *testing.T) {
 			updHoverImg := buf.toRGBA()
 			// Rest (no hover) vs hover on Update button with amber dot present.
 			sUpd.Hovered = ControlNone
-			sUpd.Anim.HoverTweens[ControlUtilUpdate] = &Tween{Current: 0, Target: 0}
+			sUpd.Anim.snapHover(ControlUtilUpdate, 0)
 			if err := paintStateToDC(buf.hdcMem, scale, sUpd, now); err != nil {
 				buf.close()
 				t.Fatalf("paint update rest: %v", err)
@@ -1840,7 +1860,7 @@ func TestOpticalCenteringAndOverviewHarmony(t *testing.T) {
 			lay := s.Layout()
 			s.Anim.SetTabTarget(lay.TabIndicatorX, lay.TabIndicatorW, 0, true)
 			s.Hovered = ControlOpenLog
-			s.Anim.HoverTweens[ControlOpenLog] = &Tween{Current: 1, Target: 1}
+			s.Anim.snapHover(ControlOpenLog, 1)
 			s.Focused = ControlOpenLog
 			s.FocusVisible = true
 			s.Anim.SetFocusVisible(true, true)
@@ -1907,7 +1927,7 @@ func TestServersEmptyScanningRadarAnimation(t *testing.T) {
 		t.Fatalf("phase 0.95 weights = (%.3f, %.3f, %.3f), want (0, 0, 0)", w0, w1, w2)
 	}
 
-	i18n.Set(i18n.LangEN)
+	setTestLang(t, i18n.LangEN)
 	radarBox := Rect{150, 164, 100, 100}
 
 	f0 := renderServersEmptyScanFrame(t, 0.25, false) // center dot lit
@@ -1967,7 +1987,7 @@ func TestOverviewCountdownTimerAndServersPingTimer(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	i18n.Set(i18n.LangEN)
+	setTestLang(t, i18n.LangEN)
 	now := time.Now()
 	snap := sampleRichSnapshot()
 	snap.NextCheckAt = now.Add(45 * time.Second)
@@ -2007,7 +2027,7 @@ func TestOverviewCountdownTimerAndServersPingTimer(t *testing.T) {
 	}
 
 	// Switching to TabServers stops clock timer, starts 30s ping timer, and fires OnServersShown.
-	w.handleMessage(wmKeyDown, '2', 0)
+	w.handleMessage(w.hwnd.Load(), wmKeyDown, '2', 0)
 	if w.clockTimerRunning {
 		t.Fatal("expected clock timer stopped on TabServers")
 	}
@@ -2029,7 +2049,7 @@ func TestOverviewCountdownTimerAndServersPingTimer(t *testing.T) {
 	}
 
 	// Switching back to TabOverview stops ping timer and restarts clock timer.
-	w.handleMessage(wmKeyDown, '1', 0)
+	w.handleMessage(w.hwnd.Load(), wmKeyDown, '1', 0)
 	if w.serversPingTimerRunning {
 		t.Fatal("expected ping timer stopped after leaving TabServers")
 	}
@@ -2064,7 +2084,7 @@ func TestOverviewCountdownTimerAndServersPingTimer(t *testing.T) {
 	}
 
 	s.Hovered = ControlServersRescan
-	s.Anim.HoverTweens[ControlServersRescan] = &Tween{Current: 1, Target: 1}
+	s.Anim.snapHover(ControlServersRescan, 1)
 	if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
 		t.Fatalf("paint rescan hover: %v", err)
 	}
@@ -2141,8 +2161,8 @@ func TestSystemCardB2Pixels(t *testing.T) {
 		userSnap.IsAdmin = false
 		s.SyncSnapshot(userSnap)
 		s.Hovered = ControlRemoveHosts
-		s.Anim.HoverTweens[ControlRemoveHosts] = &Tween{Current: 1, Target: 1}
-		s.Anim.HoverTweens[ControlRestoreHosts] = &Tween{Current: 1, Target: 1}
+		s.Anim.snapHover(ControlRemoveHosts, 1)
+		s.Anim.snapHover(ControlRestoreHosts, 1)
 		if err := paintStateToDC(buf.hdcMem, 1.0, s, now); err != nil {
 			t.Fatalf("paint user hover (%s): %v", lang, err)
 		}
@@ -2155,7 +2175,7 @@ func TestSystemCardB2Pixels(t *testing.T) {
 			t.Fatalf("%s restore hover fill too crimson: RGB(%d,%d,%d)", lang, resPx.R, resPx.G, resPx.B)
 		}
 
-		clear(s.Anim.HoverTweens)
+		s.Anim.clearControlTweens()
 		s.Hovered = ControlNone
 		s.FocusVisible = true
 		s.Anim.SetFocusVisible(true, true)

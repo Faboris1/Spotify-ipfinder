@@ -39,8 +39,14 @@ func TestStripANSIAndVisibleWidth(t *testing.T) {
 	if got := StripANSI("\x1b[2K\r\x1b[38;2;29;185;84m●\x1b[0m ok"); got != "\r● ok" {
 		t.Errorf("StripANSI = %q; want %q", got, "\r● ok")
 	}
-	if got := StripANSI("a\x1b]0;title\x07b\x1b]8;;https://e.x\x1b\\c\u009b31md\x1bXe"); got != "abcde" {
+	if got := StripANSI("a\x1b]0;title\x07b\x1b]8;;https://e.x\x1b\\c\u009b31md\x1bMe"); got != "abcde" {
 		t.Errorf("StripANSI OSC/C1/2-byte = %q; want %q", got, "abcde")
+	}
+	if got := StripANSI("a\x1bPdcs\x1b\\b\x1bXsos\x1b\\c\x1b^pm\x1b\\d\x1b_apc\x1b\\e\x1b(Bf\x1b[31\x1b[0mg"); got != "abcdefg" {
+		t.Errorf("StripANSI DCS/SOS/PM/APC/nF/embedded-ESC = %q; want %q", got, "abcdefg")
+	}
+	if got := StripANSI("a\u0090dcs\u009cb\u0098sos\u009cc\u009epm\u009cd\u009fapc\u009ce"); got != "abcde" {
+		t.Errorf("StripANSI C1 string seqs = %q; want %q", got, "abcde")
 	}
 	if got := StripANSI("plain"); got != "plain" {
 		t.Errorf("StripANSI(plain) = %q; want %q", got, "plain")
@@ -364,6 +370,22 @@ func TestWorkingTableExact64Cols(t *testing.T) {
 			rows := []TableRow{{Index: 1234, IP: "2001:db8::1234:5678", Passed: 999, Total: 999, Latency: 12345 * time.Millisecond, Working: true}}
 			RenderWorkingTable(&buf, m.theme, rows, 999)
 			assertWidth64(t, "overflow_"+m.name, buf.String())
+			if !strings.Contains(StripANSI(buf.String()), "1234") {
+				t.Errorf("expected full index 1234 without truncation:\n%s", StripANSI(buf.String()))
+			}
+		})
+
+		t.Run("index_100_not_truncated_"+m.name, func(t *testing.T) {
+			rows := []TableRow{
+				{Index: 100, IP: "104.199.65.100", Passed: 15, Total: 15, Latency: 42 * time.Millisecond, Working: true},
+				{Index: 999, IP: "104.199.65.200", Passed: 15, Total: 15, Latency: 150 * time.Millisecond, Working: true},
+			}
+			out := FormatWorkingTable(m.theme, rows, 15, 0)
+			assertWidth64(t, "index_100_"+m.name, out)
+			plain := StripANSI(out)
+			if !strings.Contains(plain, "100") || !strings.Contains(plain, "999") {
+				t.Errorf("row indices >=100 truncated:\n%s", plain)
+			}
 		})
 	}
 }
@@ -521,6 +543,8 @@ func TestRenderProgressBarBounds(t *testing.T) {
 		{name: "done equals total", done: 10, total: 10, w: 8, want: "████████"},
 		{name: "done exceeds total", done: 20, total: 10, w: 8, want: "████████"},
 		{name: "negative done", done: -3, total: 10, w: 8, want: "░░░░░░░░"},
+		{name: "wider than defaultBarWidth", done: 12, total: 24, w: 24, want: strings.Repeat("█", 12) + strings.Repeat("░", 12)},
+		{name: "large done overflow guard", done: 1<<30 - 1, total: 1 << 30, w: 20, want: strings.Repeat("█", 19) + "░"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -128,11 +128,8 @@ func (w *Watchdog) nextWait() time.Duration {
 	now := w.clock()
 	w.svc.mu.Lock()
 	defer w.svc.mu.Unlock()
-	if !w.svc.cfg.Watchdog.Enabled || w.svc.snap.ManualPaused {
+	if !w.svc.cfg.Watchdog.Enabled || w.svc.snap.ManualPaused || w.svc.scanning {
 		return -1
-	}
-	if w.svc.scanning {
-		return time.Second
 	}
 	if w.svc.snap.NextCheckAt.IsZero() {
 		return 0
@@ -188,15 +185,15 @@ func (w *Watchdog) shouldRun(now time.Time) bool {
 	return w.svc.snap.NextCheckAt.IsZero() || !now.Before(w.svc.snap.NextCheckAt)
 }
 
-func (w *Watchdog) checkClearPending(ctx context.Context, ip string) ([]string, bool) {
+func (w *Watchdog) checkClearPending(ctx context.Context, ip string) ([]string, map[string]string, bool) {
 	if ip == "" || (w.svc.d.HostsAlreadyMatches == nil && w.svc.d.HostsAlreadyMatchesDomainIPs == nil) {
-		return nil, false
+		return nil, nil, false
 	}
 	w.svc.mu.Lock()
 	pending := w.svc.snap.PendingApply
 	if !w.activeLocked(ctx) || pending == nil || pending.IP != ip {
 		w.svc.mu.Unlock()
-		return nil, false
+		return nil, nil, false
 	}
 	pendingDomains := slices.Clone(pending.PassedDomains)
 	pendingOverrides := maps.Clone(pending.DomainOverrides)
@@ -204,13 +201,13 @@ func (w *Watchdog) checkClearPending(ctx context.Context, ip string) ([]string, 
 	w.svc.mu.Unlock()
 
 	if !w.svc.hostsMatches(ip, pendingDomains, pendingOverrides, domains.AllManagedHosts(extraCDN)) {
-		return nil, false
+		return nil, nil, false
 	}
-	return pendingDomains, true
+	return pendingDomains, pendingOverrides, true
 }
 
 func (w *Watchdog) handlePass(ctx context.Context, now time.Time, ip string, latency time.Duration) {
-	pendingDomains, clearPending := w.checkClearPending(ctx, ip)
+	pendingDomains, pendingOverrides, clearPending := w.checkClearPending(ctx, ip)
 
 	var ev *Event
 	w.svc.mu.Lock()
@@ -220,7 +217,8 @@ func (w *Watchdog) handlePass(ctx context.Context, now time.Time, ip string, lat
 	}
 	if clearPending && w.svc.snap.PendingApply != nil &&
 		w.svc.snap.PendingApply.IP == ip &&
-		slices.Equal(w.svc.snap.PendingApply.PassedDomains, pendingDomains) {
+		slices.Equal(w.svc.snap.PendingApply.PassedDomains, pendingDomains) &&
+		maps.Equal(w.svc.snap.PendingApply.DomainOverrides, pendingOverrides) {
 		w.svc.snap.PendingApply = nil
 	}
 	prev := w.svc.snap.State
@@ -273,9 +271,11 @@ func (w *Watchdog) handleFailure(ctx context.Context, now time.Time) {
 		return
 	}
 	cfg := w.svc.cfg
-	w.svc.snap.Failures++
+	threshold := max(1, cfg.Watchdog.FailThreshold)
+	if w.svc.snap.Failures < threshold {
+		w.svc.snap.Failures++
+	}
 	failures := w.svc.snap.Failures
-	threshold := cfg.Watchdog.FailThreshold
 	if failures < threshold {
 		w.svc.snap.State = StateSuspect
 		w.svc.snap.StatusText = i18n.Tf("watchdog.status_suspect", failures, threshold)
@@ -300,6 +300,14 @@ func (w *Watchdog) handleFailure(ctx context.Context, now time.Time) {
 	w.schedulePostScan(ctx, w.clock(), cfg, summary)
 }
 
+func failedScanCooldownDur(cfg config.Config) time.Duration {
+	sec := max(cfg.Watchdog.FailedScanCooldownSec, cfg.Watchdog.RetryOnFailSec)
+	if sec < 1 {
+		sec = 1
+	}
+	return time.Duration(sec) * time.Second
+}
+
 func (w *Watchdog) schedulePostScan(ctx context.Context, now time.Time, cfg config.Config, summary ScanSummary) {
 	if ctx.Err() != nil {
 		return
@@ -312,11 +320,11 @@ func (w *Watchdog) schedulePostScan(ctx context.Context, now time.Time, cfg conf
 	if w.svc.snap.NextCheckAt.IsZero() || !w.svc.snap.NextCheckAt.After(now) {
 		switch {
 		case summary.Busy:
-			w.svc.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.RetryOnFailSec) * time.Second)
+			w.svc.snap.NextCheckAt = now.Add(time.Duration(max(1, cfg.Watchdog.RetryOnFailSec)) * time.Second)
 		case summary.Applied || summary.Pending:
-			w.svc.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.IntervalSec) * time.Second)
+			w.svc.snap.NextCheckAt = now.Add(time.Duration(max(1, cfg.Watchdog.IntervalSec)) * time.Second)
 		default:
-			w.svc.snap.NextCheckAt = now.Add(time.Duration(cfg.Watchdog.FailedScanCooldownSec) * time.Second)
+			w.svc.snap.NextCheckAt = now.Add(failedScanCooldownDur(cfg))
 		}
 	}
 	w.svc.mu.Unlock()

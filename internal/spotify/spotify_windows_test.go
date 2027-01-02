@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
 	"golang.org/x/sys/windows"
 )
 
@@ -124,7 +125,7 @@ func TestRegistryExecutablePath_Smoke(t *testing.T) {
 
 func TestDefaultRunCmd_HiddenTaskkill(t *testing.T) {
 	t.Parallel()
-	tk := taskkillPathFromDir(systemDir())
+	tk := taskkillPathFromDir(winutil.EffectiveSystemDir())
 	err := defaultRunCmd(context.Background(), tk, "/F", "/IM", "definitely-not-running-xyz.exe")
 	if err == nil {
 		t.Fatal("expected non-zero exit for missing process")
@@ -198,7 +199,7 @@ func TestDefaultLaunchFunc_ElevatedNonElevatedAndStore(t *testing.T) {
 	// Non-elevated desktop launch sets CWD and succeeds for valid binary.
 	isAdminFn = func() bool { return false }
 	isAppExecLinkFn = func(string) bool { return false }
-	whoami := filepath.Join(systemDir(), "whoami.exe")
+	whoami := filepath.Join(winutil.EffectiveSystemDir(), "whoami.exe")
 	if err := defaultLaunchFunc(whoami); err != nil {
 		t.Fatalf("defaultLaunchFunc(%s): %v", whoami, err)
 	}
@@ -242,17 +243,26 @@ func TestDefaultLaunchFunc_ElevatedNonElevatedAndStore(t *testing.T) {
 		t.Fatalf("expected fallback alias arg, got %v", gotArgs)
 	}
 
-	// Failure resolving WindowsDir fails closed.
+	// Failure resolving WindowsDir (both err!=nil and empty with err==nil) fails closed without %!w(<nil>).
 	windowsDirFn = func() (string, error) { return "", errors.New("windir fail") }
 	if err := defaultLaunchFunc(aliasPath); err == nil {
 		t.Fatal("expected error when windowsDirFn fails")
+	}
+	windowsDirFn = func() (string, error) { return "   ", nil }
+	if err := defaultLaunchFunc(aliasPath); err == nil || strings.Contains(err.Error(), "%!w(") {
+		t.Fatalf("empty windowsDirFn err = %v; must fail cleanly without %%!w", err)
+	}
+	// WindowsApps direct executable fails closed when no alias is present.
+	isAppExecLinkFn = func(string) bool { return false }
+	if err := defaultLaunchFunc(`C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.0\Spotify.exe`); err == nil {
+		t.Fatal("expected error for direct WindowsApps executable launch")
 	}
 }
 
 func TestSessionAndSystemDirHelpers(t *testing.T) {
 	t.Parallel()
-	if sd := systemDir(); sd == "" || !strings.Contains(strings.ToLower(sd), "system32") {
-		t.Fatalf("systemDir = %q", sd)
+	if sd := winutil.EffectiveSystemDir(); sd == "" || !strings.Contains(strings.ToLower(sd), "system32") {
+		t.Fatalf("EffectiveSystemDir = %q", sd)
 	}
 	sid, ok := currentSessionID()
 	if !ok || sid < 0 {
@@ -272,7 +282,7 @@ func TestSessionAndSystemDirHelpers(t *testing.T) {
 	if err := defaultStopFunc(canceled); !errors.Is(err, context.Canceled) {
 		t.Errorf("defaultStopFunc(canceled) = %v; want context.Canceled", err)
 	}
-	if got := taskkillPathFromDir(systemDir()); !strings.HasSuffix(strings.ToLower(got), "taskkill.exe") {
+	if got := taskkillPathFromDir(winutil.EffectiveSystemDir()); !strings.HasSuffix(strings.ToLower(got), "taskkill.exe") {
 		t.Fatalf("taskkillPathFromDir = %q", got)
 	}
 	if _, ok := findExecutableIn(t.TempDir(), t.TempDir(), os.Lstat); ok {

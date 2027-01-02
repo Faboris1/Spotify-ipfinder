@@ -46,6 +46,9 @@ func TestIsPublicAddr(t *testing.T) {
 		{name: "benchmarking", addr: "2001:2::1", want: false},
 		{name: "orchidv1", addr: "2001:10::1", want: false},
 		{name: "orchidv2", addr: "2001:20::1", want: false},
+		{name: "drone remote id", addr: "2001:30::1", want: false},
+		{name: "drone remote id end", addr: "2001:3f:ffff:ffff:ffff:ffff:ffff:ffff", want: false},
+		{name: "after drone remote id", addr: "2001:40::1", want: true},
 		{name: "documentation 2001:db8", addr: "2001:db8::1", want: false},
 		{name: "6to4", addr: "2002:7f00:0001::1", want: false},
 		{name: "documentation 3fff", addr: "3fff::1", want: false},
@@ -351,6 +354,123 @@ func TestCheckRedirect(t *testing.T) {
 	}
 	if err := anyCB(makeReq("https://127.0.0.1/a"), nil); err == nil || !strings.Contains(err.Error(), "non-public") {
 		t.Errorf("expected non-public error, got: %v", err)
+	}
+	for _, localURL := range []string{
+		"https://localhost/api",
+		"https://LOCALHOST:7890/api",
+		"https://localhost./api",
+		"https://sub.localhost/api",
+		"https://sub.localhost.:7890/api",
+	} {
+		if err := anyCB(makeReq(localURL), nil); err == nil || !strings.Contains(err.Error(), "local host") {
+			t.Errorf("expected local host redirect block for %s, got: %v", localURL, err)
+		}
+	}
+}
+
+func TestNewStrictDirectDialContextNeverExemptsProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://localhost:7890")
+	t.Setenv("https_proxy", "")
+
+	called := false
+	dialFn := NewStrictDirectDialContext(
+		func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		},
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			called = true
+			return nil, errors.New("should not dial")
+		},
+		time.Second,
+	)
+
+	for _, target := range []string{"localhost:7890", "127.0.0.1:7890"} {
+		if _, err := dialFn(context.Background(), "tcp4", target); err == nil {
+			t.Errorf("expected strict direct dial to reject %s even with HTTPS_PROXY set", target)
+		}
+	}
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+	if _, err := dialFn(context.Background(), "tcp4", "127.0.0.1:7890"); err == nil {
+		t.Error("expected strict direct dial to reject literal loopback proxy")
+	}
+	if called {
+		t.Error("dial must never be called by strict direct dial for non-public targets")
+	}
+}
+
+func TestResolveTargetsHonorsNetworkAndDialTargetsCtxErr(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+
+	var gotNetworks []string
+	c1, c2 := net.Pipe()
+	defer func() { _ = c1.Close(); _ = c2.Close() }()
+
+	dialFn := NewStrictDirectDialContext(
+		func(_ context.Context, network, _ string) ([]netip.Addr, error) {
+			gotNetworks = append(gotNetworks, network)
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		},
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			return c1, nil
+		},
+		time.Second,
+	)
+	for _, netw := range []string{"tcp4", "tcp6", "tcp"} {
+		if _, err := dialFn(context.Background(), netw, "example.com:443"); err != nil {
+			t.Fatalf("dial %s failed: %v", netw, err)
+		}
+	}
+	wantNetworks := []string{"ip4", "ip6", "ip"}
+	if !slices.Equal(gotNetworks, wantNetworks) {
+		t.Fatalf("lookup networks = %v; want %v", gotNetworks, wantNetworks)
+	}
+
+	// Context cancellation after a failed dial attempt must return ctx.Err(), not stale dial error.
+	ctx, cancel := context.WithCancel(context.Background())
+	staleErr := errors.New("stale dial failure")
+	dialCancel := NewStrictDirectDialContext(
+		func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{
+				netip.MustParseAddr("1.1.1.1"),
+				netip.MustParseAddr("1.0.0.1"),
+			}, nil
+		},
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			cancel()
+			return nil, staleErr
+		},
+		time.Second,
+	)
+	if _, err := dialCancel(ctx, "tcp4", "example.com:443"); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v; want context.Canceled (must not mask with stale %v)", err, staleErr)
+	}
+}
+
+func TestOrderIPv4FirstFastPath(t *testing.T) {
+	v4a := netip.MustParseAddr("1.1.1.1")
+	v4b := netip.MustParseAddr("8.8.8.8")
+	v6a := netip.MustParseAddr("2606:4700::1")
+	v6b := netip.MustParseAddr("2001:4860:4860::8888")
+
+	same := [][]netip.Addr{
+		nil,
+		{v4a},
+		{v4a, v4b},
+		{v6a, v6b},
+		{v4a, v6a, v6b},
+	}
+	for _, in := range same {
+		out := orderIPv4First(in)
+		if len(out) != len(in) || (len(in) > 0 && &out[0] != &in[0]) {
+			t.Errorf("expected same backing slice for %v, got %v", in, out)
+		}
+	}
+	mixed := []netip.Addr{v6a, v4a, v6b, v4b}
+	got := orderIPv4First(mixed)
+	want := []netip.Addr{v4a, v4b, v6a, v6b}
+	if !slices.Equal(got, want) {
+		t.Errorf("orderIPv4First(%v) = %v; want %v", mixed, got, want)
 	}
 }
 

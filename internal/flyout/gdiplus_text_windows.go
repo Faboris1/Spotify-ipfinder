@@ -5,7 +5,6 @@ package flyout
 import (
 	"math"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"unicode/utf16"
@@ -24,7 +23,7 @@ var (
 const uiFontOpticalK float32 = 0.040
 
 func uiFontOpticalDY(size float32) float32 {
-	if ensureUIFontFamilies().regular.fam != 0 {
+	if hasEmbeddedUIFont() {
 		return size * uiFontOpticalK
 	}
 	return 0
@@ -64,6 +63,9 @@ type textWidthKey struct {
 }
 
 func resolveFontFaces() (string, string) {
+	if ensureGDIPlus() != nil {
+		return "", ""
+	}
 	fontOnce.Do(func() {
 		if fontFamilyExists("Segoe UI Variable Text") {
 			primaryFont = "Segoe UI Variable Text"
@@ -102,14 +104,24 @@ func fontFamilyExists(name string) bool {
 	return false
 }
 
+func normalizeFontWeight(weight int) int {
+	if weight == 500 {
+		return 400
+	}
+	return weight
+}
+
 func (gp *gpGraphics) getFont(size float32, weight int) uintptr {
+	weight = normalizeFontWeight(weight)
 	px := gp.sc(size)
 	key := fontCacheKey{sizeTenths: int(math.Round(float64(px * 10))), weight: weight}
 	if f, ok := gp.fonts[key]; ok {
 		return f
 	}
 	f := gp.createFont(px, weight)
-	gp.fonts[key] = f
+	if f != 0 {
+		gp.fonts[key] = f
+	}
 	return f
 }
 
@@ -120,6 +132,23 @@ func (gp *gpGraphics) createFont(px float32, weight int) uintptr {
 	return gp.createFallbackFont(px, weight)
 }
 
+func (gp *gpGraphics) createSemiboldLogfont(face string, px float32, weight int) uintptr {
+	var lf gpLogfontW
+	lf.LfHeight = -int32(math.Round(float64(px)))
+	lf.LfWeight = int32(weight)
+	if u16, err := syscall.UTF16FromString(face); err == nil {
+		copy(lf.LfFaceName[:], u16)
+		lf.LfFaceName[len(lf.LfFaceName)-1] = 0
+	}
+	var font uintptr
+	r, _, _ := procGdipCreateFontFromLogfontW.Call(gp.hdc, uintptr(unsafe.Pointer(&lf)), uintptr(unsafe.Pointer(&font)))
+	runtime.KeepAlive(&lf)
+	if r == 0 && font != 0 {
+		return font
+	}
+	return 0
+}
+
 func (gp *gpGraphics) createFallbackFont(px float32, weight int) uintptr {
 	primary, semi := resolveFontFaces()
 	face := primary
@@ -127,16 +156,7 @@ func (gp *gpGraphics) createFallbackFont(px float32, weight int) uintptr {
 		face = semi
 	}
 	if face != "" && weight >= 600 && weight < 700 {
-		var lf gpLogfontW
-		lf.LfHeight = -int32(math.Round(float64(px)))
-		lf.LfWeight = int32(weight)
-		if u16, err := syscall.UTF16FromString(primary); err == nil {
-			copy(lf.LfFaceName[:], u16)
-		}
-		var font uintptr
-		r, _, _ := procGdipCreateFontFromLogfontW.Call(gp.hdc, uintptr(unsafe.Pointer(&lf)), uintptr(unsafe.Pointer(&font)))
-		runtime.KeepAlive(&lf)
-		if r == 0 && font != 0 {
+		if font := gp.createSemiboldLogfont(face, px, weight); font != 0 {
 			return font
 		}
 	}
@@ -192,14 +212,14 @@ func (gp *gpGraphics) getStringFormat(align int32, wrap bool) uintptr {
 }
 
 func (gp *gpGraphics) encodeUTF16NoNUL(text string) []uint16 {
-	if strings.IndexByte(text, 0) >= 0 {
-		text = strings.ReplaceAll(text, "\x00", "")
-	}
 	if text == "" {
 		return nil
 	}
 	gp.u16Scratch = gp.u16Scratch[:0]
 	for _, r := range text {
+		if r == 0 {
+			continue
+		}
 		if r < 0x10000 {
 			gp.u16Scratch = append(gp.u16Scratch, uint16(r))
 		} else {
@@ -240,7 +260,7 @@ func (gp *gpGraphics) drawTextInternal(text string, r Rect, size float32, weight
 	}
 	var dx, dy float32
 	if !wrap {
-		if align == gpStringAlignCenter && ensureUIFontFamilies().regular.fam != 0 {
+		if align == gpStringAlignCenter && hasEmbeddedUIFont() {
 			// Counteract GDI+ AntiAliasGridFit leftward snap relative to HighQuality rounded pills.
 			dx = 0.5
 		}
@@ -259,6 +279,7 @@ func (gp *gpGraphics) measureTextWidth(text string, size float32, weight int) fl
 	if text == "" {
 		return 0
 	}
+	weight = normalizeFontWeight(weight)
 	key := textWidthKey{text: text, sizeTenths: int(math.Round(float64(size * 10))), weight: weight}
 	if w, ok := gp.textWidths[key]; ok {
 		return w
@@ -272,14 +293,17 @@ func (gp *gpGraphics) measureTextWidth(text string, size float32, weight int) fl
 	if len(u16) == 0 {
 		return 0
 	}
-	layout := gpRectF{X: 0, Y: 0, W: gp.sc(400), H: gp.sc(48)}
+	layout := gpRectF{X: 0, Y: 0, W: gp.sc(2000), H: gp.sc(48)}
 	var bound gpRectF
-	procGdipMeasureString.Call(
+	st, _, _ := procGdipMeasureString.Call(
 		gp.g, uintptr(unsafe.Pointer(&u16[0])), uintptr(len(u16)),
 		font, uintptr(unsafe.Pointer(&layout)), sf, uintptr(unsafe.Pointer(&bound)), 0, 0,
 	)
 	runtime.KeepAlive(u16)
 	runtime.KeepAlive(&layout)
+	if st != 0 {
+		return 0
+	}
 	w := float32(float64(bound.W) / gp.scale)
 	if len(gp.textWidths) >= gpTextWidthMax {
 		clear(gp.textWidths)
@@ -289,7 +313,7 @@ func (gp *gpGraphics) measureTextWidth(text string, size float32, weight int) fl
 }
 
 func (gp *gpGraphics) drawPARGBSprite(r Rect, pixels []byte, w, h int) {
-	if w <= 0 || h <= 0 || len(pixels) < w*h*4 {
+	if w <= 0 || h <= 0 || len(pixels)/4 < w*h {
 		return
 	}
 	src := pixels[:w*h*4]

@@ -262,48 +262,55 @@ func formatDoctorDataDirLines(t Theme, dir string, writable bool) []string {
 func formatDoctorUpdateLines(t Theme, r doctor.Report) []string {
 	label := i18n.T("ui.doctor.label_updates")
 	if r.UpdateAvailable {
-		ver := SanitizeText(r.LatestVersion)
-		prefixWidth := VisibleWidth(i18n.Tf("ui.doctor.update_available", ""))
-		maxVer := doctorMaxValueCols - prefixWidth
-		if maxVer < 0 {
-			maxVer = 0
-		}
-		lines := []string{
-			doctorRow(t, label, t.Amber(i18n.Tf("ui.doctor.update_available", fitVisible(ver, maxVer)))),
-		}
-		if url := SanitizeText(r.ReleaseURL); url != "" {
-			for _, chunk := range wrapVisible(url, doctorMaxPathCols) {
-				lines = append(lines, doctorSubLine(t.Amber(chunk)))
-			}
-		}
-		return lines
+		return formatDoctorUpdateAvailable(t, label, r.LatestVersion, r.ReleaseURL)
 	}
 	if r.UpdateCheckErr != "" {
 		lines := []string{
 			doctorRow(t, label, t.Muted(i18n.T("ui.doctor.update_err"))),
 		}
-		errMsg := shortDoctorErr(r.UpdateCheckErr)
-		for _, chunk := range wrapVisible(errMsg, doctorMaxPathCols) {
+		for _, chunk := range wrapVisible(shortDoctorErr(r.UpdateCheckErr), doctorMaxPathCols) {
 			lines = append(lines, doctorSubLine(t.Muted(chunk)))
 		}
 		return lines
 	}
 	if r.LatestVersion != "" {
-		ver := SanitizeText(r.CurrentVersion)
-		if ver == "" {
-			ver = SanitizeText(r.LatestVersion)
-		}
-		curLabel := i18n.Tf("ui.doctor.update_current_ver", ver)
-		if VisibleWidth("✅ "+curLabel) <= doctorMaxValueCols {
-			return []string{doctorRow(t, label, "✅ "+t.Green(curLabel))}
-		}
-		lines := []string{doctorRow(t, label, "✅ "+t.Green(i18n.T("ui.doctor.update_current")))}
-		for _, chunk := range wrapVisible(ver, doctorMaxPathCols) {
-			lines = append(lines, doctorSubLine(t.Green(chunk)))
-		}
-		return lines
+		return formatDoctorUpdateCurrent(t, label, r.CurrentVersion, r.LatestVersion)
 	}
 	return []string{doctorRow(t, label, t.Muted(i18n.T("ui.doctor.update_none")))}
+}
+
+func formatDoctorUpdateAvailable(t Theme, label, latestVersion, releaseURL string) []string {
+	ver := SanitizeText(latestVersion)
+	prefixWidth := VisibleWidth(i18n.Tf("ui.doctor.update_available", ""))
+	maxVer := doctorMaxValueCols - prefixWidth
+	if maxVer < 0 {
+		maxVer = 0
+	}
+	lines := []string{
+		doctorRow(t, label, t.Amber(i18n.Tf("ui.doctor.update_available", fitVisible(ver, maxVer)))),
+	}
+	if url := SanitizeText(releaseURL); url != "" {
+		for _, chunk := range wrapVisible(url, doctorMaxPathCols) {
+			lines = append(lines, doctorSubLine(t.Amber(chunk)))
+		}
+	}
+	return lines
+}
+
+func formatDoctorUpdateCurrent(t Theme, label, currentVersion, latestVersion string) []string {
+	ver := SanitizeText(currentVersion)
+	if ver == "" {
+		ver = SanitizeText(latestVersion)
+	}
+	curLabel := i18n.Tf("ui.doctor.update_current_ver", ver)
+	if VisibleWidth("✅ "+curLabel) <= doctorMaxValueCols {
+		return []string{doctorRow(t, label, "✅ "+t.Green(curLabel))}
+	}
+	lines := []string{doctorRow(t, label, "✅ "+t.Green(i18n.T("ui.doctor.update_current")))}
+	for _, chunk := range wrapVisible(ver, doctorMaxPathCols) {
+		lines = append(lines, doctorSubLine(t.Green(chunk)))
+	}
+	return lines
 }
 
 func shortDoctorErr(s string) string {
@@ -330,10 +337,18 @@ func wrapVisible(s string, width int) []string {
 		rw := runeWidth(r)
 		if curW+rw > width && len(cur) > 0 {
 			split := chooseWrapSplit(cur, lastBreak)
-			lines = append(lines, strings.TrimRight(string(cur[:split]), " "))
-			cur = trimLeadingSpace(cur[split:])
-			curW = runeSliceWidth(cur)
-			lastBreak = findLastBreak(cur)
+			if seg := strings.TrimRight(string(cur[:split]), " "); seg != "" {
+				lines = append(lines, seg)
+			}
+			if split == len(cur) {
+				cur = cur[:0]
+				curW = 0
+				lastBreak = -1
+			} else {
+				cur = trimLeadingSpace(cur[split:])
+				curW = runeSliceWidth(cur)
+				lastBreak = findLastBreak(cur)
+			}
 		}
 		cur = append(cur, r)
 		curW += rw
@@ -341,8 +356,8 @@ func wrapVisible(s string, width int) []string {
 			lastBreak = len(cur)
 		}
 	}
-	if len(cur) > 0 {
-		lines = append(lines, string(cur))
+	if seg := strings.TrimRight(string(cur), " "); seg != "" {
+		lines = append(lines, seg)
 	}
 	return lines
 }

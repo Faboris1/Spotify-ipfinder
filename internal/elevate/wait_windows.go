@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/Faboris1/Spotify-ipfinder/internal/winutil"
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -21,17 +22,14 @@ const (
 	shellExecExFlags      = seeMaskNoCloseProcess | seeMaskFlagNoUI
 	swHide                = 0
 	errorCancelled        = syscall.Errno(1223)
-	waitObject0           = 0x00000000
-	waitTimeout           = 0x00000102
-	infiniteWait          = 0xFFFFFFFF
+	waitObject0           = windows.WAIT_OBJECT_0
+	waitTimeout           = uint32(windows.WAIT_TIMEOUT)
+	infiniteWait          = windows.INFINITE
 	waitPollSlice         = 200 * time.Millisecond
 )
 
 var (
 	procShellExecuteExW        = shell32.NewProc("ShellExecuteExW")
-	procWaitForSingleObject    = kernel32.NewProc("WaitForSingleObject")
-	procGetExitCodeProcess     = kernel32.NewProc("GetExitCodeProcess")
-	procCloseHandleKernel      = kernel32.NewProc("CloseHandle")
 	errElevatedNoProcessHandle = errors.New("ShellExecuteExW returned no process handle")
 )
 
@@ -89,7 +87,11 @@ func shellExecuteEx(verb, exe, params, cwd string) (uintptr, error) {
 		nShow:        swHide,
 	}
 	info.cbSize = uint32(unsafe.Sizeof(info))
-	ret, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&info)))
+	var ret uintptr
+	var callErr error
+	withSTACOM(func() {
+		ret, _, callErr = procShellExecuteExW.Call(uintptr(unsafe.Pointer(&info)))
+	})
 	runtime.KeepAlive(verbPtr)
 	runtime.KeepAlive(exePtr)
 	runtime.KeepAlive(paramsPtr)
@@ -105,24 +107,26 @@ func shellExecuteEx(verb, exe, params, cwd string) (uintptr, error) {
 }
 
 func waitForSingleObject(h uintptr, ms uint32) (uint32, error) {
-	ret, _, callErr := procWaitForSingleObject.Call(h, uintptr(ms))
-	if uint32(ret) == 0xFFFFFFFF {
-		return 0, fmt.Errorf("WaitForSingleObject: %w", callErr)
+	status, err := windows.WaitForSingleObject(windows.Handle(h), ms)
+	if status == windows.WAIT_FAILED {
+		return 0, fmt.Errorf("WaitForSingleObject: %w", err)
 	}
-	return uint32(ret), nil
+	return status, nil
 }
 
 func getExitCodeProcess(h uintptr) (uint32, error) {
 	var code uint32
-	ret, _, callErr := procGetExitCodeProcess.Call(h, uintptr(unsafe.Pointer(&code)))
-	if ret == 0 {
-		return 0, fmt.Errorf("GetExitCodeProcess: %w", callErr)
+	if err := windows.GetExitCodeProcess(windows.Handle(h), &code); err != nil {
+		return 0, fmt.Errorf("GetExitCodeProcess: %w", err)
 	}
 	return code, nil
 }
 
 func closeProcessHandle(h uintptr) {
-	_, _, _ = procCloseHandleKernel.Call(h)
+	if h == 0 || h == ^uintptr(0) {
+		return
+	}
+	_ = windows.CloseHandle(windows.Handle(h))
 }
 
 func timeoutMillis(timeout time.Duration) uint32 {
@@ -156,6 +160,21 @@ func RunElevatedWaitCtx(ctx context.Context, args []string, timeout time.Duratio
 	return runElevatedWaitWith(ctx, defaultWaitOps, "runas", os.Executable, winutil.SystemDirectory, args, timeout)
 }
 
+func resolveLaunchTarget(exeFn, cwdFn func() (string, error), args []string) (exe, cwd string, err error) {
+	if err := checkNoNUL(args); err != nil {
+		return "", "", err
+	}
+	exe, err = exeFn()
+	if err != nil {
+		return "", "", fmt.Errorf("resolve executable path: %w", err)
+	}
+	cwd, err = cwdFn()
+	if err != nil {
+		return "", "", fmt.Errorf("resolve working directory: %w", err)
+	}
+	return exe, cwd, nil
+}
+
 func runElevatedWaitWith(
 	ctx context.Context,
 	ops waitOps,
@@ -168,16 +187,9 @@ func runElevatedWaitWith(
 	if err := ctx.Err(); err != nil {
 		return -1, err
 	}
-	if err := checkNoNUL(args); err != nil {
+	exe, cwd, err := resolveLaunchTarget(exeFn, cwdFn, args)
+	if err != nil {
 		return -1, err
-	}
-	exe, err := exeFn()
-	if err != nil {
-		return -1, fmt.Errorf("resolve executable path: %w", err)
-	}
-	cwd, err := cwdFn()
-	if err != nil {
-		return -1, fmt.Errorf("resolve working directory: %w", err)
 	}
 	h, err := ops.shellExecute(verb, exe, FormatArgs(args), cwd)
 	if err != nil {
@@ -199,6 +211,9 @@ func runElevatedWaitWith(
 }
 
 func pollWait(ctx context.Context, waitFn func(uintptr, uint32) (uint32, error), h uintptr, timeout, slice time.Duration) error {
+	if slice <= 0 {
+		slice = waitPollSlice
+	}
 	var deadline time.Time
 	hasDeadline := timeout > 0
 	if hasDeadline {

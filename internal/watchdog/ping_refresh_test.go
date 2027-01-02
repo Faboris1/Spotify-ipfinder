@@ -241,6 +241,7 @@ func TestFullScanOnlyEdgeCases(t *testing.T) {
 }
 
 func TestRefreshWorkingPings(t *testing.T) {
+	t.Cleanup(func() { i18n.Set(i18n.LangRU) })
 	seedResults := func(s *Service) {
 		s.mu.Lock()
 		s.snap.LastResults = []storage.ResultEntry{

@@ -49,10 +49,13 @@ func TestStepModelLifecycle(t *testing.T) {
 		t.Fatalf("after tick: frame=%d cmd=%v", m.frame, cmd)
 	}
 
-	next, _ = m.Update(stepProgressMsg{done: 5, total: 10, detail: "2 живых"})
+	var ps stepProgressState
+	m.progress = &ps
+	ps.update(5, 10, "2 живых")
+	next, _ = m.Update(stepTickMsg(time.Now()))
 	m = next.(stepModel)
 	view := StripANSI(m.View())
-	if !strings.Contains(view, spinnerFrames[1]) || !strings.Contains(view, "5/10") || !strings.Contains(view, "2 живых") {
+	if !strings.Contains(view, spinnerFrames[2]) || !strings.Contains(view, "5/10") || !strings.Contains(view, "2 живых") {
 		t.Errorf("unexpected running view: %q", view)
 	}
 	if !strings.Contains(view, strings.Repeat("█", 10)+strings.Repeat("░", 10)) {
@@ -73,28 +76,39 @@ func TestStepModelLifecycle(t *testing.T) {
 	}
 	// Tick after finished should be a no-op.
 	next, cmd = m.Update(stepTickMsg(time.Now()))
-	if cmd != nil || next.(stepModel).frame != 1 {
+	if cmd != nil || next.(stepModel).frame != 2 {
 		t.Errorf("tick after finish should be ignored")
 	}
 
-	// Atomic monotonic progress state read on stepTickMsg.
-	var ps stepProgressState
+	// Atomic monotonic progress state must never regress done, total, or detail.
+	var ps2 stepProgressState
 	ma := newStepModel(Theme{Color: false}, "Атомик")
-	ma.progress = &ps
-	ps.update(3, 10, "step1")
-	ps.update(1, 5, "") // must not regress
+	ma.progress = &ps2
+	ps2.update(3, 10, "step1")
+	ps2.update(1, 5, "stale-detail") // must not regress done, total, or detail
+	ps2.update(3, 10, "")            // empty detail keeps previous
 	next, cmd = ma.Update(stepTickMsg(time.Now()))
 	ma = next.(stepModel)
 	if cmd == nil || ma.done != 3 || ma.total != 10 || ma.detail != "step1" {
 		t.Errorf("atomic tick got done=%d total=%d detail=%q cmd=%v", ma.done, ma.total, ma.detail, cmd)
 	}
+	ps2.update(3, 10, "step1-updated") // equal done allows newer non-empty detail
+	next, _ = ma.Update(stepTickMsg(time.Now()))
+	ma = next.(stepModel)
+	if ma.detail != "step1-updated" {
+		t.Errorf("equal-done detail update got %q, want step1-updated", ma.detail)
+	}
 }
 
 func TestStepModelFailureAndPlain(t *testing.T) {
-	m := newStepModel(Theme{Color: false}, "Запрос")
-	next, _ := m.Update(stepProgressMsg{done: 1, total: 2, detail: "ожидание"})
-	if strings.ContainsRune(next.(stepModel).View(), '\x1b') {
-		t.Errorf("plain running view contains ESC")
+	var ps stepProgressState
+	m := newStepModel(Theme{Color: false}, "Запрос\x1b[31m")
+	m.progress = &ps
+	ps.update(1, 2, "ожидание\x1b]0;evil\x07\u202e")
+	next, _ := m.Update(stepTickMsg(time.Now()))
+	runningView := next.(stepModel).View()
+	if strings.ContainsRune(runningView, '\x1b') || strings.Contains(runningView, "evil") || strings.ContainsRune(runningView, '\u202e') {
+		t.Errorf("plain running view leaked ESC/OSC/BiDi: %q", runningView)
 	}
 
 	next, _ = next.Update(stepDoneMsg{err: errors.New("таймаут")})
