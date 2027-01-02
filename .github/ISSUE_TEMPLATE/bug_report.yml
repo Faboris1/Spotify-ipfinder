@@ -8,7 +8,7 @@ body:
     attributes:
       label: Spotify-ipfinder version
       description: Output of `Spotify-ipfinder.exe --version`
-      placeholder: "Spotify-ipfinder v2.3.8"
+      placeholder: "Spotify-ipfinder v2.3.9"
     validations:
       required: true
   - type: input
