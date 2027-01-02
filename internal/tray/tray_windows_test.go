@@ -348,34 +348,120 @@ func TestBuildWin32Menu(t *testing.T) {
 	procDestroyMenu.Call(menu)
 }
 
+type notifyIconCall struct {
+	action    uintptr
+	flags     uint32
+	tip       string
+	infoTitle string
+	infoMsg   string
+	infoFlags uint32
+	ok        bool
+}
+
+type syncFakeBackend struct {
+	fakeBackend
+	snap atomic.Pointer[StateSnapshot]
+}
+
+func (b *syncFakeBackend) Snapshot() StateSnapshot {
+	if s := b.snap.Load(); s != nil {
+		return *s
+	}
+	return StateSnapshot{}
+}
+
+func stubShellNotifyIcon(t *testing.T, fn func(action uintptr, nid *notifyIconDataW) bool) {
+	t.Helper()
+	orig := shellNotifyIconFn
+	shellNotifyIconFn = fn
+	t.Cleanup(func() { shellNotifyIconFn = orig })
+}
+
 func TestRunLifecycleAndMessages(t *testing.T) {
 	if err := RunWithOptions(context.Background(), nil, RunOptions{}, nil); err == nil {
 		t.Fatal("expected error for nil backend")
 	}
 
-	fb := &fakeBackend{
-		snap: StateSnapshot{
-			State:      "ok",
-			StatusText: "Работает",
-			ActiveIP:   "198.51.100.7",
-			HasCovers:  true,
-		},
+	procSendMessageW := modUser32.NewProc("SendMessageW")
+	var mu sync.Mutex
+	var calls []notifyIconCall
+	registered := false
+	stubShellNotifyIcon(t, func(action uintptr, nid *notifyIconDataW) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		ok := false
+		switch action {
+		case nimAdd:
+			if !registered {
+				registered = true
+				ok = true
+			}
+		case nimModify:
+			ok = registered
+		case nimDelete:
+			registered = false
+			ok = true
+		}
+		calls = append(calls, notifyIconCall{
+			action: action,
+			flags:  nid.uFlags,
+			tip:    syscall.UTF16ToString(nid.szTip[:]),
+			ok:     ok,
+		})
+		return ok
+	})
+
+	fb := &syncFakeBackend{}
+	initial := StateSnapshot{
+		State:      "ok",
+		StatusText: "Работает",
+		ActiveIP:   "198.51.100.7",
+		HasCovers:  true,
 	}
+	fb.snap.Store(&initial)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	var (
+		hasIconAfterTaskbar bool
+		hasIconAfterRefresh bool
+		updateTipSeen       string
+		updateActionSeen    uintptr
+		updateOKSeen        bool
+	)
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- RunWithOptions(ctx, fb, RunOptions{}, func(c *Controller) {
-			c.Refresh()
-			c.Notify("Тест\nЗаголовок", strings.Repeat("а", 300))
-			if c.taskbarCreatedMsg != 0 {
-				if hwnd := c.hwnd.Load(); hwnd != 0 {
-					procPostMessageW.Call(hwnd, uintptr(c.taskbarCreatedMsg), 0, 0)
-				}
+			hwnd := c.hwnd.Load()
+			if c.taskbarCreatedMsg != 0 && hwnd != 0 {
+				procSendMessageW.Call(hwnd, uintptr(c.taskbarCreatedMsg), 0, 0)
 			}
-			// Post stop directly into the message queue so prior Refresh/Notify drain first.
+			hasIconAfterTaskbar = c.hasIcon
+
+			updated := StateSnapshot{
+				State:      "paused",
+				StatusText: "Пауза",
+				ActiveIP:   "203.0.113.9",
+			}
+			fb.snap.Store(&updated)
+			mu.Lock()
+			beforeRefresh := len(calls)
+			mu.Unlock()
+			if hwnd != 0 {
+				procSendMessageW.Call(hwnd, wmAppRefresh, 0, 0)
+			}
+			hasIconAfterRefresh = c.hasIcon
+			mu.Lock()
+			if len(calls) > beforeRefresh {
+				last := calls[len(calls)-1]
+				updateActionSeen = last.action
+				updateOKSeen = last.ok
+				updateTipSeen = last.tip
+			}
+			mu.Unlock()
+
+			c.Notify("Тест\nЗаголовок", strings.Repeat("а", 300))
 			c.Stop()
 			c.Stop() // idempotent
 		})
@@ -389,6 +475,221 @@ func TestRunLifecycleAndMessages(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		cancel()
 		t.Fatal("RunWithOptions did not exit after Stop")
+	}
+
+	if !hasIconAfterTaskbar {
+		t.Fatal("c.hasIcon poisoned to false after duplicate NIM_ADD on TaskbarCreated")
+	}
+	if !hasIconAfterRefresh || updateActionSeen != nimModify || !updateOKSeen {
+		t.Fatalf("post-TaskbarCreated updateIcon got hasIcon=%v action=%d ok=%v, want true/nimModify/true",
+			hasIconAfterRefresh, updateActionSeen, updateOKSeen)
+	}
+	if !strings.Contains(updateTipSeen, "203.0.113.9") || !strings.Contains(updateTipSeen, "Пауза") {
+		t.Fatalf("post-TaskbarCreated updateIcon tooltip = %q, want updated IP and status", updateTipSeen)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) < 4 || calls[0].action != nimAdd || !calls[0].ok ||
+		calls[1].action != nimAdd || calls[1].ok ||
+		calls[2].action != nimModify || !calls[2].ok {
+		t.Fatalf("unexpected Shell_NotifyIconW sequence: %+v", calls)
+	}
+}
+
+func TestApplyIconFallbackAndRecovery(t *testing.T) {
+	const fullFlags = nifMessage | nifIcon | nifTip
+	newCtrl := func(state, ip string) *Controller {
+		fb := &fakeBackend{snap: StateSnapshot{State: state, StatusText: state, ActiveIP: ip}}
+		c := &Controller{backend: fb, icons: map[IconKind]uintptr{IconGreen: 1, IconAmber: 2, IconGray: 3}}
+		c.hwnd.Store(0x1234)
+		return c
+	}
+
+	t.Run("duplicate_nimAdd_falls_back_to_nimModify", func(t *testing.T) {
+		var calls []notifyIconCall
+		stubShellNotifyIcon(t, func(action uintptr, nid *notifyIconDataW) bool {
+			ok := action == nimModify
+			calls = append(calls, notifyIconCall{action: action, flags: nid.uFlags, ok: ok})
+			return ok
+		})
+		c := newCtrl("ok", "198.51.100.1")
+		c.hasIcon = true
+		c.installIcon()
+		if !c.hasIcon {
+			t.Fatal("expected c.hasIcon == true after NIM_ADD -> NIM_MODIFY fallback")
+		}
+		c.updateIcon()
+		if !c.hasIcon || len(calls) != 3 {
+			t.Fatalf("expected 3 calls and hasIcon=true, got hasIcon=%v calls=%+v", c.hasIcon, calls)
+		}
+		if calls[0].action != nimAdd || calls[0].ok ||
+			calls[1].action != nimModify || !calls[1].ok || calls[1].flags != fullFlags ||
+			calls[2].action != nimModify || !calls[2].ok {
+			t.Fatalf("unexpected call sequence: %+v", calls)
+		}
+	})
+
+	t.Run("nimModify_failure_falls_back_to_nimAdd", func(t *testing.T) {
+		var calls []notifyIconCall
+		stubShellNotifyIcon(t, func(action uintptr, nid *notifyIconDataW) bool {
+			ok := action == nimAdd
+			calls = append(calls, notifyIconCall{action: action, flags: nid.uFlags, ok: ok})
+			return ok
+		})
+		c := newCtrl("suspect", "198.51.100.2")
+		c.hasIcon = true
+		if !c.applyIcon(c.backend.Snapshot(), nimModify, nifIcon) || !c.hasIcon {
+			t.Fatalf("expected NIM_MODIFY -> NIM_ADD fallback to succeed, hasIcon=%v calls=%+v", c.hasIcon, calls)
+		}
+		if len(calls) != 2 || calls[0].action != nimModify || calls[0].ok ||
+			calls[1].action != nimAdd || !calls[1].ok || calls[1].flags != fullFlags {
+			t.Fatalf("unexpected call sequence: %+v", calls)
+		}
+	})
+
+	t.Run("both_fail_then_recover_on_updateIcon", func(t *testing.T) {
+		explorerReady := false
+		var calls []notifyIconCall
+		stubShellNotifyIcon(t, func(action uintptr, nid *notifyIconDataW) bool {
+			ok := explorerReady && action == nimAdd
+			calls = append(calls, notifyIconCall{action: action, flags: nid.uFlags, ok: ok})
+			return ok
+		})
+		c := newCtrl("starting", "198.51.100.3")
+		c.installIcon()
+		if c.hasIcon || len(calls) != 2 || calls[0].action != nimAdd || calls[1].action != nimModify {
+			t.Fatalf("expected both actions to fail with hasIcon=false, got hasIcon=%v calls=%+v", c.hasIcon, calls)
+		}
+		explorerReady = true
+		c.updateIcon()
+		if !c.hasIcon || len(calls) != 3 || calls[2].action != nimAdd || !calls[2].ok || calls[2].flags != fullFlags {
+			t.Fatalf("expected recovery via NIM_ADD, got hasIcon=%v calls=%+v", c.hasIcon, calls)
+		}
+	})
+
+	t.Run("hwnd_zero_and_nimDelete_not_inverted", func(t *testing.T) {
+		var calls []notifyIconCall
+		stubShellNotifyIcon(t, func(action uintptr, nid *notifyIconDataW) bool {
+			calls = append(calls, notifyIconCall{action: action, flags: nid.uFlags})
+			return false
+		})
+		c := newCtrl("ok", "198.51.100.4")
+		c.hwnd.Store(0)
+		if c.applyIcon(c.backend.Snapshot(), nimAdd, nifIcon) || len(calls) != 0 {
+			t.Fatalf("expected hwnd==0 guard to skip Shell_NotifyIconW, calls=%+v", calls)
+		}
+		c.hwnd.Store(0x1234)
+		c.hasIcon = true
+		if c.applyIcon(c.backend.Snapshot(), nimDelete, 0) || len(calls) != 1 || calls[0].action != nimDelete {
+			t.Fatalf("expected nimDelete not to invert, calls=%+v", calls)
+		}
+		stubShellNotifyIcon(t, func(action uintptr, nid *notifyIconDataW) bool { return true })
+		if !c.applyIcon(c.backend.Snapshot(), nimDelete, 0) || c.hasIcon {
+			t.Fatalf("expected successful nimDelete to clear hasIcon, hasIcon=%v", c.hasIcon)
+		}
+	})
+}
+
+func TestFlushNotificationsRecovery(t *testing.T) {
+	const notifyFlags = nifInfo | nifIcon | nifTip | nifMessage
+	newCtrl := func() *Controller {
+		fb := &fakeBackend{snap: StateSnapshot{State: "ok", StatusText: "OK", ActiveIP: "198.51.100.8"}}
+		c := &Controller{backend: fb, icons: map[IconKind]uintptr{IconGreen: 1}, hasIcon: true}
+		c.hwnd.Store(0x5678)
+		return c
+	}
+
+	t.Run("retries_once_after_installIcon", func(t *testing.T) {
+		var calls []notifyIconCall
+		reinstalled := false
+		stubShellNotifyIcon(t, func(action uintptr, nid *notifyIconDataW) bool {
+			ok := false
+			switch action {
+			case nimAdd:
+				reinstalled = true
+				ok = true
+			case nimModify:
+				ok = reinstalled
+			}
+			calls = append(calls, notifyIconCall{
+				action:    action,
+				flags:     nid.uFlags,
+				infoTitle: syscall.UTF16ToString(nid.szInfoTitle[:]),
+				infoMsg:   syscall.UTF16ToString(nid.szInfo[:]),
+				infoFlags: nid.dwInfoFlags,
+				ok:        ok,
+			})
+			return ok
+		})
+		c := newCtrl()
+		c.notifyQueue = []notifyPayload{{seq: 1, title: "Applied", msg: "5.83.158.212"}}
+		c.flushNotifications()
+		if !c.hasIcon || len(calls) != 3 {
+			t.Fatalf("expected hasIcon=true and 3 calls (modify fail, add ok, modify ok), got hasIcon=%v calls=%+v", c.hasIcon, calls)
+		}
+		if calls[0].action != nimModify || calls[0].ok ||
+			calls[1].action != nimAdd || !calls[1].ok ||
+			calls[2].action != nimModify || !calls[2].ok ||
+			calls[2].flags != notifyFlags || calls[2].infoFlags != niifInfo ||
+			calls[2].infoTitle != "Applied" || calls[2].infoMsg != "5.83.158.212" {
+			t.Fatalf("unexpected notification recovery calls: %+v", calls)
+		}
+	})
+
+	t.Run("aborts_batch_when_reinstall_fails", func(t *testing.T) {
+		var calls []notifyIconCall
+		stubShellNotifyIcon(t, func(action uintptr, nid *notifyIconDataW) bool {
+			calls = append(calls, notifyIconCall{action: action})
+			return false
+		})
+		c := newCtrl()
+		c.notifyQueue = []notifyPayload{{seq: 1, title: "A", msg: "1"}, {seq: 2, title: "B", msg: "2"}}
+		c.flushNotifications()
+		if c.hasIcon || len(calls) != 3 {
+			t.Fatalf("expected abort after failed installIcon (3 calls), got hasIcon=%v calls=%+v", c.hasIcon, calls)
+		}
+	})
+
+	t.Run("empty_queue_and_zero_hwnd_noop", func(t *testing.T) {
+		var called bool
+		stubShellNotifyIcon(t, func(uintptr, *notifyIconDataW) bool {
+			called = true
+			return true
+		})
+		c := newCtrl()
+		c.flushNotifications()
+		c.hwnd.Store(0)
+		c.notifyQueue = []notifyPayload{{seq: 1, title: "A", msg: "1"}}
+		c.flushNotifications()
+		if called {
+			t.Fatal("expected no Shell_NotifyIconW call on empty queue or hwnd==0")
+		}
+	})
+}
+
+func TestDeleteIconAttemptsWithoutHasIcon(t *testing.T) {
+	var calls []notifyIconCall
+	stubShellNotifyIcon(t, func(action uintptr, nid *notifyIconDataW) bool {
+		calls = append(calls, notifyIconCall{action: action, flags: nid.uFlags, ok: true})
+		return true
+	})
+
+	c := &Controller{hasIcon: false}
+	c.deleteIcon()
+	if len(calls) != 0 {
+		t.Fatalf("expected no NIM_DELETE when hwnd==0, got %+v", calls)
+	}
+
+	c.hwnd.Store(0x9ABC)
+	c.deleteIcon()
+	if len(calls) != 1 || calls[0].action != nimDelete || c.hasIcon {
+		t.Fatalf("expected NIM_DELETE even when hasIcon==false, got hasIcon=%v calls=%+v", c.hasIcon, calls)
+	}
+
+	c.hasIcon = true
+	c.deleteIcon()
+	if len(calls) != 2 || calls[1].action != nimDelete || c.hasIcon {
+		t.Fatalf("expected NIM_DELETE to clear hasIcon, got hasIcon=%v calls=%+v", c.hasIcon, calls)
 	}
 }
 

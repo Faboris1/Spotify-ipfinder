@@ -66,6 +66,11 @@ var (
 	wndProcCallback                 = syscall.NewCallback(wndProc)
 	activeControllers               sync.Map // map[uintptr]*Controller
 	classNameDefault                = "SpotifyIPFinderTrayWindow"
+	shellNotifyIconFn               = func(action uintptr, nid *notifyIconDataW) bool {
+		ret, _, _ := procShellNotifyIconW.Call(action, uintptr(unsafe.Pointer(nid)))
+		runtime.KeepAlive(nid)
+		return ret != 0
+	}
 )
 
 const (
@@ -646,17 +651,43 @@ func (c *Controller) buildNID(snap StateSnapshot, flags uint32) notifyIconDataW 
 	return nid
 }
 
+func oppositeNotifyIconAction(action uintptr) (uintptr, bool) {
+	switch action {
+	case nimAdd:
+		return nimModify, true
+	case nimModify:
+		return nimAdd, true
+	default:
+		return 0, false
+	}
+}
+
 func (c *Controller) applyIcon(snap StateSnapshot, action uintptr, flags uint32) bool {
+	if c.hwnd.Load() == 0 {
+		return false
+	}
+	fullFlags := flags | nifMessage | nifIcon | nifTip
 	if !c.hasIcon && action == nimModify {
 		action = nimAdd
-		flags |= nifMessage | nifIcon | nifTip
+		flags = fullFlags
 	}
 	nid := c.buildNID(snap, flags)
-	ret, _, _ := procShellNotifyIconW.Call(action, uintptr(unsafe.Pointer(&nid)))
-	if action == nimAdd {
-		c.hasIcon = ret != 0
+	if shellNotifyIconFn(action, &nid) {
+		if action == nimAdd || action == nimModify {
+			c.hasIcon = true
+		} else if action == nimDelete {
+			c.hasIcon = false
+		}
+		return true
 	}
-	return ret != 0
+	fallback, ok := oppositeNotifyIconAction(action)
+	if !ok {
+		return false
+	}
+	nid = c.buildNID(snap, fullFlags)
+	ok = shellNotifyIconFn(fallback, &nid)
+	c.hasIcon = ok
+	return ok
 }
 
 func (c *Controller) installIcon() {
@@ -672,16 +703,25 @@ func (c *Controller) updateIcon() {
 }
 
 func (c *Controller) deleteIcon() {
-	if !c.hasIcon {
+	hwnd := c.hwnd.Load()
+	if hwnd == 0 {
 		return
 	}
 	nid := notifyIconDataW{
 		cbSize: uint32(unsafe.Sizeof(notifyIconDataW{})),
-		hWnd:   c.hwnd.Load(),
+		hWnd:   hwnd,
 		uID:    trayIconID,
 	}
-	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	shellNotifyIconFn(nimDelete, &nid)
 	c.hasIcon = false
+}
+
+func (c *Controller) buildNotifyNID(snap StateSnapshot, n notifyPayload) notifyIconDataW {
+	nid := c.buildNID(snap, nifInfo|nifIcon|nifTip|nifMessage)
+	copyUTF16(nid.szInfoTitle[:], n.title)
+	copyUTF16(nid.szInfo[:], n.msg)
+	nid.dwInfoFlags = niifInfo
+	return nid
 }
 
 func (c *Controller) flushNotifications() {
@@ -689,7 +729,7 @@ func (c *Controller) flushNotifications() {
 	items := c.notifyQueue
 	c.notifyQueue = nil
 	c.mu.Unlock()
-	if len(items) == 0 {
+	if len(items) == 0 || c.hwnd.Load() == 0 {
 		return
 	}
 	if !c.hasIcon {
@@ -700,11 +740,20 @@ func (c *Controller) flushNotifications() {
 	}
 	snap := c.backend.Snapshot()
 	for _, n := range items {
-		nid := c.buildNID(snap, nifInfo|nifIcon|nifTip|nifMessage)
-		copyUTF16(nid.szInfoTitle[:], n.title)
-		copyUTF16(nid.szInfo[:], n.msg)
-		nid.dwInfoFlags = niifInfo
-		procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+		nid := c.buildNotifyNID(snap, n)
+		if shellNotifyIconFn(nimModify, &nid) {
+			c.hasIcon = true
+			continue
+		}
+		c.installIcon()
+		if !c.hasIcon {
+			return
+		}
+		snap = c.backend.Snapshot()
+		nid = c.buildNotifyNID(snap, n)
+		if shellNotifyIconFn(nimModify, &nid) {
+			c.hasIcon = true
+		}
 	}
 }
 
